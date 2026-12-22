@@ -1,0 +1,789 @@
+//! Gradle inventories: what each build really resolves, as an init script exports it.
+//!
+//! Running Gradle runs the build's own code, so in CI the inventory is made in a job of its own, and the
+//! comparison only reads its JSON and checks that it names the commit it compares. A configuration that
+//! didn't resolve fails the run, since an inventory with holes would read as clean.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::order::by_code_units;
+use data::ordered::{distinct, Ordered};
+use data::url::file_path;
+use pattern::{escaped, is_space, trim, Lazy, Match, Regex};
+use platform::files::{self, TemporaryFolder};
+use platform::machine::Machine;
+use platform::paths;
+use platform::process::{without_credentials, Command};
+use versions::scheme::Ecosystem;
+
+use crate::findings::Located;
+use crate::package::PackageVersion;
+use crate::shape::{list_of, texts};
+
+const SCHEMA_VERSION: f64 = 3.0;
+const INIT_SCRIPT: &str = include_str!("inventory.init.gradle");
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Coordinates {
+    pub group: String,
+    pub name: String,
+    pub version: String,
+}
+
+/// Gradle's rich version. What it doesn't say is empty.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VersionConstraint {
+    pub strict: String,
+    pub required: String,
+    pub preferred: String,
+    pub rejected: Vec<String>,
+    pub branch: Option<String>,
+}
+
+/// A constraint, or what a dependency's declaration has of one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Constraint {
+    pub group: String,
+    pub name: String,
+    pub version: Option<String>,
+    /// Absent for a plain version or none, which `version` covers.
+    pub rich: Option<VersionConstraint>,
+}
+
+impl Constraint {
+    pub fn coordinates(&self) -> String {
+        format!("{}:{}", self.group, self.name)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Declaration {
+    pub constraint: Constraint,
+    /// Gradle's `because(...)`.
+    pub reason: Option<String>,
+    /// Its version is strict: the owner's pin, which the tools never move.
+    pub is_strict: bool,
+    /// In a reference's inventory, the reference script moved it.
+    pub is_moved: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unresolved {
+    pub requested: String,
+    pub failure: String,
+}
+
+/// Who brought what, as `group:name:version` for modules and Gradle's own name for the rest.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Edge {
+    pub from: String,
+    pub to: String,
+    /// It only raised a version.
+    pub is_constraint: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Configuration {
+    /// With its project: `:sub:testRuntimeClasspath`, `:buildscript.classpath`, `settings.classpath`.
+    pub id: String,
+    /// `project`, `buildscript` or `settings`.
+    pub kind: String,
+    pub resolved: Vec<Coordinates>,
+    pub unresolved: Vec<Unresolved>,
+    pub declared: Vec<Declaration>,
+    /// Absent in older inventories, as `strict_constraints` is in newer ones.
+    pub constraints: Option<Vec<Constraint>>,
+    pub strict_constraints: Option<Vec<Coordinates>>,
+    pub edges: Vec<Edge>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Build {
+    /// Its folder, from the repository's root (`.` for the root build).
+    pub path: String,
+    pub configurations: Vec<Configuration>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GradleInventory {
+    /// The commit it was made from, or the working tree.
+    pub tree: String,
+    pub builds: Vec<Build>,
+}
+
+// ---- Reading ----
+
+/// Reads one configuration's fields, each failure saying where it is.
+struct Reader<'j> {
+    place: String,
+    id: &'j str,
+    record: &'j Object,
+}
+
+static NO_FIELDS: Object = Object::new();
+
+fn fields(value: &Json) -> &Object {
+    value.as_object().unwrap_or(&NO_FIELDS)
+}
+
+impl Reader<'_> {
+    fn list<T, R: Fn(&Object) -> Outcome<T>>(&self, field: &str, read: R) -> Outcome<Vec<T>> {
+        match self.record.get(field).and_then(|value| value.as_list()) {
+            Some(items) => items.iter().map(|item: &Json| read(fields(item))).collect(),
+            None => fail(format!("Gradle inventory ({}): {}.{} must be a list", self.place, self.id, field)),
+        }
+    }
+
+    fn list_if_there<T, R: Fn(&Object) -> Outcome<T>>(&self, field: &str, read: R) -> Outcome<Option<Vec<T>>> {
+        if self.record.has(field) { Ok(Some(self.list(field, read)?)) } else { Ok(None) }
+    }
+
+    fn malformed<T>(&self, what: &str) -> Outcome<T> {
+        fail(format!("Gradle inventory ({}): {} has a malformed {}", self.place, self.id, what))
+    }
+
+    fn text(&self, item: &Object, field: &str, what: &str) -> Outcome<String> {
+        match item.get(field).and_then(|value| value.as_text()).filter(|text| !text.is_empty()) {
+            Some(text) => Ok(text.to_string()),
+            None => self.malformed(what),
+        }
+    }
+
+    fn text_if_there(&self, item: &Object, field: &str) -> Outcome<Option<String>> {
+        if item.get(field).is_none_or(|value| value.is_null()) { Ok(None) } else { Ok(Some(self.text(item, field, field)?)) }
+    }
+
+    fn coordinates(&self, item: &Object) -> Outcome<Coordinates> {
+        Ok(Coordinates { group: self.text(item, "group", "group")?, name: self.text(item, "name", "name")?, version: self.text(item, "version", "version")? })
+    }
+
+    fn constraint(&self, item: &Object) -> Outcome<Constraint> {
+        Ok(Constraint {
+            group: self.text(item, "group", "group")?,
+            name: self.text(item, "name", "name")?,
+            version: self.text_if_there(item, "version")?,
+            rich: item.get("versionConstraint").map(version_constraint).transpose()?,
+        })
+    }
+
+    fn declaration(&self, item: &Object) -> Outcome<Declaration> {
+        let reason = self.text_if_there(item, "reason")?;
+        Ok(Declaration { constraint: self.constraint(item)?, reason, is_strict: flag(item, "strict")?, is_moved: flag(item, "moved")? })
+    }
+
+    fn edge(&self, item: &Object) -> Outcome<Edge> {
+        let Some(is_constraint) = item.get("constraint").and_then(|value| value.as_bool()) else {
+            return self.malformed("edge");
+        };
+        Ok(Edge { from: self.text(item, "from", "edge")?, to: self.text(item, "to", "edge")?, is_constraint })
+    }
+
+    fn unresolved(&self, item: &Object) -> Outcome<Unresolved> {
+        let failure = self.text_if_there(item, "failure")?.unwrap_or("unknown failure".to_string());
+        Ok(Unresolved { requested: self.text(item, "requested", "requested")?, failure })
+    }
+}
+
+fn version_constraint(raw: &Json) -> Outcome<VersionConstraint> {
+    let read = |record: &Object| {
+        let text = |field: &str| record.get(field).map_or(Some(String::new()), |value| value.as_text().map(|text| text.to_string()));
+        Some(VersionConstraint {
+            strict: text("strictVersion")?,
+            required: text("requiredVersion")?,
+            preferred: text("preferredVersion")?,
+            rejected: record.get("rejectedVersions").map_or(Some(Vec::new()), texts)?,
+            branch: match record.get("branch") {
+                None | Some(Json::Null) => None,
+                Some(branch) => Some(branch.as_text()?.to_string()),
+            },
+        })
+    };
+    match raw.as_object().and_then(read) {
+        Some(constraint) => Ok(constraint),
+        None => fail("Gradle inventory: malformed versionConstraint".to_string()),
+    }
+}
+
+fn flag(item: &Object, name: &str) -> Outcome<bool> {
+    match item.get(name) {
+        None => Ok(false),
+        Some(Json::Bool(true)) => Ok(true),
+        Some(_) => fail(format!("Gradle inventory: a declaration's {} flag must be true when present", name)),
+    }
+}
+
+fn read_configuration(raw: &Json, place: &str) -> Outcome<Configuration> {
+    let field = |name: &str| raw.get(name).and_then(|value| value.as_text());
+    let kind = field("kind").filter(|kind| ["project", "buildscript", "settings"].contains(kind));
+    let (Some(record), Some(id), Some(kind)) = (raw.as_object(), field("id"), kind) else {
+        return fail(format!("Gradle inventory ({}): malformed configuration", place));
+    };
+    let reader = Reader { place: place.to_string(), id, record };
+    Ok(Configuration {
+        id: id.to_string(),
+        kind: kind.to_string(),
+        resolved: reader.list("resolved", |item: &Object| reader.coordinates(item))?,
+        unresolved: reader.list("unresolved", |item: &Object| reader.unresolved(item))?,
+        declared: reader.list("declared", |item: &Object| reader.declaration(item))?,
+        constraints: reader.list_if_there("constraints", |item: &Object| reader.constraint(item))?,
+        strict_constraints: reader.list_if_there("strictConstraints", |item: &Object| reader.coordinates(item))?,
+        edges: reader.list("edges", |item: &Object| reader.edge(item))?,
+        error: reader.text_if_there(record, "error")?,
+    })
+}
+
+/// Two configurations with one id would hide one another.
+fn check_ids(build: &str, configurations: &[Configuration]) -> Outcome<()> {
+    let mut seen = BTreeSet::new();
+    let twice: Vec<String> = configurations.iter().filter(|configuration| !seen.insert(&configuration.id)).map(|configuration| configuration.id.clone()).collect();
+    if twice.is_empty() {
+        return Ok(());
+    }
+    let mut twice = distinct(twice);
+    twice.sort_by(|left, right| by_code_units(left, right));
+    fail(format!("Gradle inventory of build {} has more than one configuration at {}", build, twice.join(", ")))
+}
+
+fn has_schema(raw: &Json) -> bool {
+    raw.get("schemaVersion").and_then(|version| version.as_number()) == Some(SCHEMA_VERSION)
+}
+
+fn shown(value: Option<&Json>) -> String {
+    match value {
+        None => "undefined".to_string(),
+        Some(Json::Text(text)) => text.clone(),
+        Some(value) => value.compact(),
+    }
+}
+
+impl GradleInventory {
+    /// Reads an inventory that `write` wrote, which must be of `tree` and have every one of `builds`. It may
+    /// have more: the nested ones.
+    pub fn read(raw: &Json, tree: &str, builds: &[String]) -> Outcome<GradleInventory> {
+        if !has_schema(raw) {
+            return fail(format!("Gradle inventory: schemaVersion must be {}", SCHEMA_VERSION));
+        }
+        if raw.get("tree").and_then(|own| own.as_text()) != Some(tree) {
+            return fail(format!("Gradle inventory was made from {}, not {}", shown(raw.get("tree")), tree));
+        }
+        let Some(listed) = raw.get("builds").and_then(|builds| builds.as_list()) else {
+            return fail("Gradle inventory has no builds".to_string());
+        };
+        let read = listed.iter().map(read_build).collect::<Outcome<Vec<Build>>>()?;
+        let names: Vec<&str> = read.iter().map(|build| build.path.as_str()).collect();
+        let missing: Vec<&str> = builds.iter().map(|build| build.as_str()).filter(|build| !names.contains(build)).collect();
+        if !missing.is_empty() {
+            let covered = if names.is_empty() { "none".to_string() } else { names.join(", ") };
+            return fail(format!("Gradle inventory covers builds {}, missing {} from supply-chain.json", covered, missing.join(", ")));
+        }
+        if names.iter().collect::<BTreeSet<_>>().len() != names.len() {
+            return fail("Gradle inventory lists a build twice".to_string());
+        }
+        Ok(GradleInventory { tree: tree.to_string(), builds: read })
+    }
+
+    pub fn write(&self) -> Json {
+        let builds = self.builds.iter().map(|build| {
+            let configurations = build.configurations.iter().map(write_configuration).collect();
+            object(vec![("build", Some(Json::text(&build.path))), ("configurations", Some(Json::List(configurations)))])
+        });
+        object(vec![("schemaVersion", Some(Json::Number(SCHEMA_VERSION))), ("tree", Some(Json::text(&self.tree))), ("builds", Some(Json::List(builds.collect())))])
+    }
+}
+
+fn read_build(raw: &Json) -> Outcome<Build> {
+    let path = raw.get("build").and_then(|build| build.as_text());
+    let (Some(path), Some(listed)) = (path, raw.get("configurations").and_then(|configurations| configurations.as_list())) else {
+        return fail("Gradle inventory has a malformed build".to_string());
+    };
+    let configurations = listed.iter().map(|raw: &Json| read_configuration(raw, path)).collect::<Outcome<Vec<Configuration>>>()?;
+    check_ids(path, &configurations)?;
+    Ok(Build { path: path.to_string(), configurations })
+}
+
+// ---- Writing ----
+
+/// An object with the fields that are there.
+fn object(entries: Vec<(&str, Option<Json>)>) -> Json {
+    Json::Object(Object::of(entries.into_iter().filter_map(|(name, value)| value.map(|value| (name, value))).collect()))
+}
+
+fn text_of(text: &Option<String>) -> Option<Json> {
+    text.as_ref().map(|text| Json::text(text))
+}
+
+fn write_coordinates(coordinates: &Coordinates) -> Json {
+    object(vec![("group", Some(Json::text(&coordinates.group))), ("name", Some(Json::text(&coordinates.name))), ("version", Some(Json::text(&coordinates.version)))])
+}
+
+fn write_rich(constraint: &VersionConstraint) -> Json {
+    object(vec![
+        ("strictVersion", Some(Json::text(&constraint.strict))),
+        ("requiredVersion", Some(Json::text(&constraint.required))),
+        ("preferredVersion", Some(Json::text(&constraint.preferred))),
+        ("rejectedVersions", Some(list_of(&constraint.rejected))),
+        ("branch", Some(text_of(&constraint.branch).unwrap_or(Json::Null))),
+    ])
+}
+
+fn write_constraint(constraint: &Constraint) -> Json {
+    object(vec![
+        ("group", Some(Json::text(&constraint.group))),
+        ("name", Some(Json::text(&constraint.name))),
+        ("version", text_of(&constraint.version)),
+        ("versionConstraint", constraint.rich.as_ref().map(write_rich)),
+    ])
+}
+
+fn write_declaration(declaration: &Declaration) -> Json {
+    let constraint = &declaration.constraint;
+    let flag = |is_set: bool| if is_set { Some(Json::Bool(true)) } else { None };
+    object(vec![
+        ("group", Some(Json::text(&constraint.group))),
+        ("name", Some(Json::text(&constraint.name))),
+        ("version", text_of(&constraint.version)),
+        ("reason", text_of(&declaration.reason)),
+        ("versionConstraint", constraint.rich.as_ref().map(write_rich)),
+        ("strict", flag(declaration.is_strict)),
+        ("moved", flag(declaration.is_moved)),
+    ])
+}
+
+fn write_configuration(configuration: &Configuration) -> Json {
+    let unresolved = configuration.unresolved.iter().map(|entry| object(vec![("requested", Some(Json::text(&entry.requested))), ("failure", Some(Json::text(&entry.failure)))]));
+    let edges = configuration.edges.iter().map(|edge| {
+        object(vec![("from", Some(Json::text(&edge.from))), ("to", Some(Json::text(&edge.to))), ("constraint", Some(Json::Bool(edge.is_constraint)))])
+    });
+    object(vec![
+        ("id", Some(Json::text(&configuration.id))),
+        ("kind", Some(Json::text(&configuration.kind))),
+        ("resolved", Some(Json::List(configuration.resolved.iter().map(write_coordinates).collect()))),
+        ("unresolved", Some(Json::List(unresolved.collect()))),
+        ("declared", Some(Json::List(configuration.declared.iter().map(write_declaration).collect()))),
+        ("constraints", configuration.constraints.as_ref().map(|constraints| Json::List(constraints.iter().map(write_constraint).collect()))),
+        ("strictConstraints", configuration.strict_constraints.as_ref().map(|constraints| Json::List(constraints.iter().map(write_coordinates).collect()))),
+        ("edges", Some(Json::List(edges.collect()))),
+        ("error", text_of(&configuration.error)),
+    ])
+}
+
+// ---- Running Gradle ----
+
+/// What the tools add to a run.
+#[derive(Clone, Debug, Default)]
+pub struct Additions {
+    /// Init scripts, before the inventory's own so that their hooks run first.
+    pub init_scripts: Vec<String>,
+    pub system_properties: Vec<(String, String)>,
+}
+
+/// Runs the init script in every one of `builds` and collects what it wrote, nested builds included. Each
+/// build's manifest, from Gradle's own model, must be met: every project exported, and every nested build
+/// too (one that the run didn't configure has to be configured itself). `root` is the repository's absolute
+/// path, and becomes `<repository>` in failures.
+pub fn run(machine: &dyn Machine, root: &str, builds: &[String], tree: &str, additions: &Additions) -> Outcome<GradleInventory> {
+    let wrapper = paths::join(&[root, "gradlew"]);
+    if files::entry(&wrapper)?.is_none() {
+        return fail("supply-chain.json lists Gradle builds, but the repository has no ./gradlew".to_string());
+    }
+    // Gradle prints the real path, which may not be the one it was given.
+    let failures = RepositoryRoot::new(&[root.to_string(), files::real_path(root)?])?;
+    let mut collected: Ordered<Vec<Configuration>> = Ordered::new();
+    let mut nested: BTreeSet<String> = BTreeSet::new();
+    for build in builds {
+        if files::entry(&paths::join(&[root, build]))?.is_none() {
+            return fail(format!("supply-chain.json lists Gradle build {}, which doesn't exist", build));
+        }
+        if collected.has(&build_path(build)) {
+            continue;
+        }
+        let written = export(machine, root, &wrapper, build, additions)?;
+        if !written.iter().any(|output| output.build == build_path(build)) {
+            return fail(format!("Gradle inventory of build {} wrote no output for it", build));
+        }
+        for output in written {
+            nested.extend(output.nested);
+            collected.get_or_add(&output.build, || output.configurations);
+        }
+    }
+    let mut missing: Vec<String> = nested.into_iter().filter(|build| !collected.has(build)).collect();
+    if !missing.is_empty() {
+        missing.sort_by(|left, right| by_code_units(left, right));
+        return fail(format!("Gradle builds that weren't inventoried (list them in supply-chain.json gradle.builds): {}", missing.join(", ")));
+    }
+    let builds = collected.into_entries().into_iter().map(|(path, configurations)| {
+        Build { path, configurations: configurations.into_iter().map(|configuration| failures.leave_out(configuration)).collect() }
+    });
+    Ok(GradleInventory { tree: tree.to_string(), builds: builds.collect() })
+}
+
+fn export(machine: &dyn Machine, root: &str, wrapper: &str, build: &str, additions: &Additions) -> Outcome<Vec<BuildOutput>> {
+    let scripts = TemporaryFolder::new("supply-chain-gradle-script-")?;
+    let script = scripts.file("supply-chain-inventory.init.gradle");
+    files::write(&script, INIT_SCRIPT.as_bytes())?;
+    let output = TemporaryFolder::new("supply-chain-gradle-")?;
+    let mut arguments = vec!["-p".to_string(), build.to_string()];
+    for script in additions.init_scripts.iter().chain([&script]) {
+        arguments.extend(["--init-script".to_string(), script.clone()]);
+    }
+    arguments.push(format!("-DsupplyChain.out={}", output.path()));
+    arguments.extend(additions.system_properties.iter().map(|(name, value)| format!("-D{}={}", name, value)));
+    // A daemon that's reused keeps the sandbox it started in, so none is.
+    arguments.extend(["--no-daemon", "--no-configuration-cache", "--quiet", "supplyChainInventory"].map(|argument| argument.to_string()));
+    let arguments: Vec<&str> = arguments.iter().map(|argument| argument.as_str()).collect();
+    // The build is the repository's own code, so it gets no credentials.
+    let command = Command::new(wrapper, &arguments).within(root).with_environment(without_credentials(machine.environment()));
+    let finished = machine.run(&command)?;
+    if finished.code != 0 {
+        return fail(format!("Gradle inventory of build {} failed with exit code {}: {}", build, finished.code, failure_details(&finished.errors_text())));
+    }
+    read_output(output.path(), build)
+}
+
+fn build_path(path: &str) -> String {
+    let normal = paths::normalize(path);
+    match normal.strip_suffix('/') {
+        Some("") | None => normal,
+        Some(folder) => folder.to_string(),
+    }
+}
+
+#[derive(Default)]
+struct BuildOutput {
+    build: String,
+    configurations: Vec<Configuration>,
+    nested: Vec<String>,
+}
+
+/// What a build's files said so far.
+#[derive(Default)]
+struct Written {
+    configurations: Option<Vec<Configuration>>,
+    projects: BTreeSet<String>,
+    has_settings: bool,
+    /// Its projects and nested builds.
+    manifest: Option<(Vec<String>, Vec<String>)>,
+}
+
+/// What one run wrote, by build, each checked against its manifest.
+fn read_output(folder: &str, requested: &str) -> Outcome<Vec<BuildOutput>> {
+    let mut names: Vec<String> = files::names(folder)?.into_iter().filter(|name| name.ends_with(".json")).collect();
+    names.sort_by(|left, right| by_code_units(left, right));
+    let mut builds: Ordered<Written> = Ordered::new();
+    for name in names {
+        let malformed = |what: &str| fail(format!("Gradle inventory of build {}: {} {}", requested, name, what));
+        let content = Json::parse(&files::read_text(&paths::join(&[folder, &name]))?)?;
+        let field = |field: &str| content.get(field).and_then(|value| value.as_text());
+        let (Some(build), Some(project)) = (field("build"), field("project")) else {
+            return malformed("is malformed");
+        };
+        // An older script's output would read as having no strict pins.
+        if !has_schema(&content) {
+            return malformed(&format!("has schemaVersion {}, not {}", shown(content.get("schemaVersion")), SCHEMA_VERSION));
+        }
+        let written = builds.get_or_add(&build_path(&paths::join(&[requested, build])), Written::default);
+        if project == "manifest" {
+            let listed = |field: &str| content.dig(&["manifest", field]).and_then(texts);
+            let (Some(projects), Some(nested)) = (listed("projects"), listed("nestedBuilds")) else {
+                return malformed("has a malformed manifest");
+            };
+            written.manifest = Some((projects, nested.iter().map(|child| build_path(&paths::join(&[requested, child]))).collect()));
+            continue;
+        }
+        let Some(listed) = content.get("configurations").and_then(|configurations| configurations.as_list()) else {
+            return malformed("has no configurations");
+        };
+        let place = format!("{}/{}", requested, name);
+        let read = listed.iter().map(|raw: &Json| read_configuration(raw, &place)).collect::<Outcome<Vec<Configuration>>>()?;
+        written.configurations.get_or_insert_with(Vec::new).extend(read);
+        if project == "settings" {
+            written.has_settings = true;
+        } else {
+            written.projects.insert(project.to_string());
+        }
+    }
+    let mut outputs = Vec::new();
+    for (build, written) in builds.into_entries() {
+        // A build with only a manifest isn't one that was exported.
+        let Some(configurations) = written.configurations else {
+            continue;
+        };
+        let Some((projects, nested)) = written.manifest else {
+            return fail(format!("Gradle inventory of build {} wrote no manifest", build));
+        };
+        // The settings classpath has a file of its own, even when it's empty.
+        if !written.has_settings {
+            return fail(format!("Gradle inventory of build {} wrote no settings output", build));
+        }
+        let missing: Vec<String> = projects.into_iter().filter(|project| !written.projects.contains(project)).collect();
+        if !missing.is_empty() {
+            return fail(format!("Gradle inventory of build {} has no output for project(s) {}", build, missing.join(", ")));
+        }
+        check_ids(&build, &configurations)?;
+        outputs.push(BuildOutput { build, configurations, nested });
+    }
+    Ok(outputs)
+}
+
+static LINE_END: Lazy = Lazy::new(r"\r?\n", "");
+static NEXT_SECTION: Lazy = Lazy::new(r"^\s*(?:\* (?:Try:|Exception is:|Get more help)|BUILD FAILED|[Uu]sage:)", "");
+const LAST_LINES: usize = 5;
+
+/// Gradle's own description of the problem, or else the line that says most.
+pub fn failure_details(errors: &str) -> String {
+    let lines = LINE_END.split(trim(errors));
+    if let Some(problem) = lines.iter().position(|line| line.contains("* What went wrong:")) {
+        let following = lines[problem + 1..].iter().take_while(|line| !NEXT_SECTION.test(line));
+        let block = [&lines[problem]].into_iter().chain(following).map(|line| trim(line)).filter(|line| !line.is_empty());
+        return block.collect::<Vec<&str>>().join(" / ");
+    }
+    let is_reported = |line: &&String| line.contains("Gradle inventory of build ") && line.contains("failed");
+    let telling = lines.iter().find(|line| line.contains("Caused by:")).or(lines.iter().find(is_reported));
+    match telling {
+        Some(line) => trim(line).to_string(),
+        None => lines[lines.len().saturating_sub(LAST_LINES)..].join(" / "),
+    }
+}
+
+// ---- The repository's root in failures ----
+
+const REPOSITORY: &str = "<repository>";
+
+static PARENT: Lazy = Lazy::new(r"\/(?:\.|%2e){2}(?=\/|$)", "i");
+
+/// Replaces the repository's root in texts, as a path or in a `file:` URI. Builds of one repository run from
+/// different folders, and a failure that names a file in it must compare equal across them.
+///
+/// Only a whole root counts: at the start of the text or after a space, a quote or an opening bracket, and
+/// before the end of the text, a quote, a closing bracket or a `/`. A URI has it encoded, as Gradle prints
+/// it. What follows, up to a space, quote or closing bracket, can't go up with `..`. Anything else stays,
+/// so a failure that still differs fails.
+pub struct RepositoryRoot {
+    pattern: Regex,
+}
+
+impl RepositoryRoot {
+    pub fn new(roots: &[String]) -> Outcome<RepositoryRoot> {
+        if let Some(root) = roots.iter().find(|root| !root.starts_with('/')) {
+            return fail(format!("repository root {} isn't an absolute path", root));
+        }
+        let paths = alternatives(roots.to_vec());
+        let uris = alternatives(roots.iter().map(|root| file_path(root)).collect());
+        let before = r#"(?<=^|[\s"'(\[])"#;
+        let after = r#"(?=$|["')\]]|/(?!\.\.(?:$|[/\s"')\],:])))"#;
+        Ok(RepositoryRoot { pattern: Regex::new(&format!("{}(?:(file:(?://)?)(?:{})|(?:{})){}", before, uris, paths, after), "") })
+    }
+
+    pub fn without(&self, text: &str) -> String {
+        let mut path_end = 0;
+        // Where the path that follows goes up for the last time, literally and in any encoding.
+        let (mut last_parent, mut last_uri_parent) = (None, None);
+        self.pattern.replace_all(text, |found: &Match| {
+            let end = found.end();
+            // Each path is scanned once, even with several roots in it.
+            if end >= path_end {
+                let rest = &text[end..];
+                let suffix = &rest[..rest.find(|c: char| is_space(c) || "\"')]".contains(c)).unwrap_or(rest.len())];
+                path_end = end + suffix.len();
+                (last_parent, last_uri_parent) = (None, None);
+                for parent in PARENT.all(suffix) {
+                    last_uri_parent = Some(end + parent.start());
+                    if parent.whole() == "/.." {
+                        last_parent = last_uri_parent;
+                    }
+                }
+            }
+            let parent = if found.group(1).is_some() { last_uri_parent } else { last_parent };
+            if parent.is_some_and(|parent| parent >= end) { found.whole().to_string() } else { format!("{}{}", found.group_or_empty(1), REPOSITORY) }
+        })
+    }
+
+    fn leave_out(&self, configuration: Configuration) -> Configuration {
+        let unresolved = configuration.unresolved.into_iter().map(|entry| Unresolved { failure: self.without(&entry.failure), ..entry });
+        Configuration { unresolved: unresolved.collect(), error: configuration.error.map(|error| self.without(&error)), ..configuration }
+    }
+}
+
+/// Longer ones first, so that one that ends inside another can't cut it short.
+fn alternatives(forms: Vec<String>) -> String {
+    let mut forms = distinct(forms);
+    forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+    forms.iter().map(|form| escaped(form)).collect::<Vec<String>>().join("|")
+}
+
+// ---- What an inventory says ----
+
+/// `:runtimeClasspath` for the root build, `buildSrc/:runtimeClasspath` for another.
+pub fn location(build: &str, configuration: &str) -> String {
+    if build == "." { configuration.to_string() } else { format!("{}/{}", build, configuration) }
+}
+
+/// Where each `group:name` is pinned to a strict version. The tools never move such a pin, nor plan what
+/// would need it moved. Only the locations that a change touches count: Gradle itself pins its embedded
+/// Kotlin on every buildscript and settings classpath, which says nothing about the project's own.
+#[derive(Clone, Debug, Default)]
+pub struct StrictPins {
+    by_name: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl StrictPins {
+    pub fn of(inventory: Option<&GradleInventory>) -> StrictPins {
+        let mut pins = StrictPins::default();
+        for (build, configuration) in inventory.into_iter().flat_map(configurations) {
+            let declared = configuration.declared.iter().filter(|declared| declared.is_strict).map(|declared| declared.constraint.coordinates());
+            let is_strict = |constraint: &&Constraint| constraint.rich.as_ref().is_some_and(|rich| !rich.strict.is_empty());
+            let constrained: Vec<String> = match (&configuration.constraints, &configuration.strict_constraints) {
+                (Some(constraints), _) => constraints.iter().filter(is_strict).map(|constraint| constraint.coordinates()).collect(),
+                (None, Some(strict)) => strict.iter().map(|constraint| format!("{}:{}", constraint.group, constraint.name)).collect(),
+                (None, None) => Vec::new(),
+            };
+            for name in declared.chain(constrained) {
+                pins.by_name.entry(name).or_default().insert(location(build, &configuration.id));
+            }
+        }
+        pins
+    }
+
+    /// Those of `locations` that pin `name`, sorted.
+    pub fn among(&self, name: &str, locations: &[String]) -> Vec<String> {
+        let pinned = self.by_name.get(name);
+        let mut found = distinct(locations.iter().filter(|location| pinned.is_some_and(|pinned| pinned.contains(*location))).cloned().collect());
+        found.sort_by(|left, right| by_code_units(left, right));
+        found
+    }
+}
+
+/// Why a pinned one is left alone.
+pub fn strict_pin_note(name: &str, locations: &[String]) -> String {
+    format!("{} is pinned with strictly(...) at {}: the owner's pin, which the tools never move", name, locations.join(", "))
+}
+
+/// Each configuration, with its build's path.
+pub fn configurations(inventory: &GradleInventory) -> Vec<(&str, &Configuration)> {
+    inventory.builds.iter().flat_map(|build| build.configurations.iter().map(|configuration| (build.path.as_str(), configuration))).collect()
+}
+
+/// Every module version, with the configurations that resolve it.
+pub fn located(inventory: &GradleInventory) -> Vec<Located> {
+    let mut by_version: Ordered<Located> = Ordered::new();
+    for (build, configuration) in configurations(inventory) {
+        for module in &configuration.resolved {
+            let version = PackageVersion::new(Ecosystem::Maven, &format!("{}:{}", module.group, module.name), &module.version);
+            let located = by_version.get_or_add(&version.key(), || Located { version: version.clone(), locations: Vec::new() });
+            located.locations.push(location(build, &configuration.id));
+        }
+    }
+    by_version.into_values()
+}
+
+/// The configurations that didn't resolve whole, unless they're ignored.
+pub fn resolution_problems(inventory: &GradleInventory, ignored: &[String]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (build, configuration) in configurations(inventory) {
+        let place = location(build, &configuration.id);
+        if ignored.contains(&place) {
+            continue;
+        }
+        problems.extend(configuration.error.iter().map(|error| format!("Gradle {} didn't resolve: {}", place, error)));
+        problems.extend(configuration.unresolved.iter().map(|missing| format!("Gradle {} couldn't resolve {}: {}", place, missing.requested, missing.failure)));
+    }
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WHOLE: &str = r#"{"schemaVersion":3,"tree":"t","builds":[{"build":".","configurations":[{"id":":run","kind":"project","resolved":[{"group":"g","name":"a","version":"1"}],"unresolved":[{"requested":"g:b:2","failure":"gone"}],"declared":[{"group":"g","name":"a","version":"1","reason":"why","versionConstraint":{"strictVersion":"1","requiredVersion":"1","preferredVersion":"","rejectedVersions":["2"],"branch":null},"strict":true}],"constraints":[{"group":"g","name":"c"}],"edges":[{"from":"root","to":"g:a:1","constraint":false}],"error":"broken"}]}]}"#;
+
+    fn whole() -> GradleInventory {
+        GradleInventory::read(&Json::parse(WHOLE).unwrap(), "t", &[".".to_string()]).unwrap()
+    }
+
+    #[test]
+    fn writes_what_it_reads() {
+        assert_eq!(whole().write().compact(), WHOLE);
+        assert_eq!(resolution_problems(&whole(), &[]), ["Gradle :run didn't resolve: broken", "Gradle :run couldn't resolve g:b:2: gone"]);
+        assert_eq!(resolution_problems(&whole(), &[":run".to_string()]).len(), 0);
+        assert_eq!(located(&whole())[0].locations, [":run"]);
+        let pins = StrictPins::of(Some(&whole()));
+        assert_eq!(pins.among("g:a", &[":test".to_string(), ":run".to_string()]), [":run"]);
+        assert_eq!(pins.among("g:c", &[":run".to_string()]).len(), 0);
+    }
+
+    #[test]
+    fn refuses_an_inventory_with_holes() {
+        let failing = |from: &str, to: &str| {
+            let raw = Json::parse(&WHOLE.replace(from, to)).unwrap();
+            GradleInventory::read(&raw, "t", &[".".to_string()]).unwrap_err().message().to_string()
+        };
+        assert_eq!(failing(r#""schemaVersion":3"#, r#""schemaVersion":2"#), "Gradle inventory: schemaVersion must be 3");
+        assert_eq!(failing(r#""tree":"t""#, r#""tree":"u""#), "Gradle inventory was made from u, not t");
+        assert_eq!(failing(r#""build":".""#, r#""build":"x""#), "Gradle inventory covers builds x, missing . from supply-chain.json");
+        assert_eq!(failing(r#""edges":["#, r#""other":["#), "Gradle inventory (.): :run.edges must be a list");
+        assert_eq!(failing(r#""strict":true"#, r#""strict":false"#), "Gradle inventory: a declaration's strict flag must be true when present");
+        assert_eq!(failing(r#""version":"1"}],"unresolved"#, r#""version":""}],"unresolved"#), "Gradle inventory (.): :run has a malformed version");
+        assert_eq!(failing(r#""kind":"project""#, r#""kind":"x""#), "Gradle inventory (.): malformed configuration");
+    }
+
+    #[test]
+    fn finds_the_problem_in_gradles_output() {
+        let output = "noise\n* What went wrong:\r\nA problem\n\n  > cause\n* Try:\n> stack";
+        assert_eq!(failure_details(output), "* What went wrong: / A problem / > cause");
+        assert_eq!(failure_details("a\n  Caused by: x\nb"), "Caused by: x");
+        assert_eq!(failure_details("1\n2\n3\n4\n5\n6\n"), "2 / 3 / 4 / 5 / 6");
+    }
+
+    #[test]
+    fn leaves_only_whole_roots_out() {
+        let root = RepositoryRoot::new(&["/r".to_string(), "/r/a b".to_string()]).unwrap();
+        for (text, expected) in [
+            ("in /r/lib and '/r'", "in <repository>/lib and '<repository>'"),
+            ("file:///r/lib file:/r/x", "file://<repository>/lib file:<repository>/x"),
+            ("file:/r/a%20b/c", "file:<repository>/c"),
+            ("/r/a b/c", "<repository>/c"),
+            ("/r-other /other/r /r. /r: x https://r/r/", "/r-other /other/r /r. /r: x https://r/r/"),
+            ("/r/lib/../../shared", "/r/lib/../../shared"),
+            ("/r/%2E%2e/x file:/r/%2E%2e/x", "<repository>/%2E%2e/x file:/r/%2E%2e/x"),
+            ("/r/..cache/.../x", "<repository>/..cache/.../x"),
+        ] {
+            assert_eq!(root.without(text), expected);
+        }
+        assert!(RepositoryRoot::new(&["r".to_string()]).is_err());
+    }
+
+    /// A repository whose `gradlew` writes `outputs` for each run.
+    fn repository(outputs: &[(&str, &str)]) -> TemporaryFolder {
+        let folder = TemporaryFolder::new("gradle-test-").unwrap();
+        for (name, content) in outputs {
+            files::write(&folder.file(name), content.as_bytes()).unwrap();
+        }
+        let script = "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in -DsupplyChain.out=*) out=\"${a#*=}\";; esac; done\n[ -z \"$GH_TOKEN\" ] || exit 9\ncp ./*.json \"$out\"\n";
+        files::write(&folder.file("gradlew"), script.as_bytes()).unwrap();
+        platform::process::run(&Command::new("chmod", &["+x", &folder.file("gradlew")])).unwrap();
+        folder
+    }
+
+    fn exported(outputs: &[(&str, &str)]) -> Outcome<GradleInventory> {
+        let folder = repository(outputs);
+        run(&platform::machine::ThisMachine::new(), folder.path(), &[".".to_string()], "t", &Additions::default())
+    }
+
+    #[test]
+    fn collects_what_gradle_wrote_against_its_manifest() {
+        let settings = ("s.json", r#"{"schemaVersion":3,"build":".","project":"settings","configurations":[]}"#);
+        let project = ("p.json", r#"{"schemaVersion":3,"build":".","project":":","configurations":[{"id":":run","kind":"project","resolved":[],"unresolved":[],"declared":[],"edges":[]}]}"#);
+        let manifest = ("m.json", r#"{"schemaVersion":3,"build":".","project":"manifest","manifest":{"projects":[":"],"nestedBuilds":[]}}"#);
+        let nested = ("m.json", r#"{"schemaVersion":3,"build":".","project":"manifest","manifest":{"projects":[":"],"nestedBuilds":["buildSrc"]}}"#);
+        assert_eq!(exported(&[settings, project, manifest]).unwrap().builds[0].configurations.len(), 1);
+        let failing = |outputs: &[(&str, &str)]| exported(outputs).unwrap_err().message().to_string();
+        assert_eq!(failing(&[settings, project]), "Gradle inventory of build . wrote no manifest");
+        assert_eq!(failing(&[project, manifest]), "Gradle inventory of build . wrote no settings output");
+        assert_eq!(failing(&[settings, manifest]), "Gradle inventory of build . has no output for project(s) :");
+        assert_eq!(failing(&[settings, project, nested]), "Gradle builds that weren't inventoried (list them in supply-chain.json gradle.builds): buildSrc");
+        assert_eq!(failing(&[]), "Gradle inventory of build . failed with exit code 1: cp: cannot stat './*.json': No such file or directory");
+    }
+}

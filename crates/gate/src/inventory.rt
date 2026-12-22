@@ -1,0 +1,183 @@
+//! What one side of a comparison has installed, read from its tree: every npm lockfile and the Gradle
+//! inventory made from it, joined into located package versions for the advisory scan, and its actions.
+//!
+//! A tree has the lockfiles and builds that are configured or else, so that an ecosystem is never skipped
+//! for lack of configuration, `package-lock.json` and the root Gradle build when they're there. Base and
+//! head each have their own: head may add the first build, or remove the last.
+
+use data::failure::{fail, Outcome};
+use data::json::Json;
+use data::ordered::Ordered;
+use platform::paths;
+use versions::scheme::Ecosystem;
+
+use crate::actions_inventory::{self, ActionsInventory};
+use crate::config::Config;
+use crate::findings::Located;
+use crate::gradle::{self, GradleInventory};
+use crate::npm_lock::{bundle_problems, locked_packages, LockedPackage};
+use crate::package::PackageVersion;
+use crate::tree::Tree;
+
+#[derive(Clone, Debug)]
+pub struct NpmLockfile {
+    pub path: String,
+    pub packages: Vec<LockedPackage>,
+    /// Bundles that it doesn't record whole.
+    pub bundle_problems: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Inventory {
+    pub npm: Vec<NpmLockfile>,
+    pub gradle: Option<GradleInventory>,
+    pub actions: ActionsInventory,
+}
+
+/// What to read from a tree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeSources {
+    pub lockfiles: Vec<String>,
+    pub gradle_builds: Vec<String>,
+}
+
+const LOCKFILE: &str = "package-lock.json";
+const SHRINKWRAP: &str = "npm-shrinkwrap.json";
+const GRADLE_ROOT_FILES: [&str; 4] = ["settings.gradle.kts", "settings.gradle", "build.gradle.kts", "build.gradle"];
+
+/// Whether a lockfile that npm doesn't read is a failure, as it is unless the tree is a baseline or only
+/// its Gradle builds are wanted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shadowed {
+    Refused,
+    Allowed,
+}
+
+pub fn sources_of(tree: &dyn Tree, config: &Config, shadowed: Shadowed) -> Outcome<TreeSources> {
+    let is_there = |path: &str| Ok(tree.read(path)?.is_some());
+    let lockfiles = match &config.lockfiles {
+        Some(lockfiles) => lockfiles.clone(),
+        None if is_there(LOCKFILE)? => vec![LOCKFILE.to_string()],
+        None => Vec::new(),
+    };
+    if shadowed == Shadowed::Refused {
+        if config.lockfiles.is_none() && is_there(SHRINKWRAP)? {
+            return fail(format!("{} has {}: npm installs from the shrinkwrap; list {} in supply-chain.json npm.lockfiles instead", tree.id(), SHRINKWRAP, SHRINKWRAP));
+        }
+        for path in lockfiles.iter().filter(|path| paths::name(path) == LOCKFILE) {
+            let shrinkwrap = paths::join(&[&paths::parent(path), SHRINKWRAP]);
+            if is_there(&shrinkwrap)? {
+                return fail(format!("{} in {} is shadowed by {}: npm installs from the shrinkwrap; list {} in supply-chain.json npm.lockfiles instead", path, tree.id(), shrinkwrap, shrinkwrap));
+            }
+        }
+    }
+    let gradle_builds = match &config.gradle_builds {
+        Some(builds) => builds.clone(),
+        None => {
+            let found = GRADLE_ROOT_FILES.iter().map(|file| is_there(file)).collect::<Outcome<Vec<bool>>>()?;
+            if found.contains(&true) { vec![".".to_string()] } else { Vec::new() }
+        }
+    };
+    Ok(TreeSources { lockfiles, gradle_builds })
+}
+
+/// What a lockfile that isn't in the tree means.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MissingLockfile {
+    Failure,
+    /// Base may not have one that head adds.
+    Empty,
+}
+
+/// Reads the tree. `gradle` is the inventory made from it, which there must be if it has builds.
+pub fn read(tree: &dyn Tree, sources: &TreeSources, missing: MissingLockfile, gradle: Option<&GradleInventory>) -> Outcome<Inventory> {
+    let mut npm = Vec::new();
+    for path in &sources.lockfiles {
+        let Some(text) = tree.read(path)? else {
+            if missing == MissingLockfile::Failure {
+                return fail(format!("{} isn't in {}, but supply-chain.json lists it", path, tree.id()));
+            }
+            npm.push(NpmLockfile { path: path.clone(), packages: Vec::new(), bundle_problems: Vec::new() });
+            continue;
+        };
+        let Ok(lock) = Json::parse(&text) else {
+            return fail(format!("{} in {} isn't JSON", path, tree.id()));
+        };
+        npm.push(NpmLockfile { path: path.clone(), packages: locked_packages(&lock)?, bundle_problems: bundle_problems(&lock)? });
+    }
+    let has_builds = !sources.gradle_builds.is_empty();
+    if has_builds && gradle.is_none() {
+        return fail(format!("{} has Gradle builds ({}), but no Gradle inventory was given for it", tree.id(), sources.gradle_builds.join(", ")));
+    }
+    Ok(Inventory { npm, gradle: gradle.filter(|_| has_builds).cloned(), actions: actions_inventory::read(tree)? })
+}
+
+/// Where a locked package is: its path, after the lockfile's folder.
+pub fn npm_location(lockfile: &str, path: &str) -> String {
+    let folder = paths::parent(lockfile);
+    if folder == "." { path.to_string() } else { format!("{}/{}", folder, path) }
+}
+
+impl Inventory {
+    /// Whether there's nothing for the gate to check.
+    pub fn is_empty(&self) -> bool {
+        self.npm.is_empty() && self.gradle.is_none() && self.actions.files.is_empty()
+    }
+
+    /// Every npm and Maven version, with all its locations. Actions are located once they're resolved.
+    pub fn located(&self) -> Vec<Located> {
+        let mut by_version: Ordered<Located> = Ordered::new();
+        for lockfile in &self.npm {
+            for package in &lockfile.packages {
+                let version = PackageVersion::new(Ecosystem::Npm, &package.name, &package.version);
+                let located = by_version.get_or_add(&version.key(), || Located { version: version.clone(), locations: Vec::new() });
+                located.locations.push(npm_location(&lockfile.path, &package.path));
+            }
+        }
+        by_version.into_values().into_iter().chain(self.gradle.iter().flat_map(gradle::located)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::FakeTree;
+
+    const LOCK: &str = r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/a":{"version":"1.0.0"}}}"#;
+
+    fn sources(files: &[(&str, &str)], shadowed: Shadowed) -> Outcome<TreeSources> {
+        sources_of(&FakeTree::new(files), &Config::default_one(), shadowed)
+    }
+
+    #[test]
+    fn finds_what_isnt_configured() {
+        let found = sources(&[("package-lock.json", LOCK), ("build.gradle", "")], Shadowed::Refused).unwrap();
+        assert_eq!(found, TreeSources { lockfiles: vec!["package-lock.json".to_string()], gradle_builds: vec![".".to_string()] });
+        assert_eq!(sources(&[], Shadowed::Refused).unwrap(), TreeSources { lockfiles: vec![], gradle_builds: vec![] });
+    }
+
+    #[test]
+    fn refuses_a_lockfile_npm_doesnt_read() {
+        let files = [("package-lock.json", LOCK), ("npm-shrinkwrap.json", LOCK)];
+        assert_eq!(
+            sources(&files, Shadowed::Refused).unwrap_err().message(),
+            "tree has npm-shrinkwrap.json: npm installs from the shrinkwrap; list npm-shrinkwrap.json in supply-chain.json npm.lockfiles instead"
+        );
+        assert!(sources(&files, Shadowed::Allowed).is_ok());
+    }
+
+    #[test]
+    fn reads_lockfiles_at_their_folders() {
+        let tree = FakeTree::new(&[("tools/package-lock.json", LOCK), ("package-lock.json", LOCK)]);
+        let wanted = |lockfiles: &[&str], builds: &[&str]| TreeSources {
+            lockfiles: lockfiles.iter().map(|path| path.to_string()).collect(),
+            gradle_builds: builds.iter().map(|path| path.to_string()).collect(),
+        };
+        let inventory = read(&tree, &wanted(&["package-lock.json", "tools/package-lock.json", "gone.json"], &[]), MissingLockfile::Empty, None).unwrap();
+        assert_eq!(inventory.located()[0].locations, ["node_modules/a", "tools/node_modules/a"]);
+        assert!(!inventory.is_empty());
+        let failing = |sources: &TreeSources| read(&tree, sources, MissingLockfile::Failure, None).unwrap_err().message().to_string();
+        assert_eq!(failing(&wanted(&["gone.json"], &[])), "gone.json isn't in tree, but supply-chain.json lists it");
+        assert_eq!(failing(&wanted(&[], &["."])), "tree has Gradle builds (.), but no Gradle inventory was given for it");
+    }
+}

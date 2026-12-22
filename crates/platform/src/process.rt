@@ -15,6 +15,15 @@ pub fn own_environment() -> Environment {
     std::env::vars_os().map(|(name, value)| (name.to_string_lossy().to_string(), value.to_string_lossy().to_string())).collect()
 }
 
+/// Credentials that no tool the gate runs needs.
+const CREDENTIALS: [&str; 6] =
+    ["GITHUB_TOKEN", "GH_TOKEN", "GIT_FETCH_TOKEN", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"];
+
+/// `environment` for a program that may run a repository's own code or read its settings.
+pub fn without_credentials(environment: &Environment) -> Environment {
+    environment.iter().filter(|(name, _)| !CREDENTIALS.contains(&name.as_str())).map(|(name, value)| (name.clone(), value.clone())).collect()
+}
+
 /// A program to run. It gets no input and this process's environment unless told otherwise.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Command {

@@ -89,9 +89,27 @@ pub fn decoded(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// The path of `path`'s `file:` URL, as Node's `pathToFileURL` writes it.
+pub fn file_path(path: &str) -> String {
+    let mut written = String::new();
+    for byte in path.bytes() {
+        if byte <= b' ' || byte >= 0x7f || br##""#%<>?[\]^`{|}~"##.contains(&byte) {
+            written.push_str(&format!("%{:02X}", byte));
+        } else {
+            written.push(byte as char);
+        }
+    }
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_file_paths() {
+        assert_eq!(file_path("/a b/é~[1]/c-d_e.f"), "/a%20b/%C3%A9%7E%5B1%5D/c-d_e.f");
+    }
 
     #[test]
     fn knows_a_url_written_as_it_is_asked_for() {
