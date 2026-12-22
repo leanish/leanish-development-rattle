@@ -21,6 +21,12 @@ pub fn by_code_units(left: &str, right: &str) -> Ordering {
     }
 }
 
+/// `texts` in that order.
+pub fn sorted(mut texts: Vec<String>) -> Vec<String> {
+    texts.sort_by(|left, right| by_code_units(left, right));
+    texts
+}
+
 /// `localeCompare` for ASCII text: ICU's root collation, which Node uses for English. Text with
 /// any other character has no order here, so it falls back to code units after the ASCII part.
 pub fn by_locale(left: &str, right: &str) -> Ordering {

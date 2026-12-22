@@ -1,0 +1,487 @@
+//! The npm registry: publish times, versions, and who published them. Whatever its age, a version that
+//! replaces another fails when its publisher's identity breaks with the versions it replaces, as stolen
+//! tokens and hijacked publishes tend to look:
+//!
+//! - the replaced version had SLSA provenance, and this one has none or names another repository or workflow;
+//! - the replaced version had none, and this one's names a repository that it doesn't declare; or
+//! - neither has it, and this one's publisher had published no version up to the replaced one.
+//!
+//! An `identity` exception accepts all of a version's breaks. A package that the change adds has nothing to
+//! break with. Every provenance statement must name the exact package, version and locked sha512.
+
+use std::sync::Arc;
+
+use codec::{base64, sha2};
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::moment::Moment;
+use data::ordered::{distinct, Ordered};
+use pattern::Lazy;
+use platform::files::text_of;
+use platform::http::{fetch, Request};
+use platform::machine::Machine;
+use platform::work::Memo;
+
+use crate::exceptions::Exceptions;
+use crate::npm_lock::{LockedPackage, NPM_REGISTRY};
+use crate::package::PackageVersion;
+use crate::shape::dug_text;
+use crate::source_repos::npm_package_url;
+use versions::scheme::Ecosystem;
+
+const SLSA_PROVENANCE: &str = "https://slsa.dev/provenance/";
+
+/// What the gate reads of a package's registry document.
+#[derive(Clone, Debug)]
+pub struct Packument {
+    name: String,
+    times: Object,
+    pub versions: Object,
+}
+
+/// The replaced versions that shipped as their own tarball from npm's registry, each with the first
+/// integrity locked for it.
+pub type Baseline = Ordered<Option<String>>;
+
+pub fn identity_baseline(replaced: &[LockedPackage]) -> Baseline {
+    let from_npm = format!("{}/", NPM_REGISTRY);
+    let mut baseline = Baseline::new();
+    for copy in replaced {
+        if copy.is_bundled || !copy.resolved.as_ref().is_some_and(|resolved| resolved.starts_with(&from_npm)) {
+            continue;
+        }
+        let integrity = baseline.get_or_add(&copy.version, || None);
+        if integrity.is_none() {
+            *integrity = copy.integrity.clone();
+        }
+    }
+    baseline
+}
+
+/// The registry, each document and statement asked for once.
+pub struct NpmRegistry<'a> {
+    machine: &'a dyn Machine,
+    packuments: Memo<Arc<Packument>>,
+    statements: Memo<Statement>,
+}
+
+impl<'a> NpmRegistry<'a> {
+    pub fn new(machine: &'a dyn Machine) -> NpmRegistry<'a> {
+        NpmRegistry { machine, packuments: Memo::new(), statements: Memo::new() }
+    }
+
+    pub fn packument(&self, name: &str) -> Outcome<Arc<Packument>> {
+        self.packuments.get(name, || {
+            let response = fetch(self.machine, &Request::get(&npm_package_url(name)?).with_header("accept", "application/json"))?;
+            if !response.is_ok() {
+                return fail(format!("registry lookup of {} failed with HTTP {}", name, response.status));
+            }
+            let json = response.json()?;
+            let field = |field: &str| json.get(field).and_then(|value| value.as_object()).cloned();
+            match (field("time"), field("versions")) {
+                (Some(times), Some(versions)) => Ok(Arc::new(Packument { name: name.to_string(), times, versions })),
+                _ => fail(format!("registry entry of {} is malformed", name)),
+            }
+        })
+    }
+
+    /// The breaks of `package`'s identity with what it replaces, unless an exception accepts them.
+    pub fn identity_problems(&self, package: &LockedPackage, shipped: &Baseline, exceptions: &Exceptions, today: &str) -> Outcome<Vec<String>> {
+        let packument = self.packument(&package.name)?;
+        let candidate = match packument.provenance_url(&package.version)? {
+            Some(url) => Some(self.provenance(&url, &package.name, &package.version, package.integrity.as_deref())?),
+            None => None,
+        };
+        // One that the registry no longer lists has nothing to compare with.
+        let baseline: Vec<&(String, Option<String>)> = shipped.entries().iter().filter(|(version, _)| packument.versions.has(version)).collect();
+        if baseline.is_empty() {
+            return Ok(Vec::new());
+        }
+        let breaks = self.breaks(package, &packument, candidate, &baseline)?;
+        if breaks.is_empty() {
+            return Ok(breaks);
+        }
+        let version = PackageVersion::new(Ecosystem::Npm, &package.name, &package.version);
+        Ok(match exceptions.identity.iter().find(|exception| exception.covers(&version)) {
+            None => breaks,
+            Some(exception) if exception.has_expired(today) => vec![format!("{}: its identity exception expired on {}", package.label(), exception.expires)],
+            Some(_) => Vec::new(),
+        })
+    }
+
+    fn breaks(&self, package: &LockedPackage, packument: &Packument, candidate: Option<BuildSource>, baseline: &[&(String, Option<String>)]) -> Outcome<Vec<String>> {
+        let label = package.label();
+        let mut breaks = Vec::new();
+        let mut has_attested = false;
+        for (version, integrity) in baseline {
+            let Some(url) = packument.provenance_url(version)? else {
+                continue;
+            };
+            has_attested = true;
+            let Some(candidate) = &candidate else {
+                breaks.push(format!("{} has no provenance, but the version it replaces ({}) had it", label, version));
+                continue;
+            };
+            let was = self.provenance(&url, &package.name, version, integrity.as_deref())?;
+            if was != *candidate {
+                breaks.push(format!("{} was built from {}, but the version it replaces ({}) from {}", label, candidate.text(), version, was.text()));
+            }
+        }
+        if has_attested {
+            return Ok(breaks);
+        }
+        let versions: Vec<&str> = baseline.iter().map(|(version, _)| version.as_str()).collect();
+        if let Some(candidate) = candidate {
+            let repository = github_repository(&candidate.repository);
+            let mut is_declared = false;
+            for version in &versions {
+                let declared = packument.manifest(version)?.get("repository").and_then(declared_repository);
+                is_declared |= repository.is_some() && declared == repository;
+            }
+            if !is_declared {
+                breaks.push(format!("{} was built from {}, a repository the version it replaces ({}) doesn't declare", label, candidate.text(), versions.join(", ")));
+            }
+            return Ok(breaks);
+        }
+        let Some(publisher) = packument.publisher(&package.version)? else {
+            return fail(format!("registry names no publisher for {}", label));
+        };
+        if !packument.had_published(publisher, &versions)? {
+            breaks.push(format!("{} has no provenance and its publisher {} hadn't published any version up to the one it replaces", label, publisher));
+        }
+        Ok(breaks)
+    }
+
+    /// What the statement at `url` says it was built from, once it's known to describe exactly this version
+    /// with the locked sha512.
+    fn provenance(&self, url: &str, name: &str, version: &str, integrity: Option<&str>) -> Outcome<BuildSource> {
+        let statement = self.statements.get(url, || self.statement(url))?;
+        let Some(digest) = integrity.and_then(sha512_hex) else {
+            return fail(format!("no locked sha512 to bind {}@{}'s provenance to", name, version));
+        };
+        let encoded = name.strip_prefix('@').map_or(name.to_string(), |rest| format!("%40{}", rest));
+        if statement.subject != format!("pkg:npm/{}@{}", encoded, version) || statement.sha512 != digest {
+            return fail(format!("provenance at {} doesn't describe {}@{} as locked", url, name, version));
+        }
+        Ok(statement.source)
+    }
+
+    fn statement(&self, url: &str) -> Outcome<Statement> {
+        let response = fetch(self.machine, &Request::get(url).with_header("accept", "application/json"))?;
+        if !response.is_ok() {
+            return fail(format!("attestation lookup {} failed with HTTP {}", url, response.status));
+        }
+        match read_statement(&response.json()?) {
+            Some(statement) => Ok(statement),
+            None => fail(format!("unrecognized provenance at {}", url)),
+        }
+    }
+}
+
+const INSTALL_SCRIPTS: [&str; 3] = ["preinstall", "install", "postinstall"];
+static ISO_TIME: Lazy = Lazy::new(r"^\d{4}-\d{2}-\d{2}T", "");
+
+impl Packument {
+    fn manifest(&self, version: &str) -> Outcome<&Json> {
+        match self.versions.get(version).filter(|manifest| manifest.get("dist").and_then(|dist| dist.as_object()).is_some()) {
+            Some(manifest) => Ok(manifest),
+            None => fail(format!("registry has no valid manifest for {}@{}", self.name, version)),
+        }
+    }
+
+    /// Where the version's SLSA provenance is. A publish attestation alone isn't provenance.
+    fn provenance_url(&self, version: &str) -> Outcome<Option<String>> {
+        let Some(attestations) = self.manifest(version)?.dig(&["dist", "attestations"]) else {
+            return Ok(None);
+        };
+        if attestations.as_object().is_some_and(|attestations| !attestations.has("provenance")) {
+            return Ok(None);
+        }
+        let is_slsa = dug_text(attestations, &["provenance", "predicateType"]).is_some_and(|kind| kind.starts_with(SLSA_PROVENANCE));
+        let url = dug_text(attestations, &["url"]).filter(|url| url.starts_with(&format!("{}/-/npm/v1/attestations/", NPM_REGISTRY)));
+        match url.filter(|_| is_slsa) {
+            Some(url) => Ok(Some(url.to_string())),
+            None => fail(format!("registry has malformed attestations for {}@{}", self.name, version)),
+        }
+    }
+
+    fn publisher(&self, version: &str) -> Outcome<Option<&str>> {
+        Ok(dug_text(self.manifest(version)?, &["_npmUser", "name"]).filter(|name| !name.is_empty()))
+    }
+
+    /// Whether `publisher` published any version up to the latest of `versions`. Later ones don't count as
+    /// history.
+    fn had_published(&self, publisher: &str, versions: &[&str]) -> Outcome<bool> {
+        let mut cutoff = i64::MIN;
+        for version in versions {
+            cutoff = cutoff.max(self.published(version)?.milliseconds);
+        }
+        let mut had = false;
+        for (version, _) in self.versions.entries() {
+            // Every time is read, so that a missing one is never taken for history.
+            if self.published(version)?.milliseconds <= cutoff && !had {
+                had = self.publisher(version)? == Some(publisher);
+            }
+        }
+        Ok(had)
+    }
+
+    pub fn published(&self, version: &str) -> Outcome<Moment> {
+        let time = self.times.get(version).and_then(|time| time.as_text()).filter(|time| ISO_TIME.test(time));
+        match time.and_then(Moment::read) {
+            Some(published) => Ok(published),
+            None => fail(format!("registry has no valid publish time for {}@{}", self.name, version)),
+        }
+    }
+
+    /// The version's install scripts, as names and commands: a changed command counts as a new script.
+    fn install_scripts(&self, version: &str) -> Option<Vec<(&'static str, String)>> {
+        let scripts = self.manifest(version).ok()?.get("scripts");
+        let script = |name: &&'static str| scripts.and_then(|scripts| scripts.get(name)).and_then(|command| command.as_text()).map(|command| (*name, command.to_string()));
+        Some(INSTALL_SCRIPTS.iter().filter_map(script).collect())
+    }
+
+    /// What a person weighing the version early may want to know against the ones it replaces. It decides
+    /// nothing, and what the registry can't tell is said to be unknown.
+    pub fn release_signals(&self, version: &str, replaced: &[String]) -> Vec<String> {
+        let known: Vec<&String> = replaced.iter().filter(|previous| self.versions.get(previous).is_some_and(|manifest| manifest.as_object().is_some())).collect();
+        let provenance = match self.provenance_url(version) {
+            Err(_) => "provenance unknown",
+            Ok(Some(_)) => "has provenance",
+            Ok(None) => "no provenance",
+        };
+        vec![provenance.to_string(), self.publisher_signal(version, &known), self.scripts_signal(version, &known)]
+    }
+
+    fn publisher_signal(&self, version: &str, known: &[&String]) -> String {
+        let publisher = |version: &str| self.publisher(version).ok().flatten();
+        let Some(now) = publisher(version) else {
+            return "publisher unknown".to_string();
+        };
+        let before = distinct(known.iter().map(|previous| publisher(previous).unwrap_or("unknown").to_string()).collect());
+        if before.is_empty() {
+            format!("published by {}", now)
+        } else if before.iter().all(|name| name == now) {
+            format!("published by {}, as before", now)
+        } else {
+            format!("publisher changed: {} (before: {})", now, before.join(", "))
+        }
+    }
+
+    fn scripts_signal(&self, version: &str, known: &[&String]) -> String {
+        let Some(scripts) = self.install_scripts(version) else {
+            return "install scripts unknown".to_string();
+        };
+        let before: Vec<(&str, String)> = known.iter().filter_map(|previous| self.install_scripts(previous)).flatten().collect();
+        let names = |scripts: Vec<&(&'static str, String)>| scripts.iter().map(|(name, _)| *name).collect::<Vec<&str>>().join(", ");
+        let added: Vec<&(&'static str, String)> = scripts.iter().filter(|script| !before.contains(script)).collect();
+        if scripts.is_empty() {
+            "no install scripts".to_string()
+        } else if known.is_empty() {
+            format!("install scripts: {}", names(scripts.iter().collect()))
+        } else if !added.is_empty() {
+            format!("adds or changes install scripts: {}", names(added))
+        } else {
+            format!("install scripts as before: {}", names(scripts.iter().collect()))
+        }
+    }
+}
+
+// ---- Provenance ----
+
+/// The repository and workflow a statement names.
+#[derive(Clone, Debug, PartialEq)]
+struct BuildSource {
+    repository: String,
+    workflow: String,
+}
+
+impl BuildSource {
+    fn text(&self) -> String {
+        format!("{} ({})", self.repository, self.workflow)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Statement {
+    /// Its only subject, such as `pkg:npm/%40scope/name@1.0.0`.
+    subject: String,
+    /// The subject's digest, in hexadecimal.
+    sha512: String,
+    source: BuildSource,
+}
+
+fn read_statement(json: &Json) -> Option<Statement> {
+    let kind = |entry: &Json| dug_text(entry, &["predicateType"]).filter(|kind| kind.starts_with(SLSA_PROVENANCE)).map(|kind| kind.to_string());
+    let provenances: Vec<&Json> = json.get("attestations")?.as_list()?.iter().filter(|entry| kind(entry).is_some()).collect();
+    // With two, which one names the source would be a guess.
+    let [entry] = provenances.as_slice() else {
+        return None;
+    };
+    let kind = kind(entry)?;
+    let payload = dug_text(entry, &["bundle", "dsseEnvelope", "payload"])?;
+    let statement = Json::parse(&text_of(&base64::decode(payload))).ok()?;
+    let [subject] = statement.get("subject")?.as_list()?.as_slice() else {
+        return None;
+    };
+    // The entry's type chooses how the statement is read, so it must be the statement's own.
+    if dug_text(&statement, &["predicateType"]) != Some(&kind) {
+        return None;
+    }
+    let source = build_source(&kind, &statement).filter(|source| !source.repository.is_empty() && !source.workflow.is_empty())?;
+    Some(Statement {
+        subject: dug_text(subject, &["name"])?.to_string(),
+        sha512: dug_text(subject, &["digest", "sha512"])?.to_lowercase(),
+        source,
+    })
+}
+
+static CONFIG_SOURCE: Lazy = Lazy::new(r"^git\+(https:\/\/[^\s/@?#]+\/[^\s/@?#]+\/[^\s/@?#]+)@\S+$", "");
+
+/// The source in either version of SLSA that npm has used, written the same way for both so that they
+/// compare. A v0.2 URI is `git+https://<host>/<owner>/<repo>@<ref>`, and one with anything else is refused.
+fn build_source(kind: &str, statement: &Json) -> Option<BuildSource> {
+    match kind.strip_prefix(SLSA_PROVENANCE)? {
+        "v1" => {
+            let workflow = statement.dig(&["predicate", "buildDefinition", "externalParameters", "workflow"])?;
+            Some(BuildSource { repository: dug_text(workflow, &["repository"])?.to_string(), workflow: dug_text(workflow, &["path"])?.to_string() })
+        }
+        "v0.2" => {
+            let source = statement.dig(&["predicate", "invocation", "configSource"])?;
+            let repository = CONFIG_SOURCE.exec(dug_text(source, &["uri"])?)?.group(1)?.to_string();
+            Some(BuildSource { repository, workflow: dug_text(source, &["entryPoint"])?.to_string() })
+        }
+        _ => None,
+    }
+}
+
+static SPACES: Lazy = Lazy::new(r"\s+", "");
+
+/// The sha512 of a subresource integrity, in hexadecimal.
+pub fn sha512_hex(integrity: &str) -> Option<String> {
+    let hashes = SPACES.split(integrity);
+    let digest = hashes.iter().find_map(|hash| hash.strip_prefix("sha512-"))?;
+    Some(sha2::hex(&base64::decode(digest)))
+}
+
+/// A manifest's `repository`, as text or as an object with its `url`.
+fn declared_repository(value: &Json) -> Option<String> {
+    github_repository(if value.as_object().is_some() { dug_text(value, &["url"])? } else { value.as_text()? })
+}
+
+static GITHUB_URL: Lazy = Lazy::new(r"^(?:git\+)?(?:https?|ssh|git):\/\/(?:[^@/]+@)?github\.com\/([^/]+)\/([^/#?]+?)(?:\.git)?(?:[/#?].*)?$", "i");
+static GITHUB_SHORT: Lazy = Lazy::new(r"^(?:git@github\.com:|github:)?([\w.-]+)\/([\w.-]+?)(?:\.git)?$", "i");
+
+/// `owner/repo` in lower case. It's stricter than the lookup of source repositories, since identities are
+/// compared by it.
+fn github_repository(text: &str) -> Option<String> {
+    let found = GITHUB_URL.exec(text).or_else(|| GITHUB_SHORT.exec(text))?;
+    Some(format!("{}/{}", found.group_or_empty(1), found.group_or_empty(2)).to_lowercase())
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::fake::{FakeMachine, Reply};
+
+    pub fn locked(name: &str, version: &str) -> LockedPackage {
+        LockedPackage {
+            name: name.to_string(),
+            version: version.to_string(),
+            path: format!("node_modules/{}", name),
+            resolved: Some(format!("{}/{}/-/{}-{}.tgz", NPM_REGISTRY, name, name, version)),
+            is_bundled: false,
+            integrity: Some("sha512-q80=".to_string()),
+        }
+    }
+
+    const PLAIN: &str = r#"{"time":{"1.0.0":"2025-01-01T00:00:00Z","1.1.0":"2026-01-30T00:00:00Z","0.9.0":"2024-01-01T00:00:00Z"},
+        "versions":{"0.9.0":{"dist":{},"_npmUser":{"name":"eve"}},"1.0.0":{"dist":{},"_npmUser":{"name":"ann"},"repository":"github:o/a"},
+        "1.1.0":{"dist":{},"_npmUser":{"name":"USER"},"scripts":{"install":"x"}}}}"#;
+
+    fn attested(url: &str) -> String {
+        format!(r#"{{"dist":{{"attestations":{{"url":"{}/-/npm/v1/attestations/{}","provenance":{{"predicateType":"https://slsa.dev/provenance/v1"}}}}}},"repository":{{"url":"git+https://github.com/O/a.git"}}}}"#, NPM_REGISTRY, url)
+    }
+
+    fn statement(version: &str, repository: &str, sha512: &str) -> Reply {
+        let statement = format!(
+            r#"{{"predicateType":"https://slsa.dev/provenance/v1","subject":[{{"name":"pkg:npm/a@{}","digest":{{"sha512":"{}"}}}}],"predicate":{{"buildDefinition":{{"externalParameters":{{"workflow":{{"repository":"{}","path":".github/w.yml"}}}}}}}}}}"#,
+            version, sha512, repository
+        );
+        let payload = base64::encode(statement.as_bytes());
+        Reply::json(&format!(r#"{{"attestations":[{{"predicateType":"x"}},{{"predicateType":"https://slsa.dev/provenance/v1","bundle":{{"dsseEnvelope":{{"payload":"{}"}}}}}}]}}"#, payload))
+    }
+
+    fn problems(packument: &str, replies: Vec<(&str, Reply)>, exceptions: &str) -> Outcome<Vec<String>> {
+        let mut all = vec![("https://registry.npmjs.org/a", Reply::json(packument))];
+        all.extend(replies);
+        let machine = FakeMachine::new(all);
+        let exceptions = Exceptions::read(&Json::parse(exceptions).unwrap()).unwrap();
+        NpmRegistry::new(&machine).identity_problems(&locked("a", "1.1.0"), &identity_baseline(&[locked("a", "1.0.0")]), &exceptions, "2026-01-31")
+    }
+
+    #[test]
+    fn a_publisher_needs_history() {
+        assert_eq!(problems(&PLAIN.replace("USER", "eve"), vec![], "{}"), Ok(vec![]));
+        let broken = PLAIN.replace("USER", "mallory");
+        assert_eq!(problems(&broken, vec![], "{}").unwrap(), ["a@1.1.0 has no provenance and its publisher mallory hadn't published any version up to the one it replaces"]);
+        let exception = |expires: &str| format!(r#"{{"identity":[{{"package":"a","version":"1.1.0","reason":"r","expires":"{}"}}]}}"#, expires);
+        assert_eq!(problems(&broken, vec![], &exception("2026-01-31")), Ok(vec![]));
+        assert_eq!(problems(&broken, vec![], &exception("2026-01-30")).unwrap(), ["a@1.1.0: its identity exception expired on 2026-01-30"]);
+        assert!(problems(&broken.replace("2024-01-01T00:00:00Z", "x"), vec![], "{}").is_err());
+    }
+
+    #[test]
+    fn provenance_must_stay_the_same() {
+        let times = r#""time":{"1.0.0":"2025-01-01T00:00:00Z","1.1.0":"2026-01-30T00:00:00Z"}"#;
+        let both = format!(r#"{{{},"versions":{{"1.0.0":{},"1.1.0":{}}}}}"#, times, attested("a@1.0.0"), attested("a@1.1.0"));
+        let old = "https://registry.npmjs.org/-/npm/v1/attestations/a@1.0.0";
+        let new = "https://registry.npmjs.org/-/npm/v1/attestations/a@1.1.0";
+        let ours = "https://github.com/o/a";
+        assert_eq!(problems(&both, vec![(old, statement("1.0.0", ours, "ABCD")), (new, statement("1.1.0", ours, "abcd"))], "{}"), Ok(vec![]));
+        assert_eq!(
+            problems(&both, vec![(old, statement("1.0.0", ours, "abcd")), (new, statement("1.1.0", "https://github.com/x/a", "abcd"))], "{}").unwrap(),
+            ["a@1.1.0 was built from https://github.com/x/a (.github/w.yml), but the version it replaces (1.0.0) from https://github.com/o/a (.github/w.yml)"]
+        );
+        assert_eq!(
+            problems(&both, vec![(new, statement("1.1.0", ours, "ffff"))], "{}").unwrap_err().message(),
+            "provenance at https://registry.npmjs.org/-/npm/v1/attestations/a@1.1.0 doesn't describe a@1.1.0 as locked"
+        );
+        let lost = format!(r#"{{{},"versions":{{"1.0.0":{},"1.1.0":{{"dist":{{}}}}}}}}"#, times, attested("a@1.0.0"));
+        assert_eq!(problems(&lost, vec![], "{}").unwrap(), ["a@1.1.0 has no provenance, but the version it replaces (1.0.0) had it"]);
+        let gained = format!(r#"{{{},"versions":{{"1.0.0":{{"dist":{{}},"repository":"o/a"}},"1.1.0":{}}}}}"#, times, attested("a@1.1.0"));
+        assert_eq!(problems(&gained, vec![(new, statement("1.1.0", ours, "abcd"))], "{}"), Ok(vec![]));
+        assert_eq!(
+            problems(&gained, vec![(new, statement("1.1.0", "https://github.com/x/a", "abcd"))], "{}").unwrap(),
+            ["a@1.1.0 was built from https://github.com/x/a (.github/w.yml), a repository the version it replaces (1.0.0) doesn't declare"]
+        );
+    }
+
+    #[test]
+    fn reads_the_older_provenance() {
+        let source = |uri: &str| {
+            let statement = format!(r#"{{"predicate":{{"invocation":{{"configSource":{{"uri":"{}","entryPoint":"w.yml"}}}}}}}}"#, uri);
+            build_source("https://slsa.dev/provenance/v0.2", &Json::parse(&statement).unwrap()).map(|source| source.text())
+        };
+        assert_eq!(source("git+https://github.com/o/a@refs/heads/main"), Some("https://github.com/o/a (w.yml)".to_string()));
+        assert_eq!(source("git+https://github.com/o/a/b@refs/heads/main"), None);
+        assert_eq!(source("git+https://github.com/o/a?x@refs/heads/main"), None);
+    }
+
+    #[test]
+    fn tells_what_a_person_may_want_to_know() {
+        let machine = FakeMachine::new(vec![("https://registry.npmjs.org/a", Reply::json(&PLAIN.replace("USER", "eve")))]);
+        let packument = NpmRegistry::new(&machine).packument("a").unwrap();
+        assert_eq!(packument.release_signals("1.1.0", &["1.0.0".to_string()]), ["no provenance", "publisher changed: eve (before: ann)", "adds or changes install scripts: install"]);
+        assert_eq!(packument.release_signals("1.1.0", &[]), ["no provenance", "published by eve", "install scripts: install"]);
+        assert_eq!(packument.release_signals("9.0.0", &[]), ["provenance unknown", "publisher unknown", "install scripts unknown"]);
+    }
+
+    #[test]
+    fn knows_a_github_repository_however_its_written() {
+        for text in ["git+https://github.com/O/a.git", "ssh://git@github.com/o/a", "git@github.com:o/a.git", "github:o/a", "o/a", "https://github.com/o/a/tree/main"] {
+            assert_eq!(github_repository(text), Some("o/a".to_string()), "{}", text);
+        }
+        assert_eq!(github_repository("https://gitlab.com/o/a"), None);
+    }
+}

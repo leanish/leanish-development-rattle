@@ -1,0 +1,380 @@
+//! The release-age rule, the same for every ecosystem: a version that a change adds must have waited
+//! `releaseAgeDays`, unless
+//!
+//! - its package is trusted, which skips only this wait;
+//! - it's the security fix that the version rule picks (`young_fixes`);
+//! - it's the carrier version that the rule picks for the bundled advisories it drops;
+//! - npm needs it for that fix, and no version that has waited meets the requirement; or
+//! - a `releaseAge` exception names an advisory, not malware, that affects a version the change replaces
+//!   and not this one.
+//!
+//! Passing isn't trust: every young version, whatever justifies it, is also held by the cooldown.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use data::failure::Outcome;
+use data::moment::Moment;
+use data::order::{by_code_units, sorted};
+use data::ordered::{distinct, Ordered};
+
+use crate::age::{days_text, eligible_at, is_under_wait};
+use crate::changes::ChangedVersion;
+use crate::config::Config;
+use crate::exceptions::{Exceptions, ReleaseAgeException};
+use crate::package::PackageVersion;
+use crate::snapshot::{Advisory, Snapshot};
+use crate::young_fixes::{self, groups_of, reviewed_groups, targets_of, CandidatesByReplaced, Catalogs};
+
+pub struct AgeContext<'a> {
+    pub snapshot: &'a Snapshot,
+    pub exceptions: &'a Exceptions,
+    pub config: &'a Config,
+    pub now: Moment,
+    pub catalogs: Catalogs<'a>,
+    /// The versions npm needs, as the gate worked them out itself.
+    pub required: BTreeSet<String>,
+    /// By a young version's key. All of them are in the snapshot.
+    pub candidates: BTreeMap<String, CandidatesByReplaced>,
+    /// By a young carrier's key.
+    pub bundle_fixes: BTreeMap<String, BundleFixProof>,
+}
+
+/// Whether a young carrier is the one the rule picks for the bundled advisories it drops.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BundleFixProof {
+    /// Why it isn't.
+    pub problem: Option<String>,
+    pub targets: Vec<HeldTarget>,
+}
+
+/// Still waiting, and not trusted.
+pub fn is_young(change: &ChangedVersion, config: &Config, now: Moment) -> bool {
+    !config.trusts(&change.version.package) && is_under_wait(change.published, config.release_age_days, now)
+}
+
+/// What let a young version through.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Justification {
+    SecurityFix,
+    BundleFix,
+    Required,
+    Exception,
+    Unjustified,
+}
+
+impl Justification {
+    pub fn name(self) -> &'static str {
+        match self {
+            Justification::SecurityFix => "security-fix",
+            Justification::BundleFix => "bundle-fix",
+            Justification::Required => "required",
+            Justification::Exception => "exception",
+            Justification::Unjustified => "unjustified",
+        }
+    }
+}
+
+/// A package whose advisories a young version fixes: its own, or one its bundle carries. It's for people,
+/// and never part of the verdict.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldTarget {
+    pub name: String,
+    pub is_bundled: bool,
+    pub replaced: Vec<String>,
+    /// Its versions after the change; none when the change removes it.
+    pub proposed: Vec<String>,
+    pub groups: Vec<HeldGroup>,
+}
+
+/// An advisory group: every id the snapshot knows for it, and the replaced versions it affects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldGroup {
+    pub ids: Vec<String>,
+    pub replaced: Vec<String>,
+}
+
+/// A version the change adds that is still waiting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldVersion {
+    pub version: PackageVersion,
+    pub replaced: Vec<String>,
+    pub published: Moment,
+    pub eligible_at: Moment,
+    pub justification: Justification,
+    /// What it fixes, whatever justified it.
+    pub targets: Vec<HeldTarget>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Review {
+    pub problems: Vec<String>,
+    /// Every young version, justified or not.
+    pub held: Vec<HeldVersion>,
+}
+
+pub fn review(changes: &[ChangedVersion], context: &AgeContext) -> Outcome<Review> {
+    let mut review = Review::default();
+    for change in changes.iter().filter(|change| is_young(change, context.config, context.now)) {
+        let judged = judge(change, context)?;
+        review.held.push(HeldVersion {
+            version: change.version.clone(),
+            replaced: change.replaced.clone(),
+            published: change.published,
+            eligible_at: eligible_at(change.published, context.config.release_age_days)?,
+            justification: judged.justification,
+            targets: fixed_targets(change, context, judged.named.as_deref())?,
+        });
+        review.problems.extend(judged.problem);
+    }
+    Ok(review)
+}
+
+struct Judged {
+    justification: Justification,
+    problem: Option<String>,
+    /// The advisory named by the exception that justifies it.
+    named: Option<String>,
+}
+
+fn justified(justification: Justification) -> Judged {
+    Judged { justification, problem: None, named: None }
+}
+
+fn unjustified(problem: String) -> Judged {
+    Judged { justification: Justification::Unjustified, problem: Some(problem), named: None }
+}
+
+fn judge(change: &ChangedVersion, context: &AgeContext) -> Outcome<Judged> {
+    let version = &change.version;
+    let key = version.key();
+    if context.required.contains(&key) {
+        return Ok(justified(Justification::Required));
+    }
+    let catalog = context.catalogs.of(version.ecosystem());
+    let candidates = context.candidates.get(&key);
+    let Some(reason) = young_fixes::problem_with(version, &change.replaced, candidates, context.snapshot, catalog, context.config, context.now)? else {
+        return Ok(justified(Justification::SecurityFix));
+    };
+    let bundle = context.bundle_fixes.get(&key);
+    if bundle.is_some_and(|bundle| bundle.problem.is_none()) {
+        return Ok(justified(Justification::BundleFix));
+    }
+    let mut first_refusal = None;
+    for exception in context.exceptions.release_age.iter().filter(|exception| exception.subject.covers(version)) {
+        let judged = judge_exception(exception, change, context)?;
+        if judged.problem.is_none() {
+            return Ok(judged);
+        }
+        first_refusal = first_refusal.or(Some(judged));
+    }
+    if let Some(refusal) = first_refusal {
+        return Ok(refusal);
+    }
+    let bundled = bundle.and_then(|bundle| bundle.problem.as_ref()).map(|problem| format!("; nor a bundled fix: {}", problem)).unwrap_or_default();
+    Ok(unjustified(format!(
+        "{} was published {} ({} days ago, under {}), and it isn't the security fix the version rule would take: {}{}",
+        version.label(),
+        change.published.iso(),
+        days_text(change.published, context.now),
+        context.config.release_age_days,
+        reason,
+        bundled
+    )))
+}
+
+/// Whether `exception`, which names the change's version, justifies it.
+fn judge_exception(exception: &ReleaseAgeException, change: &ChangedVersion, context: &AgeContext) -> Outcome<Judged> {
+    let label = change.version.label();
+    if exception.subject.has_expired(&context.now.day()) {
+        return Ok(unjustified(format!("{}: its release-age exception expired on {}", label, exception.subject.expires)));
+    }
+    Ok(match problem_with_evidence(&exception.advisory, change, context.snapshot)? {
+        None => Judged { justification: Justification::Exception, problem: None, named: Some(exception.advisory.clone()) },
+        Some(problem) => unjustified(format!("{}: {}", label, problem)),
+    })
+}
+
+/// Why `advisory` doesn't justify taking the version before the wait.
+fn problem_with_evidence(advisory: &str, change: &ChangedVersion, snapshot: &Snapshot) -> Outcome<Option<String>> {
+    let package = &change.version.package;
+    if change.replaced.is_empty() {
+        return Ok(Some(format!("advisory {} can't justify it: the change removes no {} version", advisory, package.name)));
+    }
+    let group = snapshot.group(advisory);
+    let is_named = |entry: &&Advisory| snapshot.group(&entry.id) == group;
+    let mut affected: Vec<&Advisory> = Vec::new();
+    for version in &change.replaced {
+        affected.extend(snapshot.advisories(&package.at(version))?.iter().filter(is_named));
+    }
+    let still_affects = snapshot.advisories(&change.version)?.iter().any(|entry| is_named(&entry));
+    Ok(if affected.is_empty() {
+        Some(format!("advisory {} doesn't affect the replaced version(s) {}", advisory, change.replaced.join(", ")))
+    } else if affected.iter().any(|entry| entry.is_malicious) {
+        Some(format!("advisory {} is a malware entry", advisory))
+    } else if still_affects {
+        Some(format!("advisory {} still affects {}", advisory, change.version.version))
+    } else {
+        None
+    })
+}
+
+/// What a young version fixes: its own reviewed advisories, those of a bundle that was proved, and the one
+/// its exception names.
+fn fixed_targets(change: &ChangedVersion, context: &AgeContext, named: Option<&str>) -> Outcome<Vec<HeldTarget>> {
+    let snapshot = context.snapshot;
+    let after = groups_of(snapshot, &change.version)?;
+    let own = |group: &str, version: &PackageVersion| Ok(!after.iter().any(|left| left == group) && reviewed_groups(snapshot, version)?.iter().any(|reviewed| reviewed == group));
+    let mut targets = vec![own_target(change, snapshot, own)?];
+    if let Some(proof) = context.bundle_fixes.get(&change.version.key()).filter(|proof| proof.problem.is_none()) {
+        targets.extend(proof.targets.iter().cloned());
+    }
+    if let Some(advisory) = named {
+        // Whichever source reports it: that was the owner's call.
+        let wanted = snapshot.group(advisory);
+        targets.push(own_target(change, snapshot, |group: &str, _: &PackageVersion| Ok(group == wanted))?);
+    }
+    targets.retain(|target| !target.groups.is_empty());
+    Ok(merged_targets(&targets))
+}
+
+fn own_target<K: Fn(&str, &PackageVersion) -> Outcome<bool>>(change: &ChangedVersion, snapshot: &Snapshot, keep: K) -> Outcome<HeldTarget> {
+    let package = &change.version.package;
+    let replaced: Vec<PackageVersion> = change.replaced.iter().map(|version| package.at(version)).collect();
+    Ok(HeldTarget {
+        name: package.name.clone(),
+        is_bundled: false,
+        replaced: change.replaced.clone(),
+        proposed: vec![change.version.version.clone()],
+        groups: held_groups(snapshot, &replaced, keep)?,
+    })
+}
+
+/// The target groups of `versions` that `keep` keeps, in a stable order.
+pub fn held_groups<K: Fn(&str, &PackageVersion) -> Outcome<bool>>(snapshot: &Snapshot, versions: &[PackageVersion], keep: K) -> Outcome<Vec<HeldGroup>> {
+    let mut groups: Ordered<HeldGroup> = Ordered::new();
+    for version in versions {
+        for group in targets_of(snapshot, version)? {
+            if !keep(&group, version)? {
+                continue;
+            }
+            let held = groups.get_or_add(&group, || HeldGroup { ids: Vec::new(), replaced: Vec::new() });
+            for advisory in snapshot.advisories(version)?.iter().filter(|advisory| snapshot.group(&advisory.id) == group) {
+                held.ids.extend(advisory.ids.iter().cloned());
+            }
+            // Another version's record may be what knows an alias, and the evidence is looked up by them.
+            held.ids.extend(snapshot.aliases(&group, &version.package));
+            held.replaced.push(version.version.clone());
+        }
+    }
+    let mut entries = groups.into_entries();
+    entries.sort_by(|(left, _), (right, _)| by_code_units(left, right));
+    Ok(entries.into_iter().map(|(_, group)| tidy(group)).collect())
+}
+
+fn tidy(group: HeldGroup) -> HeldGroup {
+    HeldGroup { ids: sorted(distinct(group.ids)), replaced: sorted(distinct(group.replaced)) }
+}
+
+/// One target for each package and kind. Groups that share an id are one: proofs made on different
+/// snapshots may know different aliases of it.
+pub fn merged_targets(targets: &[HeldTarget]) -> Vec<HeldTarget> {
+    let mut merged: Ordered<HeldTarget> = Ordered::new();
+    for target in targets {
+        let key = format!("{}|{}", if target.is_bundled { "bundled" } else { "own" }, target.name);
+        let into = merged.get_or_add(&key, || HeldTarget { replaced: Vec::new(), proposed: Vec::new(), groups: Vec::new(), ..target.clone() });
+        into.replaced.extend(target.replaced.iter().cloned());
+        into.proposed.extend(target.proposed.iter().cloned());
+        for group in &target.groups {
+            let known = std::mem::take(&mut into.groups);
+            let (sharing, apart): (Vec<HeldGroup>, Vec<HeldGroup>) = known.into_iter().partition(|known| known.ids.iter().any(|id| group.ids.contains(id)));
+            let mut joined = group.clone();
+            for known in sharing {
+                joined.ids.extend(known.ids);
+                joined.replaced.extend(known.replaced);
+            }
+            into.groups = apart;
+            into.groups.push(joined);
+        }
+    }
+    let finish = |target: HeldTarget| {
+        let mut groups: Vec<HeldGroup> = target.groups.into_iter().map(tidy).collect();
+        groups.sort_by(|left, right| by_code_units(left.ids.first().map_or("", |id| id), right.ids.first().map_or("", |id| id)));
+        HeldTarget { replaced: sorted(distinct(target.replaced)), proposed: sorted(distinct(target.proposed)), groups, ..target }
+    };
+    merged.into_values().into_iter().map(finish).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::tests::{advisory, npm, snapshot_of};
+    use crate::snapshot::Source;
+    use crate::young_fixes::tests::{now, FakeCatalog};
+    use data::json::Json;
+
+    fn reviewed(change: &ChangedVersion, exceptions: &str, bundle: Option<BundleFixProof>) -> Review {
+        let snapshot = snapshot_of(vec![
+            ("a@1.0.0", vec![advisory(&["GHSA-a", "CVE-1"], Source::Osv), advisory(&["GHSA-r"], Source::Repository)]),
+            ("a@1.0.1", vec![advisory(&["GHSA-r"], Source::Repository)]),
+            ("a@1.0.2", vec![]),
+        ]);
+        let catalog = FakeCatalog { days: vec![("1.0.0", Some("2026-01-01")), ("1.0.1", Some("2026-01-30")), ("1.0.2", Some("2026-01-30"))] };
+        let catalogs = Catalogs { npm: &catalog, maven: &catalog, actions: &catalog };
+        let config = Config::default_one();
+        let candidates = young_fixes::gather(&[(change.version.clone(), change.replaced.clone())], &catalogs, &config).unwrap().by_change;
+        let exceptions = Exceptions::read(&Json::parse(exceptions).unwrap()).unwrap();
+        let bundle_fixes = bundle.into_iter().map(|proof| (change.version.key(), proof)).collect();
+        let context = AgeContext { snapshot: &snapshot, exceptions: &exceptions, config: &config, now: now(), catalogs, required: BTreeSet::new(), candidates, bundle_fixes };
+        review(&[change.clone()], &context).unwrap()
+    }
+
+    fn change(version: &str, day: &str) -> ChangedVersion {
+        ChangedVersion { version: npm(version), published: Moment::read(&format!("{}T00:00:00Z", day)).unwrap(), replaced: vec!["1.0.0".to_string()] }
+    }
+
+    #[test]
+    fn holds_every_young_version_with_what_it_fixes() {
+        let review = reviewed(&change("a@1.0.1", "2026-01-30"), "{}", None);
+        assert_eq!((review.problems.len(), review.held[0].justification), (0, Justification::SecurityFix));
+        assert_eq!(review.held[0].eligible_at.iso(), "2026-02-06T00:00:00.000Z");
+        assert_eq!(review.held[0].targets[0].groups, [HeldGroup { ids: vec!["CVE-1".to_string(), "GHSA-a".to_string()], replaced: vec!["1.0.0".to_string()] }]);
+        assert_eq!(reviewed(&change("a@1.0.1", "2026-01-01"), "{}", None), Review::default());
+    }
+
+    #[test]
+    fn an_unjustified_one_says_why() {
+        let problem = "a@1.0.2 was published 2026-01-30T00:00:00.000Z (1.0 days ago, under 7), and it isn't the security fix the version rule would take: 1.0.1 fixes GHSA-a";
+        let review = reviewed(&change("a@1.0.2", "2026-01-30"), "{}", None);
+        assert_eq!(review.held[0].justification, Justification::Unjustified);
+        assert!(review.problems[0].starts_with("a@1.0.2 was published 2026-01-30T00:00:00.000Z (1.0 days ago, under 7), and it isn't the security fix the version rule would take: "), "{} / {}", review.problems[0], problem);
+        let failed = BundleFixProof { problem: Some("no".to_string()), targets: vec![] };
+        assert!(reviewed(&change("a@1.0.2", "2026-01-30"), "{}", Some(failed)).problems[0].ends_with("; nor a bundled fix: no"));
+        let proved = BundleFixProof { problem: None, targets: vec![] };
+        assert_eq!(reviewed(&change("a@1.0.2", "2026-01-30"), "{}", Some(proved)).held[0].justification, Justification::BundleFix);
+    }
+
+    #[test]
+    fn an_exception_needs_an_advisory_it_fixes() {
+        let exception = |advisory: &str, expires: &str| format!(r#"{{"releaseAge":[{{"package":"a","version":"1.0.2","advisory":"{}","reason":"r","expires":"{}"}}]}}"#, advisory, expires);
+        let at = |advisory: &str, expires: &str| reviewed(&change("a@1.0.2", "2026-01-30"), &exception(advisory, expires), None);
+        let justified = at("GHSA-r", "2026-02-01");
+        assert_eq!((justified.problems.len(), justified.held[0].justification), (0, Justification::Exception));
+        assert_eq!(justified.held[0].targets[0].groups.len(), 2);
+        assert_eq!(at("GHSA-r", "2026-01-30").problems, ["a@1.0.2: its release-age exception expired on 2026-01-30"]);
+        assert_eq!(at("GHSA-x", "2026-02-01").problems, ["a@1.0.2: advisory GHSA-x doesn't affect the replaced version(s) 1.0.0"]);
+    }
+
+    #[test]
+    fn groups_that_share_an_id_are_one() {
+        let target = |ids: &[&str], replaced: &str| HeldTarget {
+            name: "a".to_string(),
+            is_bundled: true,
+            replaced: vec![replaced.to_string()],
+            proposed: vec![],
+            groups: vec![HeldGroup { ids: ids.iter().map(|id| id.to_string()).collect(), replaced: vec![replaced.to_string()] }],
+        };
+        let merged = merged_targets(&[target(&["GHSA-1"], "1"), target(&["CVE-2"], "2"), target(&["CVE-2", "GHSA-1"], "3")]);
+        assert_eq!((merged.len(), merged[0].groups.len()), (1, 1));
+        assert_eq!((merged[0].groups[0].ids.join(" "), merged[0].groups[0].replaced.join(" ")), ("CVE-2 GHSA-1".to_string(), "1 2 3".to_string()));
+    }
+}
