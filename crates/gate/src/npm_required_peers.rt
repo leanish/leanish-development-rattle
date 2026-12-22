@@ -118,13 +118,13 @@ pub fn peer_targets(
             continue;
         }
         let is_exempt = !aged[index].contains(version);
-        let requires = format!("{} requires a compatible {} peer consumer", root.node.label(), dependency.name);
+        let requirement = format!("{} requires a compatible {} peer consumer", root.node.label(), dependency.name);
         let reason = if is_exempt {
             let days = config.release_age_days;
-            format!("{}; no version compatible with the selected peer set is at least {} days old; {}@{} is the lowest satisfying version", requires, days, dependency.name, version)
+            format!("{}; no version compatible with the selected peer set is at least {} days old; {}@{} is the lowest satisfying version", requirement, days, dependency.name, version)
         } else {
             let kind = if config.trusts(&set.group[index].package()) { "trusted-package" } else { "aged" };
-            format!("{}; {} {}@{} anchors its required-dependency proof", requires, kind, dependency.name, version)
+            format!("{}; {} {}@{} anchors its required-dependency proof", requirement, kind, dependency.name, version)
         };
         targets.push(RequiredTarget {
             node: RequiredNode { name: dependency.name.clone(), version: version.clone(), path: dependency.path.clone() },

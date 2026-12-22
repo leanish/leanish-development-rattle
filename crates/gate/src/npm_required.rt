@@ -187,21 +187,21 @@ impl Prover<'_> {
         }
         let is_trusted = self.config.trusts(&Package::new(Ecosystem::Npm, &name));
         let packument = self.registry.packument(&name)?;
-        let requires = format!("{} requires {} {}", parent.label(), edge.key, edge.spec);
+        let requirement = format!("{} requires {} {}", parent.label(), edge.key, edge.spec);
         // Another fix that the requirement accepts stays as it is, instead of giving way to a lower version.
         let fix = self.fixes.get(&path).filter(|(own, version)| *own == name && ranges.iter().all(|range| npm::satisfies(version, range)));
         let (version, is_exempt, reason) = if let Some((_, version)) = fix {
             let is_exempt = !is_trusted && is_under_wait(packument.published(version)?, self.config.release_age_days, self.now);
-            let reason = format!("{}; {} {}@{} is the verified security fix there", requires, if is_exempt { "young" } else { "aged" }, name, version);
+            let reason = format!("{}; {} {}@{} is the verified security fix there", requirement, if is_exempt { "young" } else { "aged" }, name, version);
             (version.clone(), is_exempt, reason)
         } else {
             let (version, is_exempt) = self.lowest(&packument, &name, &ranges, is_trusted, dug_text_at(&self.chosen, &path, "version"))?;
             let reason = if is_exempt {
                 let days = self.config.release_age_days;
-                format!("{}; no version satisfying {} is at least {} days old; {}@{} is the lowest satisfying version", requires, ranges.join(" & "), days, name, version)
+                format!("{}; no version satisfying {} is at least {} days old; {}@{} is the lowest satisfying version", requirement, ranges.join(" & "), days, name, version)
             } else {
                 let kind = if is_trusted { "trusted-package" } else { "aged" };
-                format!("{}; {} {}@{} anchors its required-dependency proof", requires, kind, name, version)
+                format!("{}; {} {}@{} anchors its required-dependency proof", requirement, kind, name, version)
             };
             (version, is_exempt, reason)
         };
