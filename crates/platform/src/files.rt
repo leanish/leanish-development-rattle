@@ -1,0 +1,220 @@
+//! Files and folders by their paths as text. Failures read as Node's do.
+
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
+
+use data::failure::{fail, Failure, Outcome};
+
+use crate::{paths, time};
+
+const NO_SUCH_FILE: i32 = 2;
+
+/// What is at a path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Entry {
+    pub kind: Kind,
+    pub size: u64,
+    /// The permission bits.
+    pub mode: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    File,
+    Folder,
+    Link,
+    Other,
+}
+
+pub fn read(path: &str) -> Outcome<Vec<u8>> {
+    fs::read(path).map_err(|error| failure(&error, "open", path))
+}
+
+/// Nothing when there's no such file.
+pub fn read_if_there(path: &str) -> Outcome<Option<Vec<u8>>> {
+    unless_missing(fs::read(path), "open", path)
+}
+
+/// Bytes that aren't UTF-8 become replacement characters, as they do in Node.
+pub fn read_text(path: &str) -> Outcome<String> {
+    Ok(text_of(&read(path)?))
+}
+
+pub fn read_text_if_there(path: &str) -> Outcome<Option<String>> {
+    Ok(read_if_there(path)?.map(|bytes| text_of(&bytes)))
+}
+
+pub fn text_of(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).to_string()
+}
+
+pub fn write(path: &str, bytes: &[u8]) -> Outcome<()> {
+    fs::write(path, bytes).map_err(|error| failure(&error, "open", path))
+}
+
+pub fn append(path: &str, bytes: &[u8]) -> Outcome<()> {
+    let file = fs::OpenOptions::new().append(true).create(true).open(path);
+    file.and_then(|mut file| file.write_all(bytes)).map_err(|error| failure(&error, "open", path))
+}
+
+/// What is at `path`, past any links; nothing when there's nothing.
+pub fn entry(path: &str) -> Outcome<Option<Entry>> {
+    Ok(unless_missing(fs::metadata(path), "stat", path)?.map(|metadata| entry_of(&metadata)))
+}
+
+/// The same, but a link is itself the entry.
+pub fn link_entry(path: &str) -> Outcome<Option<Entry>> {
+    Ok(unless_missing(fs::symlink_metadata(path), "lstat", path)?.map(|metadata| entry_of(&metadata)))
+}
+
+fn entry_of(metadata: &fs::Metadata) -> Entry {
+    let kind = if metadata.is_file() {
+        Kind::File
+    } else if metadata.is_dir() {
+        Kind::Folder
+    } else if metadata.is_symlink() {
+        Kind::Link
+    } else {
+        Kind::Other
+    };
+    Entry { kind, size: metadata.len(), mode: metadata.permissions().mode() & 0o7777 }
+}
+
+/// The names in a folder, in no particular order.
+pub fn names(folder: &str) -> Outcome<Vec<String>> {
+    let entries = fs::read_dir(folder).map_err(|error| failure(&error, "scandir", folder))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| failure(&error, "scandir", folder))?;
+        names.push(entry.file_name().to_string_lossy().to_string());
+    }
+    Ok(names)
+}
+
+/// The path with every link followed.
+pub fn real_path(path: &str) -> Outcome<String> {
+    let real = fs::canonicalize(path).map_err(|error| failure(&error, "realpath", path))?;
+    match real.to_str() {
+        Some(real) => Ok(real.to_string()),
+        None => fail(format!("the real path of {} isn't text", path)),
+    }
+}
+
+/// Makes the folder and those above it. It may be there already.
+pub fn make_folders(path: &str) -> Outcome<()> {
+    fs::create_dir_all(path).map_err(|error| failure(&error, "mkdir", path))
+}
+
+/// Removes a file, or a folder and all it holds, if it's there.
+pub fn remove(path: &str) -> Outcome<()> {
+    let removed = match link_entry(path)? {
+        None => return Ok(()),
+        Some(Entry { kind: Kind::Folder, .. }) => fs::remove_dir_all(path),
+        Some(_) => fs::remove_file(path),
+    };
+    removed.map_err(|error| failure(&error, "rm", path))
+}
+
+/// The folder for temporary files, with links followed.
+fn temporary_root() -> Outcome<String> {
+    real_path(&std::env::var("TMPDIR").unwrap_or("/tmp".to_string()))
+}
+
+/// A new folder of its own, removed when this is dropped.
+pub struct TemporaryFolder {
+    path: String,
+}
+
+impl TemporaryFolder {
+    pub fn new(prefix: &str) -> Outcome<TemporaryFolder> {
+        let path = paths::join(&[&temporary_root()?, &format!("{}{}", prefix, time::uuid()?)]);
+        fs::create_dir(path.as_str()).map_err(|error| failure(&error, "mkdtemp", &path))?;
+        let folder = TemporaryFolder { path };
+        // Only this user may look inside.
+        fs::set_permissions(folder.path.as_str(), fs::Permissions::from_mode(0o700)).map_err(|error| failure(&error, "chmod", &folder.path))?;
+        Ok(folder)
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn file(&self, name: &str) -> String {
+        paths::join(&[&self.path, name])
+    }
+}
+
+impl Drop for TemporaryFolder {
+    fn drop(&mut self) {
+        // What is left of it does no harm, and there's no one to tell.
+        let _ = remove(&self.path);
+    }
+}
+
+fn unless_missing<T>(result: io::Result<T>, call: &str, path: &str) -> Outcome<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.raw_os_error() == Some(NO_SUCH_FILE) => Ok(None),
+        Err(error) => Err(failure(&error, call, path)),
+    }
+}
+
+fn failure(error: &io::Error, call: &str, path: &str) -> Failure {
+    let reason = match error.raw_os_error() {
+        Some(1) => "EPERM: operation not permitted",
+        Some(NO_SUCH_FILE) => "ENOENT: no such file or directory",
+        Some(13) => "EACCES: permission denied",
+        Some(17) => "EEXIST: file already exists",
+        Some(20) => "ENOTDIR: not a directory",
+        Some(21) => "EISDIR: illegal operation on a directory",
+        Some(28) => "ENOSPC: no space left on device",
+        Some(30) => "EROFS: read-only file system",
+        Some(36) => "ENAMETOOLONG: name too long",
+        Some(39) => "ENOTEMPTY: directory not empty",
+        Some(40) => "ELOOP: too many symbolic links encountered",
+        _ => return Failure::new(format!("{}, {} '{}'", error, call, path)),
+    };
+    Failure::new(format!("{}, {} '{}'", reason, call, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_reads_and_removes() {
+        let folder = TemporaryFolder::new("files-").unwrap();
+        let path = folder.file("a.txt");
+        assert_eq!(read_if_there(&path), Ok(None));
+        write(&path, b"one").unwrap();
+        append(&path, b"\xfftwo").unwrap();
+        assert_eq!(read_text(&path), Ok("one\u{fffd}two".to_string()));
+        assert_eq!(names(folder.path()), Ok(vec!["a.txt".to_string()]));
+        assert_eq!(entry(&path).map(|entry| entry.map(|entry| (entry.kind, entry.size))), Ok(Some((Kind::File, 7))));
+        let kept = folder.path().to_string();
+        drop(folder);
+        assert_eq!(entry(&kept), Ok(None));
+    }
+
+    #[test]
+    fn sees_links() {
+        let folder = TemporaryFolder::new("links-").unwrap();
+        make_folders(&folder.file("real/deep")).unwrap();
+        std::os::unix::fs::symlink("real", folder.file("link")).unwrap();
+        assert_eq!(entry(&folder.file("link")).map(|entry| entry.map(|entry| entry.kind)), Ok(Some(Kind::Folder)));
+        assert_eq!(link_entry(&folder.file("link")).map(|entry| entry.map(|entry| entry.kind)), Ok(Some(Kind::Link)));
+        assert_eq!(real_path(&folder.file("link/deep")), Ok(folder.file("real/deep")));
+        // Removing a link leaves what it points to.
+        remove(&folder.file("link")).unwrap();
+        assert_eq!(names(&folder.file("real")), Ok(vec!["deep".to_string()]));
+    }
+
+    #[test]
+    fn says_what_failed() {
+        let message = |result: Outcome<Vec<u8>>| result.map_err(|failure| failure.message().to_string());
+        assert_eq!(message(read("/no/such")), Err("ENOENT: no such file or directory, open '/no/such'".to_string()));
+        assert!(read("/").is_err());
+        assert_eq!(remove("/no/such"), Ok(()));
+    }
+}

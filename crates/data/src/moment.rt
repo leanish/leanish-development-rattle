@@ -1,0 +1,235 @@
+//! Points in time to the millisecond, in UTC, written and read as JavaScript's `Date` does.
+
+const SECOND: i64 = 1000;
+const MINUTE: i64 = 60 * SECOND;
+const HOUR: i64 = 60 * MINUTE;
+const DAY: i64 = 24 * HOUR;
+/// The furthest a `Date` goes from 1970, either way.
+const FURTHEST: i64 = 100_000_000 * DAY;
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Moment {
+    /// Since 1970.
+    pub milliseconds: i64,
+}
+
+impl Moment {
+    /// Nothing when it's outside what a `Date` holds.
+    pub fn at(milliseconds: i64) -> Option<Moment> {
+        if milliseconds.abs() > FURTHEST { None } else { Some(Moment { milliseconds }) }
+    }
+
+    /// `2026-12-22T10:00:00.000Z`.
+    pub fn iso(self) -> String {
+        let (year, month, day) = date_of(self.milliseconds.div_euclid(DAY));
+        let time = self.milliseconds.rem_euclid(DAY);
+        let year = if (0..=9999).contains(&year) {
+            format!("{:04}", year)
+        } else {
+            format!("{}{:06}", if year < 0 { "-" } else { "+" }, year.abs())
+        };
+        format!(
+            "{}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+            year, month, day, time / HOUR, time / MINUTE % 60, time / SECOND % 60, time % SECOND
+        )
+    }
+
+    /// `2026-12-22`.
+    pub fn day(self) -> String {
+        let iso = self.iso();
+        iso[..iso.len() - "T00:00:00.000Z".len()].to_string()
+    }
+
+    /// Nothing when that's outside what a `Date` holds.
+    pub fn plus_days(self, days: i64) -> Option<Moment> {
+        Moment::at(self.milliseconds.checked_add(days.checked_mul(DAY)?)?)
+    }
+
+    /// Days from `earlier` to this, with their fraction.
+    pub fn days_since(self, earlier: Moment) -> f64 {
+        (self.milliseconds - earlier.milliseconds) as f64 / DAY as f64
+    }
+
+    /// Reads an ISO instant (`2026-12-22T10:00:00Z`, with any fraction, or `+02:00` for the `Z`) or a
+    /// plain date, which is its midnight in UTC. A time with no zone is refused: it would depend on
+    /// where this runs. As in JavaScript, 30 February is 2 March.
+    pub fn read(text: &str) -> Option<Moment> {
+        let mut reader = Reader { rest: text };
+        let year = match reader.sign() {
+            None => reader.number(4)?,
+            Some(-1) if reader.rest.starts_with("000000") => return None,
+            Some(sign) => sign * reader.number(6)?,
+        };
+        let (mut month, mut day) = (1, 1);
+        if reader.skip("-") {
+            month = reader.number(2)?;
+            if reader.skip("-") {
+                day = reader.number(2)?;
+            }
+        }
+        let mut time = 0;
+        if reader.skip("T") {
+            time = reader.time()? - reader.zone()?;
+        }
+        if !reader.rest.is_empty() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return None;
+        }
+        Moment::at(days_before(year, month, day) * DAY + time)
+    }
+
+    /// Reads an HTTP header's date: `Tue, 22 Dec 2026 10:00:00 GMT`.
+    pub fn read_http(text: &str) -> Option<Moment> {
+        let parts: Vec<&str> = text.split(' ').collect();
+        let [week_day, day, month, year, time, "GMT"] = parts[..] else {
+            return None;
+        };
+        if week_day.len() != 4 || !week_day.ends_with(',') {
+            return None;
+        }
+        let month = MONTHS.iter().position(|name| *name == month)? + 1;
+        Moment::read(&format!("{}-{:02}-{}T{}Z", year, month, day, time))
+    }
+}
+
+struct Reader<'a> {
+    rest: &'a str,
+}
+
+impl Reader<'_> {
+    fn skip(&mut self, text: &str) -> bool {
+        match self.rest.strip_prefix(text) {
+            Some(rest) => {
+                self.rest = rest;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn sign(&mut self) -> Option<i64> {
+        if self.skip("+") {
+            return Some(1);
+        }
+        if self.skip("-") { Some(-1) } else { None }
+    }
+
+    fn number(&mut self, digits: usize) -> Option<i64> {
+        let text = self.rest.get(..digits)?;
+        if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        self.rest = &self.rest[digits..];
+        text.parse::<i64>().ok()
+    }
+
+    /// `10:00`, `10:00:00` or `10:00:00.000`. Midnight may also be the end of the day before.
+    fn time(&mut self) -> Option<i64> {
+        let hours = self.number(2)?;
+        if !self.skip(":") {
+            return None;
+        }
+        let minutes = self.number(2)?;
+        let seconds = if self.skip(":") { self.number(2)? } else { 0 };
+        let mut milliseconds = 0;
+        let mut fraction = "";
+        if self.skip(".") {
+            let digits = self.rest.bytes().take_while(|byte| byte.is_ascii_digit()).count();
+            if digits == 0 {
+                return None;
+            }
+            for i in 0..3 {
+                milliseconds = milliseconds * 10 + self.rest.as_bytes().get(i).filter(|_| i < digits).map_or(0, |byte| (*byte - b'0') as i64);
+            }
+            fraction = &self.rest[..digits];
+            self.rest = &self.rest[digits..];
+        }
+        // Digits past the milliseconds are dropped, but still make it later than midnight.
+        let is_midnight = minutes == 0 && seconds == 0 && fraction.bytes().all(|digit| digit == b'0');
+        if hours > 24 || (hours == 24 && !is_midnight) || minutes > 59 || seconds > 59 {
+            return None;
+        }
+        Some(hours * HOUR + minutes * MINUTE + seconds * SECOND + milliseconds)
+    }
+
+    /// How far ahead of UTC the time is.
+    fn zone(&mut self) -> Option<i64> {
+        if self.skip("Z") {
+            return Some(0);
+        }
+        let sign = self.sign()?;
+        let hours = self.number(2)?;
+        self.skip(":");
+        let minutes = self.number(2)?;
+        if hours > 23 || minutes > 59 { None } else { Some(sign * (hours * HOUR + minutes * MINUTE)) }
+    }
+}
+
+/// Days from 1970 to a date. Years start in March here, so that a leap day comes last.
+fn days_before(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    era * 146_097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - 719_468
+}
+
+/// The date that is `days` after 1970 began.
+fn date_of(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted = (5 * day_of_year + 2) / 153;
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
+    let year = era * 400 + year_of_era + if month <= 2 { 1 } else { 0 };
+    (year, month, day_of_year - (153 * shifted + 2) / 5 + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(text: &str) -> Option<i64> {
+        Moment::read(text).map(|moment| moment.milliseconds)
+    }
+
+    #[test]
+    fn writes_what_it_reads() {
+        for text in ["1970-01-01T00:00:00.000Z", "2026-12-22T10:20:30.456Z", "2024-02-29T23:59:59.999Z", "1969-12-31T23:59:59.999Z", "+010000-01-01T00:00:00.000Z"] {
+            assert_eq!(Moment::read(text).map(|moment| moment.iso()), Some(text.to_string()));
+        }
+        assert_eq!(Moment::read("2026-12-22T10:20:30Z").map(|moment| moment.day()), Some("2026-12-22".to_string()));
+    }
+
+    #[test]
+    fn reads_zones_fractions_and_dates() {
+        assert_eq!(read("2026-12-22T12:00:00+02:00"), read("2026-12-22T10:00:00Z"));
+        assert_eq!(read("1970-01-01T00:00:00.1239Z"), Some(123));
+        assert_eq!(read("1970-01-02"), Some(86_400_000));
+        assert_eq!(read("2026-02-29"), read("2026-03-01"));
+        assert_eq!(read("1970-01-01T24:00:00Z"), Some(86_400_000));
+    }
+
+    #[test]
+    fn refuses_what_isnt_an_instant() {
+        for text in ["", "2026", "2026-02-32", "2026-13-01", "2026-12-22T10:00:00", "2026-12-22T25:00:00Z", "2026-12-22T24:00:00.0003Z", "2026-12-22 10:00:00Z", "2026-12-22T10:00:00Zx", "1"] {
+            let expected = if text == "2026" { Some(1_767_225_600_000) } else { None };
+            assert_eq!(read(text), expected, "{}", text);
+        }
+    }
+
+    #[test]
+    fn reads_a_headers_date() {
+        assert_eq!(Moment::read_http("Tue, 22 Dec 2026 10:00:00 GMT").map(|moment| moment.iso()), Some("2026-12-22T10:00:00.000Z".to_string()));
+        assert_eq!(Moment::read_http("yesterday"), None);
+    }
+
+    #[test]
+    fn counts_days() {
+        let start = Moment { milliseconds: 0 };
+        assert_eq!(start.plus_days(7).map(|moment| moment.days_since(start)), Some(7.0));
+        assert_eq!(start.plus_days(i64::MAX), None);
+    }
+}

@@ -221,10 +221,15 @@ fn comparable_to<'v>(ecosystem: Ecosystem, version: &'v str, bound: &str) -> &'v
     if flavor.is_empty() || flavor.contains('+') || !ecosystem.flavor(bound).is_empty() {
         return version;
     }
-    if !version.to_lowercase().ends_with(&flavor) || !version.is_ascii() {
+    let lower = version.to_lowercase();
+    if !lower.ends_with(&flavor) || lower.chars().count() != version.chars().count() {
         return version;
     }
-    let plain = &version[..version.len() - flavor.len()];
+    // The flavor is in lower case, so it may take a different number of bytes here.
+    let mut plain = version;
+    for _ in flavor.chars() {
+        plain = plain.char_indices().next_back().map_or(plain, |(at, _)| &plain[..at]);
+    }
     plain.strip_suffix('-').or_else(|| plain.strip_suffix('.')).unwrap_or(version)
 }
 
@@ -330,6 +335,7 @@ mod tests {
         assert_eq!(includes(Ecosystem::Maven, "4.0 - 33.7.1", "33.7.1-jre"), Some(true));
         assert_eq!(includes(Ecosystem::Maven, "< 33.7.1", "33.7.1-jre"), Some(false));
         assert_eq!(includes(Ecosystem::Maven, "< 33.7.1-jre", "33.7.0-jre"), Some(true));
+        assert_eq!(includes(Ecosystem::Maven, "<= 1.0", "1.0-É"), Some(true));
     }
 
     #[test]

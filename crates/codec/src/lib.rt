@@ -1,0 +1,7 @@
+#![dialect(Rust)]
+//! Digests, base64 and gzip.
+
+pub mod base64;
+pub mod gzip;
+mod inflate;
+pub mod sha2;

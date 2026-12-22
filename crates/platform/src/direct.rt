@@ -1,0 +1,249 @@
+//! Starting programs through the C library, since Rattle's own can't.
+
+use std::ffi::{c_int, c_short, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Arc;
+use std::thread;
+
+use data::failure::{fail, Outcome};
+
+use crate::paths;
+use crate::process::{self, Child, Command, Environment, Event};
+
+/// Room for any of the C library's own structures used here; the largest takes 336 bytes.
+type Opaque = [u64; 64];
+
+unsafe extern "C" {
+    fn posix_spawn(
+        pid: *mut c_int,
+        path: *const u8,
+        actions: *const Opaque,
+        attributes: *const Opaque,
+        arguments: *const *const u8,
+        environment: *const *const u8,
+    ) -> c_int;
+    fn posix_spawn_file_actions_init(actions: *mut Opaque) -> c_int;
+    fn posix_spawn_file_actions_destroy(actions: *mut Opaque) -> c_int;
+    fn posix_spawn_file_actions_adddup2(actions: *mut Opaque, from: c_int, to: c_int) -> c_int;
+    fn posix_spawn_file_actions_addchdir_np(actions: *mut Opaque, path: *const u8) -> c_int;
+    fn posix_spawnattr_init(attributes: *mut Opaque) -> c_int;
+    fn posix_spawnattr_destroy(attributes: *mut Opaque) -> c_int;
+    fn posix_spawnattr_setflags(attributes: *mut Opaque, flags: c_short) -> c_int;
+    fn posix_spawnattr_setsigdefault(attributes: *mut Opaque, signals: *const Opaque) -> c_int;
+    fn posix_spawnattr_setsigmask(attributes: *mut Opaque, signals: *const Opaque) -> c_int;
+    fn sigemptyset(signals: *mut Opaque) -> c_int;
+    fn sigfillset(signals: *mut Opaque) -> c_int;
+    fn pipe2(ends: *mut c_int, flags: c_int) -> c_int;
+    fn read(file: c_int, buffer: *mut c_void, size: usize) -> isize;
+    fn write(file: c_int, buffer: *const c_void, size: usize) -> isize;
+    fn close(file: c_int) -> c_int;
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn kill(pid: c_int, signal: c_int) -> c_int;
+    fn access(path: *const u8, mode: c_int) -> c_int;
+}
+
+const SPAWN_SIGNALS_TO_DEFAULT: c_short = 4;
+const SPAWN_SIGNAL_MASK: c_short = 8;
+const CLOSE_ON_EXEC: c_int = 0o2000000;
+const CAN_EXECUTE: c_int = 1;
+const KILL: c_int = 9;
+const NO_SUCH_FILE: c_int = 2;
+const NOT_PERMITTED: c_int = 13;
+
+/// One end of a pipe, closed when it's dropped.
+struct End(c_int);
+
+impl Drop for End {
+    fn drop(&mut self) {
+        unsafe { close(self.0) };
+    }
+}
+
+/// A pipe's reading and writing ends. No other program inherits them.
+fn pipe() -> Outcome<(End, End)> {
+    let mut ends: [c_int; 2] = [0; 2];
+    if unsafe { pipe2(ends.as_mut_ptr(), CLOSE_ON_EXEC) } != 0 {
+        return fail("no pipe could be opened".to_string());
+    }
+    Ok((End(ends[0]), End(ends[1])))
+}
+
+/// What can still be done to a program that was started.
+pub struct Handle {
+    pid: c_int,
+    /// Its number may name another program from then on.
+    is_gone: Arc<AtomicBool>,
+}
+
+impl Handle {
+    pub fn kill(&self) {
+        if !self.is_gone.load(Ordering::SeqCst) {
+            unsafe { kill(self.pid, KILL) };
+        }
+    }
+}
+
+pub fn start(command: &Command) -> Outcome<Child> {
+    let environment = match &command.environment {
+        Some(environment) => environment.clone(),
+        None => process::own_environment(),
+    };
+    let (input_reader, input_writer) = pipe()?;
+    let (output_reader, output_writer) = pipe()?;
+    let (errors_reader, errors_writer) = pipe()?;
+    let pid = spawn(command, &environment, [input_reader.0, output_writer.0, errors_writer.0])?;
+    drop(input_reader);
+    drop(output_writer);
+    drop(errors_writer);
+
+    let (events, receiver) = channel();
+    let is_gone = Arc::new(AtomicBool::new(false));
+    let handle = Handle { pid, is_gone: is_gone.clone() };
+    let input = command.input.clone();
+    thread::spawn(move || write_all(input_writer, &input));
+    thread::spawn(move || {
+        let output = events.clone();
+        let output = thread::spawn(move || read_all(output_reader, &output, Event::Output));
+        let errors = events.clone();
+        let errors = thread::spawn(move || read_all(errors_reader, &errors, Event::Errors));
+        let code = wait(pid);
+        is_gone.store(true, Ordering::SeqCst);
+        // Whoever started the program may not be listening any more.
+        let _ = events.send(Event::Exited(code));
+        let _ = output.join();
+        let _ = errors.join();
+        let _ = events.send(Event::Closed);
+    });
+    Ok(Child { events: receiver, handle })
+}
+
+/// Starts the program with `files` as its input, output and errors.
+fn spawn(command: &Command, environment: &Environment, files: [c_int; 3]) -> Outcome<c_int> {
+    let cannot_start = |error: c_int| fail(format!("spawn {} {}", command.program, error_name(error)));
+    let Some(path) = find(command, environment) else {
+        return cannot_start(NO_SUCH_FILE);
+    };
+    let path = c_text(&path)?;
+    let mut arguments = vec![c_text(&command.program)?];
+    for argument in &command.arguments {
+        arguments.push(c_text(argument)?);
+    }
+    let mut variables = Vec::new();
+    for (name, value) in environment {
+        variables.push(c_text(&format!("{}={}", name, value))?);
+    }
+    let directory = match &command.directory {
+        Some(directory) => Some(c_text(directory)?),
+        None => None,
+    };
+    let (argument_list, variable_list) = (c_list(&arguments), c_list(&variables));
+
+    let mut pid: c_int = 0;
+    let mut actions: Opaque = [0; 64];
+    let mut attributes: Opaque = [0; 64];
+    let mut signals: Opaque = [0; 64];
+    // Every pointer is to a live local, and a zeroed `Opaque` is ready for its `init`. Those and the
+    // calls that add to them fail only when there's no memory, which posix_spawn would then report.
+    let error = unsafe {
+        posix_spawn_file_actions_init(&mut actions);
+        for (target, file) in files.iter().enumerate() {
+            posix_spawn_file_actions_adddup2(&mut actions, *file, target as c_int);
+        }
+        if let Some(directory) = &directory {
+            posix_spawn_file_actions_addchdir_np(&mut actions, directory.as_ptr());
+        }
+        posix_spawnattr_init(&mut attributes);
+        // This runtime ignores SIGPIPE, which the program would inherit.
+        posix_spawnattr_setflags(&mut attributes, SPAWN_SIGNALS_TO_DEFAULT | SPAWN_SIGNAL_MASK);
+        sigemptyset(&mut signals);
+        posix_spawnattr_setsigmask(&mut attributes, &signals);
+        sigfillset(&mut signals);
+        posix_spawnattr_setsigdefault(&mut attributes, &signals);
+        let error = posix_spawn(&mut pid, path.as_ptr(), &actions, &attributes, argument_list.as_ptr(), variable_list.as_ptr());
+        posix_spawnattr_destroy(&mut attributes);
+        posix_spawn_file_actions_destroy(&mut actions);
+        error
+    };
+    if error != 0 { cannot_start(error) } else { Ok(pid) }
+}
+
+/// The program's file: as given if that's a path, or the first one in the `PATH` it will run with.
+fn find(command: &Command, environment: &Environment) -> Option<String> {
+    if command.program.contains('/') {
+        return Some(command.program.clone());
+    }
+    let folders = environment.get("PATH")?;
+    for folder in folders.split(':') {
+        // An empty or relative folder starts from where the program will run.
+        let folder = match &command.directory {
+            Some(directory) if !folder.starts_with('/') => paths::join(&[directory, folder]),
+            _ => folder.to_string(),
+        };
+        let candidate = paths::join(&[&folder, &command.program]);
+        let Ok(text) = c_text(&candidate) else {
+            continue;
+        };
+        let is_file = std::fs::metadata(candidate.as_str()).is_ok_and(|metadata| metadata.is_file());
+        if is_file && unsafe { access(text.as_ptr(), CAN_EXECUTE) } == 0 {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn error_name(error: c_int) -> String {
+    match error {
+        NO_SUCH_FILE => "ENOENT".to_string(),
+        NOT_PERMITTED => "EACCES".to_string(),
+        other => format!("failed with error {}", other),
+    }
+}
+
+/// A text as C has it, ending in a NUL.
+fn c_text(text: &str) -> Outcome<Vec<u8>> {
+    if text.contains('\0') {
+        return fail(format!("{:?} has a NUL", text));
+    }
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(0);
+    Ok(bytes)
+}
+
+/// A list of C texts as C has it, ending in a null pointer. It's valid only as long as `texts`.
+fn c_list(texts: &[Vec<u8>]) -> Vec<*const u8> {
+    let mut list: Vec<*const u8> = texts.iter().map(|text| text.as_ptr()).collect();
+    list.push(std::ptr::null());
+    list
+}
+
+fn write_all(end: End, bytes: &[u8]) {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let written = unsafe { write(end.0, rest.as_ptr() as *const c_void, rest.len()) };
+        // A program may end, or close its input, without reading all of it.
+        if written <= 0 {
+            return;
+        }
+        rest = &rest[written as usize..];
+    }
+}
+
+fn read_all(end: End, events: &Sender<Event>, event: fn(Vec<u8>) -> Event) {
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let count = unsafe { read(end.0, buffer.as_mut_ptr() as *mut c_void, buffer.len()) };
+        if count <= 0 || events.send(event(buffer[..count as usize].to_vec())).is_err() {
+            return;
+        }
+    }
+}
+
+/// Waits for the program: its exit code, or none when a signal ended it.
+fn wait(pid: c_int) -> Option<i32> {
+    let mut status: c_int = 0;
+    if unsafe { waitpid(pid, &mut status, 0) } != pid || status & 0x7f != 0 {
+        return None;
+    }
+    Some(status >> 8 & 0xff)
+}

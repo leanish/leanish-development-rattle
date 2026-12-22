@@ -1,0 +1,89 @@
+//! Base64, in the two alphabets the tools write, and read as leniently as Node does.
+
+const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const URL_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+pub fn encode(bytes: &[u8]) -> String {
+    let mut text = digits(bytes, ALPHABET);
+    while text.len() % 4 != 0 {
+        text.push('=');
+    }
+    text
+}
+
+/// The URL-safe alphabet, without padding.
+pub fn encode_url(bytes: &[u8]) -> String {
+    digits(bytes, URL_ALPHABET)
+}
+
+/// Reads either alphabet. Like Node's `Buffer.from(text, "base64")` it skips anything else, stops at
+/// the first `=` and never fails, so whoever needs strict input checks the text first.
+pub fn decode(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut held: u32 = 0;
+    let mut count = 0;
+    for byte in text.bytes() {
+        if byte == b'=' {
+            break;
+        }
+        let Some(digit) = value(byte) else {
+            continue;
+        };
+        held = (held << 6 | digit) & 0xffff;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((held >> count) as u8);
+        }
+    }
+    bytes
+}
+
+fn digits(bytes: &[u8], alphabet: &[u8]) -> String {
+    let mut text = String::new();
+    for group in bytes.chunks(3) {
+        let mut held: u32 = 0;
+        for i in 0..3 {
+            held = held << 8 | group.get(i).copied().unwrap_or(0) as u32;
+        }
+        for i in 0..group.len() + 1 {
+            text.push(alphabet[(held >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    text
+}
+
+fn value(digit: u8) -> Option<u32> {
+    match digit {
+        b'A'..=b'Z' => Some((digit - b'A') as u32),
+        b'a'..=b'z' => Some((digit - b'a') as u32 + 26),
+        b'0'..=b'9' => Some((digit - b'0') as u32 + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_both_alphabets() {
+        assert_eq!(encode(b""), "");
+        assert_eq!(encode(b"f"), "Zg==");
+        assert_eq!(encode(b"fo"), "Zm8=");
+        assert_eq!(encode(b"foo"), "Zm9v");
+        assert_eq!(encode(&[0xfb, 0xff, 0xfe]), "+//+");
+        assert_eq!(encode_url(&[0xfb, 0xff, 0xfe, 0xff]), "-__-_w");
+    }
+
+    #[test]
+    fn reads_leniently() {
+        assert_eq!(decode("Zm9vYg=="), b"foob");
+        assert_eq!(decode("Zm 9v\nYg"), b"foob");
+        assert_eq!(decode("-__-"), decode("+//+"));
+        assert_eq!(decode("Zg==Zg=="), b"f");
+        assert_eq!(decode("Z"), b"");
+    }
+}

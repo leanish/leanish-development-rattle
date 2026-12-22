@@ -1,0 +1,11 @@
+#![dialect(Rust)]
+//! What the tools need from the machine: other programs, HTTPS, files, time and randomness.
+
+mod direct;
+pub mod files;
+pub mod http;
+pub mod machine;
+pub mod paths;
+pub mod process;
+pub mod time;
+pub mod work;

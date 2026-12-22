@@ -4,6 +4,7 @@
 
 pub mod failure;
 pub mod json;
+pub mod moment;
 pub mod order;
 pub mod toml;
 pub mod xml;

@@ -1,0 +1,154 @@
+//! Reading gzip (RFC 1952) as Node's `createGunzip` does: its error messages are zlib's.
+
+use data::failure::{fail, Outcome};
+
+use crate::inflate::{inflate, Bits};
+
+/// Unpacks every member of `packed` in order, passing the bytes on in pieces as they come, so an
+/// archive needn't fit in memory twice. It stops at the first `Err` that `sink` gives.
+pub fn gunzip<F: FnMut(&[u8]) -> Outcome<()>>(packed: &[u8], sink: &mut F) -> Outcome<()> {
+    let crc = CrcTable::new();
+    let mut bits = Bits::new(packed);
+    loop {
+        header(&mut bits, &crc)?;
+        let mut check = u32::MAX;
+        let mut length: u32 = 0;
+        inflate(&mut bits, &mut |piece: &[u8]| {
+            check = crc.update(check, piece);
+            length = length.wrapping_add(piece.len() as u32);
+            sink(piece)
+        })?;
+        bits.align();
+        if bits.take(32)? != !check {
+            return fail("incorrect data check".to_string());
+        }
+        if bits.take(32)? != length {
+            return fail("incorrect length check".to_string());
+        }
+        // Another member may follow. Padding, or anything after it, is ignored.
+        match bits.next_byte() {
+            None | Some(0) => return Ok(()),
+            Some(_) => {}
+        }
+    }
+}
+
+const HEADER_CHECK: u32 = 1 << 9;
+const EXTRA: u32 = 1 << 10;
+const NAME: u32 = 1 << 11;
+const COMMENT: u32 = 1 << 12;
+const RESERVED: u32 = 0xe000;
+
+fn header(bits: &mut Bits<'_>, crc: &CrcTable) -> Outcome<()> {
+    let start = bits.position();
+    if bits.take(16)? != 0x8b1f {
+        return fail("incorrect header check".to_string());
+    }
+    let flags = bits.take(16)?;
+    if flags & 0xff != 8 {
+        return fail("unknown compression method".to_string());
+    }
+    if flags & RESERVED != 0 {
+        return fail("unknown header flags set".to_string());
+    }
+    // The time, and how and where it was packed.
+    bits.take(32)?;
+    bits.take(16)?;
+    if flags & EXTRA != 0 {
+        for _ in 0..bits.take(16)? {
+            bits.take(8)?;
+        }
+    }
+    for field in [NAME, COMMENT] {
+        if flags & field != 0 {
+            while bits.take(8)? != 0 {}
+        }
+    }
+    if flags & HEADER_CHECK != 0 {
+        let check = !crc.update(u32::MAX, bits.between(start, bits.position()));
+        if bits.take(16)? != check & 0xffff {
+            return fail("header crc mismatch".to_string());
+        }
+    }
+    Ok(())
+}
+
+struct CrcTable {
+    entries: Vec<u32>,
+}
+
+impl CrcTable {
+    fn new() -> CrcTable {
+        let entry = |byte: u32| {
+            let mut value = byte;
+            for _ in 0..8 {
+                value = if value & 1 == 1 { (value >> 1) ^ 0xedb8_8320 } else { value >> 1 };
+            }
+            value
+        };
+        CrcTable { entries: (0..256).map(entry).collect() }
+    }
+
+    fn update(&self, check: u32, bytes: &[u8]) -> u32 {
+        let mut check = check;
+        for byte in bytes {
+            check = (check >> 8) ^ self.entries[((check ^ *byte as u32) & 0xff) as usize];
+        }
+        check
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base64;
+
+    fn unpacked(packed: &[u8]) -> Result<String, String> {
+        let mut out = Vec::new();
+        match gunzip(packed, &mut |piece: &[u8]| {
+            out.extend_from_slice(piece);
+            Ok(())
+        }) {
+            Ok(()) => Ok(String::from_utf8_lossy(&out).to_string()),
+            Err(failure) => Err(failure.message().to_string()),
+        }
+    }
+
+    /// `gzipSync("hello hello hello hello\n")`.
+    fn hello() -> Vec<u8> {
+        base64::decode("H4sIAAAAAAAAE8tIzcnJV8hAJ7kAAIhZCxgAAAA=")
+    }
+
+    #[test]
+    fn unpacks_members_one_after_another() {
+        assert_eq!(unpacked(&hello()), Ok("hello hello hello hello\n".to_string()));
+        let mut twice = hello();
+        twice.extend_from_slice(&hello());
+        twice.extend_from_slice(&[0, 0, 7]);
+        assert_eq!(unpacked(&twice), Ok("hello hello hello hello\nhello hello hello hello\n".to_string()));
+    }
+
+    #[test]
+    fn refuses_what_is_damaged() {
+        let packed = hello();
+        assert_eq!(unpacked(&packed[..packed.len() - 1]), Err("unexpected end of file".to_string()));
+        assert_eq!(unpacked(&[]), Err("unexpected end of file".to_string()));
+        assert_eq!(unpacked(b"PK"), Err("incorrect header check".to_string()));
+        let mut length = packed.clone();
+        let last = length.len() - 1;
+        length[last] = 1;
+        assert_eq!(unpacked(&length), Err("incorrect length check".to_string()));
+        let mut check = packed.clone();
+        check[last - 4] ^= 1;
+        assert_eq!(unpacked(&check), Err("incorrect data check".to_string()));
+        let mut trailing = packed;
+        trailing.extend_from_slice(b"more");
+        assert_eq!(unpacked(&trailing), Err("incorrect header check".to_string()));
+    }
+
+    #[test]
+    fn stops_when_the_reader_does() {
+        let stopped = gunzip(&hello(), &mut |_: &[u8]| fail("enough".to_string()));
+        assert_eq!(stopped.map_err(|failure| failure.message().to_string()), Err("enough".to_string()));
+    }
+}

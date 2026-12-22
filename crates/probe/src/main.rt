@@ -8,12 +8,15 @@
 use std::cmp::Ordering;
 use std::io::Read;
 
+use codec::{base64, gzip, sha2};
 use data::failure::{fail, Outcome};
 use data::json::{number_text, Json, Object};
+use data::moment::Moment;
 use data::order::{by_code_units, by_locale};
 use data::xml::Element;
 use data::{toml, yaml};
 use pattern::Regex;
+use platform::paths;
 use versions::scheme::Ecosystem;
 use versions::{advisory, gradle, maven, npm};
 
@@ -64,6 +67,21 @@ fn answer(line: &str) -> Outcome<Json> {
         "locale" => Ok(order(by_locale(a, b))),
         "code-units" => Ok(order(by_code_units(a, b))),
         "trim" => Ok(Json::text(pattern::trim(a))),
+        "moment" => Ok(optional(Moment::read(a).map(|moment| moment.iso()))),
+        "path" => Ok(Json::List(vec![
+            Json::text(&paths::join(&[a, b])),
+            Json::text(&paths::normalize(a)),
+            Json::text(&paths::parent(a)),
+            Json::text(paths::name(a)),
+            Json::text(&paths::resolve("/base/x", a)),
+            Json::text(&paths::relative(&paths::resolve("/base/x", a), &paths::resolve("/base/x", b))),
+        ])),
+        "sha256" => Ok(Json::text(&sha2::hex(&sha2::sha256(&bytes(a))))),
+        "sha512" => Ok(Json::text(&sha2::hex(&sha2::sha512(&bytes(a))))),
+        "hmac" => Ok(Json::text(&sha2::hex(&sha2::hmac_sha256(&bytes(a), &bytes(b))))),
+        "base64" => Ok(Json::List(vec![Json::text(&base64::encode(&bytes(a))), Json::text(&base64::encode_url(&bytes(a)))])),
+        "base64-read" => Ok(Json::text(&sha2::hex(&base64::decode(a)))),
+        "gunzip" => Ok(unpacked(&bytes(a))),
         "regex" => Ok(matches(a, b, c)),
         "split" => Ok(Json::List(Regex::new(a, b).split(c).iter().map(|part| Json::text(part)).collect())),
         "npm-valid" => Ok(optional(npm::valid(a))),
@@ -121,6 +139,25 @@ fn node(node: &yaml::Node, aliases: &yaml::Aliases<'_>) -> Json {
     // Only scalars and aliases have a comment of their own here.
     let comment = if kind == "map" || kind == "seq" { None } else { node.comment.clone() };
     Json::List(vec![Json::text(kind), Json::count(node.start), Json::count(node.end), optional(comment), held])
+}
+
+/// Bytes written in hexadecimal.
+fn bytes(hex: &str) -> Vec<u8> {
+    let digits: Vec<u8> = hex.chars().map(|digit| digit.to_digit(16).unwrap_or(0) as u8).collect();
+    digits.chunks(2).map(|pair| pair[0] * 16 + pair[1]).collect()
+}
+
+/// The unpacked length and digest, or why it can't be unpacked.
+fn unpacked(packed: &[u8]) -> Json {
+    let mut out = Vec::new();
+    let result = gzip::gunzip(packed, &mut |piece: &[u8]| {
+        out.extend_from_slice(piece);
+        Ok(())
+    });
+    match result {
+        Ok(()) => Json::List(vec![Json::count(out.len()), Json::text(&sha2::hex(&sha2::sha256(&out)))]),
+        Err(failure) => Json::text(failure.message()),
+    }
 }
 
 fn ecosystem(name: &str) -> Outcome<Ecosystem> {

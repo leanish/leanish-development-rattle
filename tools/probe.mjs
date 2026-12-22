@@ -5,9 +5,10 @@
 // The seed is fixed, so a failure repeats; PROBE_SEED changes it.
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { join, posix, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { askCodec } from "./probe-codec.mjs";
 import { askFormats } from "./probe-formats.mjs";
 
 const [original, ...command] = process.argv.slice(2);
@@ -85,9 +86,30 @@ for (let i = 0; i < 4000; i++) {
 }
 for (const text of [" \ufeffa\u0085 ", "\u00a0\u2003x\u3000", "", " "]) ask("trim", [text], () => text.trim());
 
+// ---- Instants and paths ----
+const digits = (count) => String(below(10 ** count)).padStart(count, "0");
+const instant = () => {
+  const day = `${pick([() => `20${digits(2)}`, () => digits(4), () => `+0${digits(5)}`, () => `-0${digits(5)}`])()}${pick(["", `-${pick(["01", "02", "06", "12", digits(2)])}`, `-${pick(["01", "02", "11", "12"])}-${pick(["01", "28", "29", "30", "31", digits(2)])}`])}`;
+  if (below(4) === 0) return day;
+  const time = `${pick(["00", "24", "23", digits(2)])}:${pick(["00", "59", digits(2)])}${pick(["", `:${pick(["00", "59", digits(2)])}`, `:00.${digits(1 + below(5))}`])}`;
+  return `${day}T${time}${pick(["Z", "Z", "+02:00", "-0330", "+24:00", "+14:59"])}`;
+};
+for (let i = 0; i < 6000; i++) {
+  const text = instant();
+  const date = new Date(text);
+  ask("moment", [text], () => (Number.isNaN(date.getTime()) ? null : date.toISOString()));
+}
+const path = () => some(6, () => pick(["/", "/", "a", "b.c", "..", ".", "...", "é"]));
+for (let i = 0; i < 4000; i++) {
+  const [a, b] = [path(), path()];
+  const resolved = (one) => posix.resolve("/base/x", one);
+  ask("path", [a, b], () => [posix.join(a, b), posix.normalize(a), posix.dirname(a), posix.basename(a), resolved(a), posix.relative(resolved(a), resolved(b))]);
+}
+
 const toml = await import(pathToFileURL(join(root, "node_modules/smol-toml/dist/index.js")).href);
 const xml = await import(pathToFileURL(join(root, "core/gate/src/xml.ts")).href);
 askFormats({ root, yaml: library("yaml"), toml, xml, ask, pick, below, some });
+askCodec({ ask, pick, below, some });
 
 // ---- Regular expressions ----
 const atom = (depth) => {

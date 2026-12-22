@@ -1,0 +1,417 @@
+//! HTTPS through `curl`, since Rattle's library has no TLS. Requests behave as Node's `fetch` makes
+//! them: HTTP/1.1, no proxy from the environment, and no settings from the user's `.curlrc`.
+
+use std::time::Duration;
+
+use data::failure::{fail, Failure, Outcome};
+use data::json::Json;
+use data::moment::Moment;
+
+use crate::files;
+use crate::machine::Machine;
+use crate::process::{Command, Finished};
+use crate::time;
+
+const CONNECT_SECONDS: u32 = 10;
+/// How long an answer may bring nothing new.
+const IDLE_SECONDS: u32 = 300;
+const MOST_REDIRECTS: u32 = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Redirects {
+    Follow,
+    /// One is a failure.
+    Refuse,
+    /// One is the answer.
+    Report,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Request {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+    pub redirects: Redirects,
+    pub time_limit: Option<Duration>,
+    /// The most bytes the answer may have.
+    pub size_limit: Option<u64>,
+}
+
+impl Request {
+    pub fn get(url: &str) -> Request {
+        Request {
+            method: "GET".to_string(),
+            url: url.to_string(),
+            headers: Vec::new(),
+            body: None,
+            redirects: Redirects::Follow,
+            time_limit: None,
+            size_limit: None,
+        }
+    }
+
+    pub fn head(url: &str) -> Request {
+        Request { method: "HEAD".to_string(), ..Request::get(url) }
+    }
+
+    pub fn with_header(mut self, name: &str, value: &str) -> Request {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    fn is_read(&self) -> bool {
+        self.method == "GET" || self.method == "HEAD"
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn is_ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// The header's values, joined as `fetch` joins them.
+    pub fn header(&self, name: &str) -> Option<String> {
+        let values: Vec<&str> = self.headers.iter().filter(|(own, _)| own.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str()).collect();
+        if values.is_empty() { None } else { Some(values.join(", ")) }
+    }
+
+    pub fn text(&self) -> String {
+        let text = files::text_of(&self.body);
+        match text.strip_prefix('\u{feff}') {
+            Some(rest) => rest.to_string(),
+            None => text,
+        }
+    }
+
+    pub fn json(&self) -> Outcome<Json> {
+        Json::parse(&self.text())
+    }
+}
+
+/// Why a request got no complete answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unanswered {
+    pub reason: String,
+    /// The connection failed in a way that may well pass.
+    pub is_transient: bool,
+}
+
+const RETRIES: u32 = 2;
+const FIRST_WAIT_MILLISECONDS: f64 = 500.0;
+
+/// Makes a request. Reads whose connection fails are repeated twice, after a growing and partly random
+/// wait. An HTTP error is an answer, and never repeated. A failure names the request and its cause.
+pub fn fetch(machine: &dyn Machine, request: &Request) -> Outcome<Response> {
+    let mut attempt = 0;
+    loop {
+        match machine.request(request) {
+            Ok(response) => return Ok(response),
+            Err(unanswered) => {
+                if !request.is_read() || !unanswered.is_transient || attempt == RETRIES {
+                    return fail(format!("{} {} failed: {}", request.method, request.url, unanswered.reason));
+                }
+                let wait = FIRST_WAIT_MILLISECONDS * (1 << attempt) as f64 * (0.5 + time::random());
+                machine.pause(Duration::from_millis(wait as u64));
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// Makes one request with the `curl` that `run` starts.
+pub fn through_curl(request: &Request, run: fn(&Command) -> Outcome<Finished>) -> Result<Response, Unanswered> {
+    let for_good = |failure: Failure| Unanswered { reason: failure.message().to_string(), is_transient: false };
+    // Everything goes in its input: other users can see a program's arguments, and a header may hold a token.
+    let settings = settings(request).map_err(for_good)?;
+    let command = Command::new("curl", &["--disable", "--config", "-"]).with_input(settings.as_bytes());
+    let finished = run(&command).map_err(for_good)?;
+    answer(request, finished)
+}
+
+/// The request as a `curl` configuration file.
+fn settings(request: &Request) -> Outcome<String> {
+    let mut settings = Settings { text: String::new() };
+    settings.set("url", &request.url)?;
+    for flag in ["silent", "show-error", "globoff", "http1.1", "compressed"] {
+        settings.flag(flag);
+    }
+    settings.set("noproxy", "*")?;
+    settings.set("proto", "=http,https")?;
+    settings.set("proto-redir", "=http,https")?;
+    settings.set("connect-timeout", &CONNECT_SECONDS.to_string())?;
+    settings.set("speed-limit", "1")?;
+    settings.set("speed-time", &IDLE_SECONDS.to_string())?;
+    // The body goes to the output, and the headers beside the error messages.
+    settings.set("dump-header", "/dev/stderr")?;
+    if request.redirects == Redirects::Follow {
+        settings.flag("location");
+        settings.set("max-redirs", &MOST_REDIRECTS.to_string())?;
+    }
+    if let Some(limit) = request.time_limit {
+        settings.set("max-time", &format!("{:.3}", limit.as_secs_f64()))?;
+    }
+    if let Some(limit) = request.size_limit {
+        settings.set("max-filesize", &limit.to_string())?;
+    }
+    if request.method == "HEAD" {
+        settings.flag("head");
+    } else {
+        settings.set("request", &request.method)?;
+    }
+    for (name, value) in &request.headers {
+        settings.set("header", &format!("{}: {}", name, value))?;
+    }
+    if let Some(body) = &request.body {
+        if !request.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
+            settings.set("header", "content-type: text/plain;charset=UTF-8")?;
+        }
+        // Otherwise curl asks first whether it may send a long body.
+        settings.set("header", "expect:")?;
+        settings.set("data-raw", body)?;
+    }
+    Ok(settings.text)
+}
+
+struct Settings {
+    text: String,
+}
+
+impl Settings {
+    fn flag(&mut self, name: &str) {
+        self.text.push_str(name);
+        self.text.push('\n');
+    }
+
+    fn set(&mut self, name: &str, value: &str) -> Outcome<()> {
+        // A line break in a header would start another header.
+        if value.contains('\0') || (name != "data-raw" && value.contains(['\r', '\n'])) {
+            return fail(format!("a request's {} has a character it can't have", name));
+        }
+        self.text.push_str(name);
+        self.text.push_str(" = \"");
+        for c in value.chars() {
+            match c {
+                '\\' => self.text.push_str("\\\\"),
+                '"' => self.text.push_str("\\\""),
+                '\n' => self.text.push_str("\\n"),
+                '\r' => self.text.push_str("\\r"),
+                '\t' => self.text.push_str("\\t"),
+                _ => self.text.push(c),
+            }
+        }
+        self.text.push_str("\"\n");
+        Ok(())
+    }
+}
+
+fn answer(request: &Request, finished: Finished) -> Result<Response, Unanswered> {
+    let notes = finished.errors_text();
+    if finished.code != 0 {
+        return Err(unanswered(finished.code, &notes));
+    }
+    let Some((status, headers)) = last_headers(&notes) else {
+        return Err(Unanswered { reason: "the answer has no headers".to_string(), is_transient: false });
+    };
+    if request.redirects == Redirects::Refuse && (300..400).contains(&status) && status != 304 {
+        return Err(Unanswered { reason: "unexpected redirect".to_string(), is_transient: false });
+    }
+    // For HEAD, curl writes the headers to its output too.
+    let body = if request.method == "HEAD" { Vec::new() } else { finished.output };
+    Ok(Response { status, headers, body })
+}
+
+/// The status and headers of the final answer, after any redirects or interim answers.
+fn last_headers(notes: &str) -> Option<(u16, Vec<(String, String)>)> {
+    let mut last = None;
+    for line in notes.lines() {
+        if let Some(status_line) = line.strip_prefix("HTTP/") {
+            let status = status_line.split(' ').nth(1).and_then(|status| status.parse::<u16>().ok())?;
+            last = Some((status, Vec::new()));
+        } else if let (Some((_, headers)), Some((name, value))) = (&mut last, line.split_once(':')) {
+            headers.push((name.to_string(), value.trim().to_string()));
+        }
+    }
+    last
+}
+
+const TIMED_OUT: i32 = 28;
+const CANT_CONNECT: i32 = 7;
+const TLS_FAILED: i32 = 35;
+/// An empty answer, a broken stream, and failures to send, to receive and to receive all.
+const DROPPED: [i32; 6] = [16, 18, 52, 55, 56, 92];
+
+fn unanswered(code: i32, notes: &str) -> Unanswered {
+    let message = notes.lines().rev().find(|line| line.starts_with("curl: ")).unwrap_or("curl said nothing");
+    let is_transient = match code {
+        // `Operation timed out` is the whole request's limit, and `Operation too slow` the idle one.
+        TIMED_OUT => !message.contains("Operation t"),
+        CANT_CONNECT => message.contains("imed out") || message.contains("Timeout"),
+        TLS_FAILED => message.contains("reset") || message.contains("SYSCALL"),
+        other => DROPPED.contains(&other),
+    };
+    Unanswered { reason: message.strip_prefix("curl: ").unwrap_or(message).to_string(), is_transient }
+}
+
+/// Why GitHub refused a read, for its error message: which rate limit ran out and until when. Empty
+/// when the status isn't a refusal. Reads fail rather than wait, so a slow pass never hides a spent
+/// quota.
+pub fn github_refusal(response: &Response, has_token: bool) -> String {
+    if response.status != 403 && response.status != 429 {
+        return String::new();
+    }
+    let set_token = if has_token { "" } else { "; set GITHUB_TOKEN" };
+    let reset = response.header("x-ratelimit-reset").and_then(|text| text.parse::<i64>().ok()).filter(|reset| *reset > 0);
+    let until = reset.and_then(|reset| Moment::at(reset.checked_mul(1000)?));
+    if let (Some("0"), Some(until)) = (response.header("x-ratelimit-remaining").as_deref(), until) {
+        let resource = response.header("x-ratelimit-resource").unwrap_or("core".to_string());
+        let whose = if has_token { "token's" } else { "anonymous" };
+        return format!(" (GitHub rate limit: the {} \"{}\" quota is used up until {}{})", whose, resource, until.iso(), set_token);
+    }
+    let retry_after = response.header("retry-after").map(|text| text.trim().to_string());
+    if let Some(seconds) = retry_after.filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())) {
+        return format!(" (GitHub secondary rate limit: retry after {}s)", seconds);
+    }
+    if response.status == 429 {
+        return format!(" (GitHub rate limit{})", set_token);
+    }
+    (if has_token { " (the token can't read it?)" } else { " (rate limited? set GITHUB_TOKEN)" }).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::Environment;
+    use std::sync::Mutex;
+
+    /// Answers each request with the next of these.
+    struct Scripted {
+        environment: Environment,
+        answers: Mutex<Vec<Result<Response, Unanswered>>>,
+        waits: Mutex<Vec<Duration>>,
+    }
+
+    impl Scripted {
+        fn new(answers: Vec<Result<Response, Unanswered>>) -> Scripted {
+            Scripted { environment: Environment::new(), answers: Mutex::new(answers), waits: Mutex::new(Vec::new()) }
+        }
+    }
+
+    impl Machine for Scripted {
+        fn environment(&self) -> &Environment {
+            &self.environment
+        }
+
+        fn run(&self, command: &Command) -> Outcome<Finished> {
+            fail(format!("{} isn't expected", command.program))
+        }
+
+        fn request(&self, _: &Request) -> Result<Response, Unanswered> {
+            self.answers.lock().unwrap().remove(0)
+        }
+
+        fn now(&self) -> Moment {
+            Moment { milliseconds: 0 }
+        }
+
+        fn pause(&self, duration: Duration) {
+            self.waits.lock().unwrap().push(duration);
+        }
+    }
+
+    fn broken(is_transient: bool) -> Result<Response, Unanswered> {
+        Err(Unanswered { reason: "(56) reset".to_string(), is_transient })
+    }
+
+    fn response(status: u16, headers: &[(&str, &str)]) -> Response {
+        Response { status, headers: headers.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect(), body: b"\xef\xbb\xbf{\"a\":1}".to_vec() }
+    }
+
+    #[test]
+    fn repeats_only_reads_that_may_pass() {
+        let recovering = Scripted::new(vec![broken(true), broken(true), Ok(response(200, &[]))]);
+        assert_eq!(fetch(&recovering, &Request::get("https://a.test")).map(|answer| answer.status), Ok(200));
+        let waits = recovering.waits.lock().unwrap().clone();
+        assert!((250..750).contains(&waits[0].as_millis()) && (500..1500).contains(&waits[1].as_millis()));
+
+        let failing = Scripted::new(vec![broken(true), broken(true), broken(true)]);
+        let failure = fetch(&failing, &Request::get("https://a.test"));
+        assert_eq!(failure.map_err(|failure| failure.message().to_string()), Err("GET https://a.test failed: (56) reset".to_string()));
+
+        for (method, is_transient) in [("GET", false), ("POST", true)] {
+            let once = Scripted::new(vec![broken(is_transient)]);
+            assert!(fetch(&once, &Request { method: method.to_string(), ..Request::get("https://a.test") }).is_err());
+        }
+    }
+
+    #[test]
+    fn an_http_error_is_an_answer() {
+        let machine = Scripted::new(vec![Ok(response(503, &[]))]);
+        assert_eq!(fetch(&machine, &Request::get("https://a.test")).map(|answer| answer.is_ok()), Ok(false));
+    }
+
+    #[test]
+    fn reads_headers_and_json() {
+        let answer = response(200, &[("X-One", "a"), ("x-one", "b")]);
+        assert_eq!(answer.header("X-ONE"), Some("a, b".to_string()));
+        assert_eq!(answer.header("other"), None);
+        assert_eq!(answer.json().map(|json| json.compact()), Ok("{\"a\":1}".to_string()));
+    }
+
+    #[test]
+    fn asks_curl_without_naming_secrets_in_arguments() {
+        fn run(command: &Command) -> Outcome<Finished> {
+            assert_eq!(command.arguments, ["--disable", "--config", "-"]);
+            let input = files::text_of(&command.input);
+            assert!(input.contains("header = \"authorization: Bearer a\\\\b\\\"c\"\n"), "{}", input);
+            let errors = "HTTP/1.1 302 Found\r\nLocation: /b\r\n\r\nHTTP/1.1 200 OK\r\nETag: \"x:y\"\r\n\r\n";
+            Ok(Finished { code: 0, output: b"body".to_vec(), errors: errors.as_bytes().to_vec() })
+        }
+        let answer = through_curl(&Request::get("https://a.test").with_header("authorization", "Bearer a\\b\"c"), run);
+        let expected = Response { status: 200, headers: vec![("ETag".to_string(), "\"x:y\"".to_string())], body: b"body".to_vec() };
+        assert_eq!(answer, Ok(expected));
+    }
+
+    #[test]
+    fn refuses_a_header_that_would_add_another() {
+        fn run(_: &Command) -> Outcome<Finished> {
+            fail("curl must not start".to_string())
+        }
+        let answer = through_curl(&Request::get("https://a.test").with_header("a", "b\nc: d"), run);
+        assert_eq!(answer.map_err(|unanswered| unanswered.reason), Err("a request's header has a character it can't have".to_string()));
+    }
+
+    #[test]
+    fn tells_passing_failures_from_lasting_ones() {
+        let cases = [
+            (28, "curl: (28) Connection timed out after 10001 milliseconds", true),
+            (28, "curl: (28) Failed to connect to a.test port 443 after 10002 ms: Timeout was reached", true),
+            (28, "curl: (28) Operation timed out after 1000 milliseconds with 0 bytes received", false),
+            (7, "curl: (7) Failed to connect to a.test port 443: Connection refused", false),
+            (6, "curl: (6) Could not resolve host: a.test", false),
+            (52, "curl: (52) Empty reply from server", true),
+            (60, "curl: (60) SSL certificate problem", false),
+        ];
+        for (code, message, is_transient) in cases {
+            let notes = format!("HTTP/1.1 200 OK\r\n\r\n{}\n", message);
+            assert_eq!(unanswered(code, &notes), Unanswered { reason: message["curl: ".len()..].to_string(), is_transient });
+        }
+    }
+
+    #[test]
+    fn explains_a_refusal() {
+        let spent = response(403, &[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1767225600"), ("x-ratelimit-resource", "search")]);
+        assert_eq!(github_refusal(&spent, true), " (GitHub rate limit: the token's \"search\" quota is used up until 2026-01-01T00:00:00.000Z)");
+        assert_eq!(github_refusal(&response(429, &[("retry-after", "60")]), true), " (GitHub secondary rate limit: retry after 60s)");
+        assert_eq!(github_refusal(&response(429, &[]), false), " (GitHub rate limit; set GITHUB_TOKEN)");
+        assert_eq!(github_refusal(&response(403, &[]), false), " (rate limited? set GITHUB_TOKEN)");
+        assert_eq!(github_refusal(&response(404, &[]), false), "");
+    }
+}

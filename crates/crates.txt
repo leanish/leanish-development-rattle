@@ -1,5 +1,7 @@
 # Every crate, in build order: its name, lib or bin, and the crates it uses besides core and std.
 pattern lib
 data lib pattern
+codec lib data
+platform lib data
 versions lib data pattern
-probe bin data pattern versions
+probe bin codec data pattern platform versions
