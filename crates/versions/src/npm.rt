@@ -8,7 +8,7 @@ use data::order::by_code_units;
 use pattern::Regex;
 
 /// JavaScript's `Number.MAX_SAFE_INTEGER`: `semver` refuses a version with a larger part.
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_LENGTH: usize = 256;
 
 struct Patterns {

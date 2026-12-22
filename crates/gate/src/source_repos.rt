@@ -38,7 +38,7 @@ impl Sources<'_> {
         Ok(versions.iter().map(|version| version.key()).zip(repositories).collect())
     }
 
-    fn repository(&self, version: &PackageVersion) -> Outcome<Option<String>> {
+    pub fn repository(&self, version: &PackageVersion) -> Outcome<Option<String>> {
         if let Some(repository) = self.overrides.get(&version.package.key()) {
             return Ok(Some(repository.to_lowercase()));
         }

@@ -1,0 +1,387 @@
+//! The direct dependencies that a security fix's peer requirements force to move together, resolved where the
+//! lockfile has them. The whole set is chosen at once: by package name, versions that have waited before
+//! young ones, and the lowest first, but the locked one when it would do.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::moment::Moment;
+use data::order::by_locale;
+use data::ordered::Ordered;
+use versions::npm;
+use versions::scheme::Ecosystem;
+
+use crate::age::has_aged;
+use crate::config::Config;
+use crate::npm_lock::{direct_dependencies, DirectDependency};
+use crate::npm_registry::NpmRegistry;
+use crate::npm_required::{is_deprecated, is_optional_peer, required_path, Fixes, RequiredNode, RequiredTarget};
+use crate::package::Package;
+use crate::shape::dug_text;
+use crate::young_fixes::compatible_line;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub nodes: usize,
+    pub versions: usize,
+    /// Versions tried in one search.
+    pub tries: usize,
+}
+
+pub const LIMITS: Limits = Limits { nodes: 128, versions: 2048, tries: 4096 };
+
+struct Peer {
+    key: String,
+    range: String,
+    is_optional: bool,
+}
+
+/// A direct dependency, with its locked version's peers.
+struct Direct {
+    dependency: DirectDependency,
+    locked: Vec<Peer>,
+}
+
+impl Direct {
+    fn path(&self) -> &str {
+        &self.dependency.path
+    }
+
+    fn package(&self) -> Package {
+        Package::new(Ecosystem::Npm, &self.dependency.name)
+    }
+}
+
+/// The peers of each version that a direct dependency could move to.
+type Options = Ordered<Vec<Peer>>;
+
+/// The fix, its peers, and the packages as they'd be with it.
+struct Root<'a> {
+    node: &'a RequiredNode,
+    peers: Vec<Peer>,
+    packages: Object,
+}
+
+/// `chosen` has the packages as they stand with what was chosen before.
+pub fn peer_targets(
+    root: &RequiredNode,
+    base: &Object,
+    chosen: &Object,
+    registry: &NpmRegistry,
+    config: &Config,
+    now: Moment,
+    fixes: &Fixes,
+    limits: Limits,
+) -> Outcome<Vec<RequiredTarget>> {
+    let packument = registry.packument(&root.name)?;
+    let Some(manifest) = packument.versions.get(&root.version).and_then(|manifest| manifest.as_object()) else {
+        return fail(format!("no manifest for required peer root {}", root.label()));
+    };
+    let mut packages = chosen.clone();
+    packages.set(&root.path, Json::Object(Object::of(vec![("name", Json::text(&root.name)), ("version", Json::text(&root.version))])));
+    let directs = directs(base, registry, root, fixes)?;
+    let root = Root { node: root, peers: peers_of(manifest)?, packages };
+    let (group, options) = connected(&directs, &root, registry, config, limits)?;
+    if group.is_empty() {
+        return Ok(Vec::new());
+    }
+    let set = PeerSet { root: &root, group, options, limits };
+    let viable = set.viable()?;
+    let mut ranked = Vec::new();
+    let mut aged = Vec::new();
+    for (direct, mut versions) in set.group.iter().zip(viable) {
+        versions.sort_by(|left, right| npm::compare(left, right).unwrap_or(Ordering::Equal));
+        let packument = registry.packument(&direct.dependency.name)?;
+        let is_trusted = config.trusts(&direct.package());
+        let mut waited = BTreeSet::new();
+        for version in &versions {
+            if is_trusted || has_aged(packument.published(version)?, config.release_age_days, now) {
+                waited.insert(version.clone());
+            }
+        }
+        // The sort is stable, so each kind stays ascending.
+        versions.sort_by_key(|version| match waited.contains(version) {
+            true if *version == direct.dependency.version => 0,
+            true => 1,
+            false => 2,
+        });
+        ranked.push(versions);
+        aged.push(waited);
+    }
+    let selected = set.choose(&ranked, &aged)?;
+    let mut targets = Vec::new();
+    for (index, version) in selected.iter().enumerate() {
+        let dependency = &set.group[index].dependency;
+        if *version == dependency.version {
+            continue;
+        }
+        let is_exempt = !aged[index].contains(version);
+        let requires = format!("{} requires a compatible {} peer consumer", root.node.label(), dependency.name);
+        let reason = if is_exempt {
+            let days = config.release_age_days;
+            format!("{}; no version compatible with the selected peer set is at least {} days old; {}@{} is the lowest satisfying version", requires, days, dependency.name, version)
+        } else {
+            let kind = if config.trusts(&set.group[index].package()) { "trusted-package" } else { "aged" };
+            format!("{}; {} {}@{} anchors its required-dependency proof", requires, kind, dependency.name, version)
+        };
+        targets.push(RequiredTarget {
+            node: RequiredNode { name: dependency.name.clone(), version: version.clone(), path: dependency.path.clone() },
+            parent: root.node.clone(),
+            key: dependency.declared_as.clone(),
+            range: dependency.spec.clone(),
+            reason,
+            is_exempt,
+        });
+    }
+    Ok(targets)
+}
+
+fn peers_of(manifest: &Object) -> Outcome<Vec<Peer>> {
+    let Some(declared) = manifest.get("peerDependencies") else {
+        return Ok(Vec::new());
+    };
+    let Some(declared) = declared.as_object() else {
+        return fail("unreadable required peer metadata".to_string());
+    };
+    let read = |(key, range): &(String, Json)| match range.as_text().filter(|range| npm::is_range(range)) {
+        Some(range) => Ok(Peer { key: key.clone(), range: range.to_string(), is_optional: is_optional_peer(manifest, key) }),
+        None => fail(format!("unreadable peer range {}", key)),
+    };
+    declared.entries().iter().map(read).collect()
+}
+
+/// Every direct dependency that may move: all but the root and the other fixes.
+fn directs(base: &Object, registry: &NpmRegistry, root: &RequiredNode, fixes: &Fixes) -> Outcome<Vec<Direct>> {
+    let by_path: BTreeMap<String, DirectDependency> = direct_dependencies(base)?.into_iter().map(|direct| (direct.path.clone(), direct)).collect();
+    let mut dependencies: Vec<DirectDependency> = by_path.into_values().filter(|direct| direct.path != root.path && !fixes.contains_key(&direct.path)).collect();
+    dependencies.sort_by(|left, right| by_locale(&left.path, &right.path));
+    let mut directs = Vec::new();
+    for dependency in dependencies {
+        let packument = registry.packument(&dependency.name)?;
+        let Some(manifest) = packument.versions.get(&dependency.version).and_then(|manifest| manifest.as_object()) else {
+            return fail(format!("no manifest for locked peer consumer {}@{}", dependency.name, dependency.version));
+        };
+        directs.push(Direct { locked: peers_of(manifest)?, dependency });
+    }
+    Ok(directs)
+}
+
+/// The direct dependencies that the fix breaks, and those that any version of these needs or breaks, each
+/// with the versions it could move to.
+fn connected<'d>(directs: &'d [Direct], root: &Root, registry: &NpmRegistry, config: &Config, limits: Limits) -> Outcome<(Vec<&'d Direct>, Vec<Options>)> {
+    let node = root.node;
+    let path_from = |owner: &str, key: &str| required_path(&root.packages, owner, key, true);
+    let is_broken = |direct: &Direct| {
+        let is_refused = root.peers.iter().find(|peer| path_from(&node.path, &peer.key).as_deref() == Some(direct.path())).is_some_and(|peer| !npm::satisfies(&direct.dependency.version, &peer.range));
+        let refuses = direct.locked.iter().any(|peer| path_from(direct.path(), &peer.key).as_deref() == Some(node.path.as_str()) && !npm::satisfies(&node.version, &peer.range));
+        is_refused || refuses
+    };
+    let mut active: BTreeSet<usize> = (0..directs.len()).filter(|index| is_broken(&directs[*index])).collect();
+    let mut options: BTreeMap<usize, Options> = BTreeMap::new();
+    loop {
+        if active.len() > limits.nodes {
+            return fail("required peer node bound reached".to_string());
+        }
+        for index in &active {
+            if !options.contains_key(index) {
+                options.insert(*index, options_of(&directs[*index], registry, config, limits)?);
+            }
+        }
+        let size = active.len();
+        for (index, direct) in directs.iter().enumerate() {
+            let peers: Vec<&Peer> = match options.get(&index) {
+                Some(options) => options.entries().iter().flat_map(|(_, peers)| peers).collect(),
+                None => direct.locked.iter().collect(),
+            };
+            for peer in peers {
+                let path = path_from(direct.path(), &peer.key);
+                let Some(other) = directs.iter().position(|other| path.as_deref() == Some(other.path())) else {
+                    continue;
+                };
+                if active.contains(&index) || active.contains(&other) {
+                    active.extend([index, other]);
+                }
+            }
+        }
+        if active.len() == size {
+            break;
+        }
+    }
+    let mut group: Vec<(&Direct, Options)> = options.into_iter().map(|(index, options)| (&directs[index], options)).collect();
+    group.sort_by(|(left, _), (right, _)| by_locale(&left.dependency.name, &right.dependency.name).then(by_locale(left.path(), right.path())));
+    Ok(group.into_iter().unzip())
+}
+
+/// The stable versions in the dependency's own line that aren't deprecated.
+fn options_of(direct: &Direct, registry: &NpmRegistry, config: &Config, limits: Limits) -> Outcome<Options> {
+    let name = &direct.dependency.name;
+    let package = direct.package();
+    let line = compatible_line(config, &package, &direct.dependency.version)?;
+    let packument = registry.packument(name)?;
+    let mut entries: Vec<&(String, Json)> = packument.versions.entries().iter().filter(|(version, _)| npm::valid(version).is_some() && !npm::is_prerelease(version)).collect();
+    entries.sort_by(|(left, _), (right, _)| npm::compare(left, right).unwrap_or(Ordering::Equal));
+    let mut options = Options::new();
+    for (version, manifest) in entries {
+        if compatible_line(config, &package, version)? != line || is_deprecated(manifest, name, version, "peer candidate")? {
+            continue;
+        }
+        options.set(version, manifest.as_object().map_or(Ok(Vec::new()), peers_of)?);
+        if options.len() > limits.versions {
+            return fail(format!("{}: required peer version bound reached", name));
+        }
+    }
+    Ok(options)
+}
+
+/// The dependencies that move together, with the options of each at its position.
+struct PeerSet<'a> {
+    root: &'a Root<'a>,
+    group: Vec<&'a Direct>,
+    options: Vec<Options>,
+    limits: Limits,
+}
+
+impl PeerSet<'_> {
+    /// The versions of each that are part of some compatible set.
+    fn viable(&self) -> Outcome<Vec<Vec<String>>> {
+        let all: Vec<Vec<String>> = self.options.iter().map(|options| options.entries().iter().map(|(version, _)| version.clone()).collect()).collect();
+        let mut viable: Vec<BTreeSet<String>> = all.iter().map(|_| BTreeSet::new()).collect();
+        self.search(&all, &mut |chosen: &[&str]| {
+            for (versions, version) in viable.iter_mut().zip(chosen) {
+                versions.insert(version.to_string());
+            }
+            false
+        })?;
+        if viable.iter().any(|versions| versions.is_empty()) {
+            return fail("no compatible version accepts the security fix's peer set".to_string());
+        }
+        Ok(viable.into_iter().map(|versions| versions.into_iter().collect()).collect())
+    }
+
+    /// The first set, in the order of `ranked`, whose young versions are all necessary.
+    fn choose(&self, ranked: &[Vec<String>], aged: &[BTreeSet<String>]) -> Outcome<Vec<String>> {
+        let mut found = None;
+        self.search(ranked, &mut |chosen: &[&str]| {
+            let is_found = (0..chosen.len()).all(|index| aged[index].contains(chosen[index]) || self.is_necessary(index, chosen, &ranked[index], &aged[index]));
+            if is_found {
+                found = Some(chosen.iter().map(|version| version.to_string()).collect());
+            }
+            is_found
+        })?;
+        match found {
+            Some(versions) => Ok(versions),
+            None => fail("no jointly compatible aged or lowest-required peer set".to_string()),
+        }
+    }
+
+    /// Whether, with the rest of the set as it is, nothing that has waited would do and this is the lowest.
+    fn is_necessary(&self, index: usize, chosen: &[&str], versions: &[String], aged: &BTreeSet<String>) -> bool {
+        let mut other = chosen.to_vec();
+        let mut lowest: Option<&str> = None;
+        for version in versions {
+            other[index] = version;
+            if !self.is_consistent(&other) {
+                continue;
+            }
+            if aged.contains(version) {
+                return false;
+            }
+            if lowest.is_none_or(|lowest| npm::compare(version, lowest) == Some(Ordering::Less)) {
+                lowest = Some(version);
+            }
+        }
+        lowest == Some(chosen[index])
+    }
+
+    /// Goes through the compatible sets in order until `accept` takes one.
+    fn search(&self, versions: &[Vec<String>], accept: &mut dyn FnMut(&[&str]) -> bool) -> Outcome<()> {
+        let mut tries = 0;
+        self.extend(versions, &mut Vec::new(), &mut tries, accept)?;
+        Ok(())
+    }
+
+    fn extend<'v>(&self, versions: &'v [Vec<String>], chosen: &mut Vec<&'v str>, tries: &mut usize, accept: &mut dyn FnMut(&[&str]) -> bool) -> Outcome<bool> {
+        let Some(candidates) = versions.get(chosen.len()) else {
+            return Ok(accept(chosen));
+        };
+        for version in candidates {
+            *tries += 1;
+            if *tries > self.limits.tries {
+                return fail("required peer search bound reached".to_string());
+            }
+            chosen.push(version);
+            let is_done = self.is_consistent(chosen) && self.extend(versions, chosen, tries, accept)?;
+            chosen.pop();
+            if is_done {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the peers of the fix and of what's chosen so far accept each other. What isn't chosen yet
+    /// waits, and a pair that stays as it was isn't this change's to fix.
+    fn is_consistent(&self, chosen: &[&str]) -> bool {
+        if !self.accepts(&self.root.node.path, &self.root.peers, false, chosen) {
+            return false;
+        }
+        chosen.iter().enumerate().all(|(index, version)| {
+            let direct = self.group[index];
+            let peers = self.options[index].get(version);
+            peers.is_some_and(|peers| self.accepts(direct.path(), peers, *version == direct.dependency.version, chosen))
+        })
+    }
+
+    fn accepts(&self, owner: &str, peers: &[Peer], is_unchanged: bool, chosen: &[&str]) -> bool {
+        peers.iter().all(|peer| {
+            let path = required_path(&self.root.packages, owner, &peer.key, true);
+            let index = self.group.iter().position(|direct| path.as_deref() == Some(direct.path()));
+            let version = match index {
+                Some(index) => match chosen.get(index) {
+                    None => return true,
+                    Some(version) if is_unchanged && *version == self.group[index].dependency.version => return true,
+                    Some(version) => Some(*version),
+                },
+                None => path.as_ref().and_then(|path| self.root.packages.get(path)).and_then(|entry| dug_text(entry, &["version"])),
+            };
+            version.map_or(peer.is_optional, |version| npm::satisfies(version, &peer.range))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{FakeMachine, Reply};
+    use crate::npm_required::tests::{object, packument};
+
+    const OLD: &str = "2025-01-01";
+    const YOUNG: &str = "2026-01-30";
+    const BASE: &str = r#"{"":{"dependencies":{"core":"^1","plugin":"^1","other":"^1"}},"node_modules/core":{"version":"1.0.0"},"node_modules/plugin":{"version":"1.0.0"},"node_modules/other":{"version":"1.0.0"}}"#;
+
+    fn targets(plugin: Reply) -> Outcome<Vec<String>> {
+        let machine = FakeMachine::new(vec![
+            ("https://registry.npmjs.org/core", packument(&[("1.0.0", OLD, ""), ("1.5.0", YOUNG, "")])),
+            ("https://registry.npmjs.org/plugin", plugin),
+            ("https://registry.npmjs.org/other", packument(&[("1.0.0", OLD, "")])),
+        ]);
+        let registry = NpmRegistry::new(&machine);
+        let base = object(BASE);
+        let root = RequiredNode { name: "core".to_string(), version: "1.5.0".to_string(), path: "node_modules/core".to_string() };
+        let now = Moment::read("2026-01-31T00:00:00Z").unwrap();
+        let found = peer_targets(&root, &base, &base, &registry, &Config::default_one(), now, &Fixes::new(), LIMITS)?;
+        Ok(found.iter().map(|target| format!("{} {}", target.node.label(), target.is_exempt)).collect())
+    }
+
+    #[test]
+    fn a_consumer_that_refuses_the_fix_moves() {
+        let strict = r#","peerDependencies":{"core":"1.0.0"}"#;
+        let open = r#","peerDependencies":{"core":"^1.5.0"}"#;
+        assert_eq!(targets(packument(&[("1.0.0", OLD, r#","peerDependencies":{"core":"^1.0.0"}"#)])).unwrap().len(), 0);
+        assert_eq!(targets(packument(&[("1.0.0", OLD, strict), ("1.1.0", YOUNG, open), ("1.2.0", OLD, open), ("1.3.0", OLD, open)])).unwrap(), ["plugin@1.2.0 false"]);
+        assert_eq!(targets(packument(&[("1.0.0", OLD, strict), ("1.1.0", YOUNG, open), ("1.2.0", YOUNG, open)])).unwrap(), ["plugin@1.1.0 true"]);
+        assert_eq!(targets(packument(&[("1.0.0", OLD, strict), ("2.0.0", OLD, open)])).unwrap_err().message(), "no compatible version accepts the security fix's peer set");
+    }
+}

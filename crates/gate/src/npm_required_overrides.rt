@@ -1,0 +1,168 @@
+//! What the base's own package.json says about a shared copy: its overrides, and the line a direct
+//! dependency stays in. Overrides that a change adds aren't read, since they could make a version look
+//! necessary.
+
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use platform::paths;
+use versions::npm;
+use versions::scheme::Ecosystem;
+
+use crate::config::Config;
+use crate::npm_lock::direct_dependencies;
+use crate::npm_required::{installed_name, requirement_spec};
+use crate::package::Package;
+use crate::shape::dug_text;
+use crate::tree::Tree;
+use crate::young_fixes::compatible_line;
+
+/// The package.json next to `lockfile`, if it has overrides.
+pub fn overriding_manifest(base: &dyn Tree, lockfile: &str) -> Outcome<Option<Json>> {
+    let Some(text) = base.read(&paths::join(&[&paths::parent(lockfile), "package.json"]))? else {
+        return Ok(None);
+    };
+    let manifest = Json::parse(&text)?;
+    match manifest.get("overrides") {
+        None => Ok(None),
+        Some(Json::Object(_)) => Ok(Some(manifest)),
+        Some(_) => fail("unreadable repository overrides".to_string()),
+    }
+}
+
+/// A copy in the chain from the root to the one that's constrained. One that isn't installed yet has no
+/// version.
+struct Copy<'a> {
+    name: &'a str,
+    version: Option<&'a str>,
+}
+
+/// The ranges that the overrides in `manifest` give the copy of `name` at `path`.
+pub fn override_ranges(manifest: Option<&Json>, packages: &Object, path: &str, name: &str) -> Outcome<Vec<String>> {
+    let Some((manifest, overrides)) = manifest.and_then(|manifest| Some((manifest, manifest.get("overrides")?.as_object()?))) else {
+        return Ok(Vec::new());
+    };
+    let chain = chain_to(packages, path, name)?;
+    let mut ranges = Vec::new();
+    apply(overrides, manifest, &chain, name, &mut ranges)?;
+    Ok(ranges)
+}
+
+fn apply(rules: &Object, manifest: &Json, chain: &[Copy], name: &str, ranges: &mut Vec<String>) -> Outcome<()> {
+    for (selector, rule) in rules.entries().iter().filter(|(selector, _)| selector != ".") {
+        for (index, copy) in chain.iter().enumerate() {
+            if !is_selected(selector, copy)? {
+                continue;
+            }
+            let below = &chain[index + 1..];
+            let value = if rule.as_object().is_some() { rule.get(".") } else { Some(rule) };
+            if let Some(value) = value.filter(|_| below.is_empty()) {
+                ranges.push(override_range(value, manifest, name)?);
+            }
+            if let Some(nested) = rule.as_object() {
+                apply(nested, manifest, below, name, ranges)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn chain_to<'a>(packages: &'a Object, path: &'a str, name: &'a str) -> Outcome<Vec<Copy<'a>>> {
+    let mut chain = Vec::new();
+    let mut current = path;
+    while !current.is_empty() {
+        let entry = packages.get(current);
+        let version = entry.and_then(|entry| dug_text(entry, &["version"]));
+        if current == path && entry.is_none() {
+            chain.push(Copy { name, version: None });
+        } else if version.is_some() {
+            chain.push(Copy { name: entry.and_then(|entry| dug_text(entry, &["name"])).unwrap_or(installed_name(current)), version });
+        } else {
+            return fail(format!("unreadable override placement {}", current));
+        }
+        current = current.rfind("/node_modules/").map_or("", |cut| &current[..cut]);
+    }
+    chain.reverse();
+    Ok(chain)
+}
+
+/// Whether an override's key, a name with a range or without, is about the copy.
+fn is_selected(selector: &str, copy: &Copy) -> Outcome<bool> {
+    let cut = selector.rfind('@').filter(|cut| *cut > 0);
+    if cut.map_or(selector, |cut| &selector[..cut]) != copy.name {
+        return Ok(false);
+    }
+    let Some(range) = cut.map(|cut| &selector[cut + 1..]) else {
+        return Ok(true);
+    };
+    if !npm::is_range(range) {
+        return fail(format!("unreadable override selector {}", selector));
+    }
+    match copy.version {
+        Some(version) => Ok(npm::satisfies(version, range)),
+        None => fail(format!("unsupported version-qualified override on a new required copy: {}", selector)),
+    }
+}
+
+/// An override's range, or that of the direct dependency it names with `$`.
+fn override_range(value: &Json, manifest: &Json, name: &str) -> Outcome<String> {
+    let Some(value) = value.as_text() else {
+        return fail(format!("{}: unreadable repository override", name));
+    };
+    let Some(key) = value.strip_prefix('$') else {
+        return Ok(requirement_spec(name, value)?.1);
+    };
+    let fields = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
+    match fields.iter().find_map(|field| dug_text(manifest, &[field, key])) {
+        Some(spec) => Ok(requirement_spec(name, spec)?.1),
+        None => fail(format!("{}: unresolved override reference {}", name, value)),
+    }
+}
+
+/// The compatible line of a direct dependency at `path`, as a range. It stays there even when what requires
+/// it would accept more.
+pub fn direct_line(packages: &Object, path: &str, name: &str, config: &Config) -> Outcome<Option<String>> {
+    let Some(direct) = direct_dependencies(packages)?.into_iter().find(|direct| direct.path == path && direct.name == name) else {
+        return Ok(None);
+    };
+    let line = compatible_line(config, &Package::new(Ecosystem::Npm, name), &direct.version)?;
+    let numbers: Option<Vec<u64>> = line.split('.').map(|part| part.parse::<u64>().ok().filter(|number| *number <= npm::MAX_SAFE_INTEGER)).collect();
+    let Some(numbers) = numbers.filter(|numbers| numbers.len() <= 3) else {
+        return fail(format!("{}: unreadable compatible line", name));
+    };
+    let bound = |raise: u64| {
+        let part = |index: usize| numbers.get(index).map_or(0, |number| if index + 1 == numbers.len() { number + raise } else { *number });
+        format!("{}.{}.{}", part(0), part(1), part(2))
+    };
+    Ok(Some(format!(">={} <{}", bound(0), bound(1))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::npm_required::tests::object;
+
+    const PACKAGES: &str = r#"{"":{"dependencies":{"a":"^1.2.0","z":"^0.4.0"}},"node_modules/a":{"version":"1.2.3"},"node_modules/a/node_modules/b":{"version":"2.0.0"},"node_modules/z":{"version":"0.4.2"}}"#;
+
+    fn ranges(overrides: &str, path: &str, name: &str) -> Outcome<Vec<String>> {
+        let manifest = Json::parse(&format!(r#"{{"dependencies":{{"a":"^1.2.0"}},"overrides":{}}}"#, overrides)).unwrap();
+        override_ranges(Some(&manifest), &object(PACKAGES), path, name)
+    }
+
+    #[test]
+    fn overrides_reach_what_they_select() {
+        let nested = "node_modules/a/node_modules/b";
+        assert_eq!(ranges(r#"{"b":"^2","a":{"b":"~2.0","c":"1"},"a@^2":{"b":"9"},"a@^1":{"b":{".":"2.x"}}}"#, nested, "b").unwrap(), ["^2", "~2.0", "2.x"]);
+        assert_eq!(ranges(r#"{"a":"$a"}"#, "node_modules/a", "a").unwrap(), ["^1.2.0"]);
+        assert_eq!(ranges(r#"{"a":"$x"}"#, "node_modules/a", "a").unwrap_err().message(), "a: unresolved override reference $x");
+        assert_eq!(ranges(r#"{"n":"1"}"#, "node_modules/n", "n").unwrap(), ["1"]);
+        assert!(ranges(r#"{"n@1":"1"}"#, "node_modules/n", "n").is_err());
+    }
+
+    #[test]
+    fn a_direct_dependency_stays_in_its_line() {
+        let line = |path: &str, name: &str| direct_line(&object(PACKAGES), path, name, &Config::default_one()).unwrap();
+        assert_eq!(line("node_modules/a", "a"), Some(">=1.0.0 <2.0.0".to_string()));
+        assert_eq!(line("node_modules/z", "z"), Some(">=0.4.0 <0.5.0".to_string()));
+        assert_eq!(line("node_modules/a/node_modules/b", "b"), None);
+    }
+}

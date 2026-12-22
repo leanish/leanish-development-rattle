@@ -1,0 +1,429 @@
+//! Where the advisories that a held version fixes appear, for whoever decides to take it early: the package's
+//! own repository, GitHub's database and OSV, each read after the comparison and recorded as it says, even
+//! when they disagree.
+//!
+//! It only informs. A lookup that failed is incomplete evidence, never an absent advisory. Each id is asked
+//! for once per source, and the aliases in an answer are followed up to a limit, so that a repository's CVE
+//! finds an OSV record that only knows the CVE.
+
+use data::failure::Outcome;
+use data::json::{Json, Object};
+use data::moment::Moment;
+use data::ordered::Ordered;
+use platform::machine::Machine;
+use platform::work::Memo;
+use versions::scheme::Ecosystem;
+
+use crate::advisory_records::{record_of, RangeVerdict, Record, Records};
+use crate::github::GitHub;
+use crate::package::Package;
+use crate::release_age::{HeldGroup, HeldTarget, HeldVersion};
+use crate::repository_advisories::{all_of, RepositoryAdvisory};
+use crate::shape::{dug_text, list_of, texts};
+use crate::source_repos::Sources;
+
+/// Ids asked of a source for one group, aliases included.
+const MOST_LOOKUPS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EvidenceSource {
+    Repository,
+    GitHub,
+    Osv,
+}
+
+impl EvidenceSource {
+    pub fn name(self) -> &'static str {
+        match self {
+            EvidenceSource::Repository => "repository",
+            EvidenceSource::GitHub => "github",
+            EvidenceSource::Osv => "osv",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lookup {
+    /// Every known id was asked for, or the repository's whole list read.
+    Checked,
+    Incomplete,
+    NotQueried,
+}
+
+impl Lookup {
+    pub fn name(self) -> &'static str {
+        match self {
+            Lookup::Checked => "checked",
+            Lookup::Incomplete => "incomplete",
+            Lookup::NotQueried => "not-queried",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SourceEvidence {
+    pub source: EvidenceSource,
+    pub lookup: Lookup,
+    /// Why it isn't complete or wasn't made.
+    pub reason: Option<String>,
+    /// The one read, for a repository's advisories.
+    pub repository: Option<String>,
+    pub records: Vec<Record>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GroupEvidence {
+    /// As the comparison knew them.
+    pub ids: Vec<String>,
+    /// The replaced versions that the comparison found affected.
+    pub replaced: Vec<String>,
+    pub sources: Vec<SourceEvidence>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TargetEvidence {
+    pub package: Package,
+    pub is_bundled: bool,
+    pub replaced: Vec<String>,
+    pub proposed: Vec<String>,
+    pub groups: Vec<GroupEvidence>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AdvisoryEvidence {
+    /// When the lookups started, as text: a plan that a person edited may have it written otherwise.
+    pub collected_at: String,
+    pub targets: Vec<TargetEvidence>,
+}
+
+/// Whether a record backs the fix as the comparison did: every replaced version of the group is affected,
+/// and none of the target's proposed ones.
+pub fn backs_fix(record: &Record, group: &GroupEvidence, target: &TargetEvidence) -> bool {
+    let all_are = |versions: &[String], verdict: RangeVerdict| versions.iter().all(|version| record.verdict(version) == verdict);
+    !record.is_withdrawn && record.names_package && all_are(&group.replaced, RangeVerdict::Affected) && all_are(&target.proposed, RangeVerdict::NotAffected)
+}
+
+// ---- Collecting ----
+
+/// The evidence for what a held version fixes, or nothing when it fixes nothing known.
+pub fn collect(held: &HeldVersion, machine: &dyn Machine, github: &GitHub, repositories: Sources) -> Option<AdvisoryEvidence> {
+    if held.targets.is_empty() {
+        return None;
+    }
+    let collected_at = machine.now().iso();
+    let lookups = Lookups { records: Records::new(github.clone()), github, sources: repositories, known: Memo::new() };
+    let targets = held.targets.iter().map(|target| lookups.target(held.version.ecosystem(), target)).collect();
+    Some(AdvisoryEvidence { collected_at, targets })
+}
+
+/// What reading a package's repository gave.
+enum Repository {
+    Read { name: String, advisories: Vec<RepositoryAdvisory> },
+    Unread { name: Option<String>, reason: String, lookup: Lookup },
+}
+
+struct Lookups<'a> {
+    records: Records<'a>,
+    github: &'a GitHub<'a>,
+    sources: Sources<'a>,
+    /// Each repository's advisories.
+    known: Memo<Option<Vec<RepositoryAdvisory>>>,
+}
+
+impl Lookups<'_> {
+    fn target(&self, ecosystem: Ecosystem, target: &HeldTarget) -> TargetEvidence {
+        let package = Package::new(ecosystem, &target.name);
+        let version = target.replaced.first().or(target.proposed.first()).map_or("", |version| version.as_str());
+        let repository = self.repository(&package, version);
+        TargetEvidence {
+            is_bundled: target.is_bundled,
+            replaced: target.replaced.clone(),
+            proposed: target.proposed.clone(),
+            groups: target.groups.iter().map(|group| self.group(&package, &target.proposed, group, &repository)).collect(),
+            package,
+        }
+    }
+
+    fn repository(&self, package: &Package, version: &str) -> Repository {
+        let unread = |name: Option<String>, reason: String, lookup: Lookup| Repository::Unread { name, reason, lookup };
+        let name = match self.sources.repository(&package.at(version)) {
+            Err(problem) => return unread(None, format!("its source repository can't be found: {}", problem.message()), Lookup::Incomplete),
+            Ok(None) => return unread(None, "no GitHub source repository is named for it".to_string(), Lookup::NotQueried),
+            Ok(Some(name)) => name,
+        };
+        match self.known.get(&name, || all_of(&name, self.github)) {
+            Err(problem) => unread(Some(name), problem.message().to_string(), Lookup::Incomplete),
+            Ok(None) => {
+                let reason = format!("{} isn't readable (renamed, deleted or private)", name);
+                unread(Some(name), reason, Lookup::Incomplete)
+            }
+            Ok(Some(advisories)) => Repository::Read { name, advisories },
+        }
+    }
+
+    fn group(&self, package: &Package, proposed: &[String], held: &HeldGroup, repository: &Repository) -> GroupEvidence {
+        // Only the versions the group is judged on: a package's groups can each affect hundreds.
+        let versions = [held.replaced.as_slice(), proposed].concat();
+        let mut known: Vec<String> = Vec::new();
+        learn(&mut known, &held.ids);
+        let mut github = SourceLookup::new(EvidenceSource::GitHub);
+        let mut osv = SourceLookup::new(EvidenceSource::Osv);
+        let mut own: Ordered<Record> = Ordered::new();
+        // Until no answer names another id.
+        loop {
+            let size = known.len();
+            for id in known.clone() {
+                if id.starts_with("GHSA-") {
+                    github.look_up(&id, || self.records.github(&id, package, &versions), &mut known);
+                }
+                osv.look_up(&id, || self.records.osv(&id, package, &versions), &mut known);
+            }
+            if let Repository::Read { advisories, .. } = repository {
+                for advisory in advisories {
+                    let ids = advisory.ids();
+                    if own.has(&advisory.ghsa_id) || !ids.iter().any(|id| known.contains(id)) {
+                        continue;
+                    }
+                    let record = record_of(&advisory.ghsa_id, &advisory.vulnerabilities, package, &versions);
+                    own.set(&advisory.ghsa_id, Record { aliases: advisory.cve_id.iter().cloned().collect(), is_withdrawn: advisory.is_withdrawn, ..record });
+                    learn(&mut known, &ids);
+                }
+            }
+            if known.len() == size {
+                break;
+            }
+        }
+        let from_repository = match repository {
+            Repository::Read { name, .. } => {
+                SourceEvidence { source: EvidenceSource::Repository, lookup: Lookup::Checked, reason: None, repository: Some(name.clone()), records: own.into_values() }
+            }
+            Repository::Unread { name, reason, lookup } => {
+                SourceEvidence { source: EvidenceSource::Repository, lookup: *lookup, reason: Some(reason.clone()), repository: name.clone(), records: Vec::new() }
+            }
+        };
+        let from_github = if known.iter().any(|id| id.starts_with("GHSA-")) {
+            github.evidence()
+        } else {
+            SourceEvidence { lookup: Lookup::NotQueried, reason: Some("no GHSA id is known for it".to_string()), ..github.evidence() }
+        };
+        GroupEvidence { ids: held.ids.clone(), replaced: held.replaced.clone(), sources: vec![from_repository, from_github, osv.evidence()] }
+    }
+}
+
+fn learn(known: &mut Vec<String>, ids: &[String]) {
+    for id in ids {
+        if !known.contains(id) {
+            known.push(id.clone());
+        }
+    }
+}
+
+/// One source's lookups for a group.
+struct SourceLookup {
+    source: EvidenceSource,
+    asked: Vec<String>,
+    records: Ordered<Record>,
+    problems: Vec<String>,
+}
+
+impl SourceLookup {
+    fn new(source: EvidenceSource) -> SourceLookup {
+        SourceLookup { source, asked: Vec::new(), records: Ordered::new(), problems: Vec::new() }
+    }
+
+    fn look_up<F: FnOnce() -> Outcome<Option<Record>>>(&mut self, id: &str, read: F, known: &mut Vec<String>) {
+        if self.asked.iter().any(|asked| asked == id) {
+            return;
+        }
+        self.asked.push(id.to_string());
+        if self.asked.len() > MOST_LOOKUPS {
+            if self.asked.len() == MOST_LOOKUPS + 1 {
+                self.problems.push(format!("more than {} ids to look up", MOST_LOOKUPS));
+            }
+            return;
+        }
+        match read() {
+            Ok(None) => {}
+            Ok(Some(record)) => {
+                learn(known, &record.ids());
+                self.records.set(&record.id.clone(), record);
+            }
+            Err(problem) => self.problems.push(format!("{}: {}", id, problem.message())),
+        }
+    }
+
+    fn evidence(self) -> SourceEvidence {
+        let is_whole = self.problems.is_empty();
+        SourceEvidence {
+            source: self.source,
+            lookup: if is_whole { Lookup::Checked } else { Lookup::Incomplete },
+            reason: if is_whole { None } else { Some(self.problems.join("; ")) },
+            repository: None,
+            records: self.records.into_values(),
+        }
+    }
+}
+
+// ---- As JSON, in reports and in plans ----
+
+impl AdvisoryEvidence {
+    pub fn write(&self) -> Json {
+        let targets = self.targets.iter().map(|target| {
+            let groups = target.groups.iter().map(|group| {
+                let sources = group.sources.iter().map(write_source).collect();
+                object(vec![("ids", list_of(&group.ids)), ("replaced", list_of(&group.replaced)), ("sources", Json::List(sources))])
+            });
+            object(vec![
+                ("ecosystem", Json::text(target.package.ecosystem.name())),
+                ("name", Json::text(&target.package.name)),
+                ("bundled", Json::Bool(target.is_bundled)),
+                ("replaced", list_of(&target.replaced)),
+                ("proposed", list_of(&target.proposed)),
+                ("groups", Json::List(groups.collect())),
+            ])
+        });
+        object(vec![("collectedAt", Json::text(&self.collected_at)), ("targets", Json::List(targets.collect()))])
+    }
+
+    /// Reads evidence from a pull request's plan, which a person can edit: nothing when this couldn't have
+    /// written it.
+    pub fn read(raw: &Json) -> Option<AdvisoryEvidence> {
+        let collected_at = dug_text(raw, &["collectedAt"]).filter(|time| Moment::read(time).is_some())?;
+        Some(AdvisoryEvidence { collected_at: collected_at.to_string(), targets: read_list(raw, "targets", read_target)? })
+    }
+}
+
+fn object(entries: Vec<(&str, Json)>) -> Json {
+    Json::Object(Object::of(entries))
+}
+
+fn write_source(source: &SourceEvidence) -> Json {
+    let mut entries = vec![("source", Json::text(source.source.name())), ("lookup", Json::text(source.lookup.name()))];
+    entries.extend(source.reason.iter().map(|reason| ("reason", Json::text(reason))));
+    entries.extend(source.repository.iter().map(|repository| ("repository", Json::text(repository))));
+    entries.push(("records", Json::List(source.records.iter().map(write_record).collect())));
+    object(entries)
+}
+
+fn write_record(record: &Record) -> Json {
+    let verdicts = record.verdicts.entries().iter().map(|(version, verdict)| (version.as_str(), Json::text(verdict.name())));
+    let mut entries = vec![("id", Json::text(&record.id)), ("aliases", list_of(&record.aliases)), ("withdrawn", Json::Bool(record.is_withdrawn))];
+    entries.extend(record.is_reviewed.map(|is_reviewed| ("reviewed", Json::Bool(is_reviewed))));
+    entries.push(("namesPackage", Json::Bool(record.names_package)));
+    entries.push(("declaredFixes", list_of(&record.declared_fixes)));
+    entries.push(("verdicts", object(verdicts.collect())));
+    object(entries)
+}
+
+fn read_list<T, R: Fn(&Json) -> Option<T>>(raw: &Json, field: &str, read: R) -> Option<Vec<T>> {
+    raw.get(field)?.as_list()?.iter().map(read).collect()
+}
+
+fn read_texts(raw: &Json, field: &str) -> Option<Vec<String>> {
+    texts(raw.get(field)?)
+}
+
+/// Text that may be absent, but not anything else.
+fn read_optional(raw: &Json, field: &str) -> Option<Option<String>> {
+    match raw.get(field) {
+        None => Some(None),
+        Some(value) => Some(Some(value.as_text()?.to_string())),
+    }
+}
+
+fn read_target(raw: &Json) -> Option<TargetEvidence> {
+    Some(TargetEvidence {
+        package: Package::new(Ecosystem::named(dug_text(raw, &["ecosystem"])?)?, dug_text(raw, &["name"])?),
+        is_bundled: raw.get("bundled")?.as_bool()?,
+        replaced: read_texts(raw, "replaced")?,
+        proposed: read_texts(raw, "proposed")?,
+        groups: read_list(raw, "groups", |group: &Json| {
+            Some(GroupEvidence { ids: read_texts(group, "ids")?, replaced: read_texts(group, "replaced")?, sources: read_list(group, "sources", read_source)? })
+        })?,
+    })
+}
+
+fn read_source(raw: &Json) -> Option<SourceEvidence> {
+    let (source, lookup) = (dug_text(raw, &["source"])?, dug_text(raw, &["lookup"])?);
+    Some(SourceEvidence {
+        source: [EvidenceSource::Repository, EvidenceSource::GitHub, EvidenceSource::Osv].into_iter().find(|own| own.name() == source)?,
+        lookup: [Lookup::Checked, Lookup::Incomplete, Lookup::NotQueried].into_iter().find(|own| own.name() == lookup)?,
+        reason: read_optional(raw, "reason")?,
+        repository: read_optional(raw, "repository")?,
+        records: read_list(raw, "records", read_record)?,
+    })
+}
+
+fn read_record(raw: &Json) -> Option<Record> {
+    let mut verdicts = Ordered::new();
+    for (version, verdict) in raw.get("verdicts")?.as_object()?.entries() {
+        let verdict = verdict.as_text()?;
+        verdicts.set(version, [RangeVerdict::Affected, RangeVerdict::NotAffected, RangeVerdict::Unknown].into_iter().find(|own| own.name() == verdict)?);
+    }
+    Some(Record {
+        id: dug_text(raw, &["id"])?.to_string(),
+        aliases: read_texts(raw, "aliases")?,
+        is_withdrawn: raw.get("withdrawn")?.as_bool()?,
+        is_reviewed: match raw.get("reviewed") {
+            None => None,
+            Some(is_reviewed) => Some(is_reviewed.as_bool()?),
+        },
+        names_package: raw.get("namesPackage")?.as_bool()?,
+        declared_fixes: read_texts(raw, "declaredFixes")?,
+        verdicts,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{FakeMachine, Reply};
+    use crate::release_age::Justification;
+    use crate::snapshot::tests::npm;
+    use std::collections::BTreeMap;
+
+    fn held() -> HeldVersion {
+        let now = Moment::read("2026-01-30T00:00:00Z").unwrap();
+        let texts = |texts: &[&str]| texts.iter().map(|text| text.to_string()).collect::<Vec<String>>();
+        let group = HeldGroup { ids: texts(&["GHSA-aaaa"]), replaced: texts(&["1.0.0"]) };
+        let target = HeldTarget { name: "a".to_string(), is_bundled: false, replaced: texts(&["1.0.0"]), proposed: texts(&["1.0.1"]), groups: vec![group] };
+        HeldVersion { version: npm("a@1.0.1"), replaced: texts(&["1.0.0"]), published: now, eligible_at: now, justification: Justification::SecurityFix, targets: vec![target] }
+    }
+
+    fn collected(replies: Vec<(&str, Reply)>) -> AdvisoryEvidence {
+        let machine = FakeMachine::new(replies);
+        let github = GitHub { machine: &machine, token: None };
+        let overrides: BTreeMap<String, String> = [("npm|a".to_string(), "o/a".to_string())].into_iter().collect();
+        collect(&held(), &machine, &github, Sources { machine: &machine, overrides: &overrides, maven_repositories: &[] }).unwrap()
+    }
+
+    const REPOSITORY: &str = r#"[{"ghsa_id":"GHSA-aaaa","cve_id":"CVE-1","state":"published","vulnerabilities":[{"package":{"ecosystem":"npm","name":"a"},"vulnerable_version_range":"< 1.0.1","patched_versions":"1.0.1"}]}]"#;
+
+    #[test]
+    fn follows_aliases_between_sources() {
+        let osv = r#"{"id":"CVE-1","aliases":[],"affected":[{"package":{"ecosystem":"npm","name":"a"},"ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"1.0.2"}]}]}]}"#;
+        let evidence = collected(vec![
+            ("https://api.github.com/repos/o/a/security-advisories?per_page=100", Reply::json(REPOSITORY)),
+            ("https://api.osv.dev/v1/vulns/CVE-1", Reply::json(osv)),
+            ("https://api.github.com/advisories/GHSA-aaaa", Reply::status(500)),
+        ]);
+        let target = &evidence.targets[0];
+        let [repository, github, osv] = target.groups[0].sources.as_slice() else { panic!() };
+        assert_eq!((repository.lookup, repository.records.len(), github.lookup), (Lookup::Checked, 1, Lookup::Incomplete));
+        assert!(github.reason.as_ref().unwrap().starts_with("GHSA-aaaa: GitHub advisory GHSA-aaaa failed with HTTP 500"));
+        assert_eq!((osv.lookup, osv.records[0].id.as_str()), (Lookup::Checked, "CVE-1"));
+        assert!(backs_fix(&repository.records[0], &target.groups[0], target));
+        assert!(!backs_fix(&osv.records[0], &target.groups[0], target));
+    }
+
+    #[test]
+    fn is_read_back_only_as_it_was_written() {
+        let written = collected(vec![("https://api.github.com/repos/o/a/security-advisories?per_page=100", Reply::json(REPOSITORY))]).write();
+        assert_eq!(AdvisoryEvidence::read(&written).unwrap().write(), written);
+        let edited = |from: &str, to: &str| AdvisoryEvidence::read(&Json::parse(&written.compact().replace(from, to)).unwrap()).is_some();
+        assert!(edited("CVE-1", "CVE-2"));
+        assert!(!edited(r#""not-affected""#, r#""safe""#));
+        assert!(!edited(r#""checked""#, r#""done""#));
+        assert!(!edited(r#""withdrawn":false"#, r#""withdrawn":"no""#));
+    }
+}
