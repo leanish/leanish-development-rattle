@@ -1,0 +1,123 @@
+//! Evidence that a repository's Gradle files declare a dependency themselves, for automatic updates.
+//!
+//! The inventory's dependencies include what plugins add, and Gradle can't tell who added one. A bump
+//! moves a declaration, so there must be one. The evidence is coarse on purpose and errs toward "named":
+//! comments count, and a name anywhere in the repository counts for every build. A false "named" plans a
+//! move that visibly fails, and a false "unnamed" skips an update with a note. No check depends on it.
+//!
+//! It reads every `*.gradle`, `*.gradle.kts` and `*.toml`, and the code under `buildSrc/` and
+//! `build-logic/`. As text, a library is named by a quoted `"group:name` or by its group and its name both
+//! quoted in one file, and a plugin (which resolves as `id:id.gradle.plugin`) by its quoted id. A TOML file
+//! is read as a version catalog too, so escaped texts count there.
+
+use std::collections::BTreeSet;
+
+use data::failure::{fail, Outcome};
+use data::json::Json;
+use data::toml;
+
+use crate::shape::dug_text;
+use crate::tree::Tree;
+
+pub struct GradleSources {
+    texts: Vec<String>,
+    /// `group:name`
+    catalogued: BTreeSet<String>,
+}
+
+const BUILD_FILES: [&str; 3] = [".gradle", ".gradle.kts", ".toml"];
+const CODE: [&str; 4] = [".kt", ".kts", ".java", ".groovy"];
+
+fn is_source(path: &str) -> bool {
+    let mut folders: Vec<&str> = path.split('/').collect();
+    folders.pop();
+    let is_convention = folders.contains(&"buildSrc") || folders.contains(&"build-logic");
+    BUILD_FILES.iter().any(|end| path.ends_with(end)) || is_convention && CODE.iter().any(|end| path.ends_with(end))
+}
+
+impl GradleSources {
+    pub fn read(tree: &dyn Tree) -> Outcome<GradleSources> {
+        let mut sources = GradleSources { texts: Vec::new(), catalogued: BTreeSet::new() };
+        // Links too: in a working tree, a catalog may be one.
+        for path in tree.list(".", true)?.into_iter().filter(|path| is_source(path)) {
+            let Some(text) = tree.read(&path)? else {
+                return fail(format!("{} disappeared while reading it", path));
+            };
+            if path.ends_with(".toml") {
+                sources.catalogued.extend(catalogued(&text));
+            }
+            sources.texts.push(text);
+        }
+        Ok(sources)
+    }
+
+    /// Whether they name `group:name`.
+    pub fn names(&self, group: &str, name: &str) -> bool {
+        let coordinates = format!("{}:{}", group, name);
+        if self.catalogued.contains(&coordinates) {
+            return true;
+        }
+        let is_plugin = name == format!("{}.gradle.plugin", group);
+        let whole = if is_plugin { group } else { coordinates.as_str() };
+        self.texts.iter().any(|text| is_quoted(text, whole, true) || !is_plugin && is_quoted(text, group, false) && is_quoted(text, name, false))
+    }
+}
+
+/// Whether `value` follows a quote and comes before another, or a `:`. Quotes aren't paired, so that a
+/// stray apostrophe can't hide it.
+fn is_quoted(text: &str, value: &str, may_continue: bool) -> bool {
+    text.match_indices(value).any(|(at, _)| {
+        let after = &text[at + value.len()..];
+        text[..at].ends_with(['"', '\'']) && (after.starts_with(['"', '\'']) || may_continue && after.starts_with(':'))
+    })
+}
+
+/// The libraries and plugins of a version catalog. One that isn't TOML has none.
+fn catalogued(text: &str) -> Vec<String> {
+    let Ok(catalog) = toml::parse(text) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for library in entries(&catalog, "libraries") {
+        let apart = dug_text(library, &["group"]).zip(dug_text(library, &["name"])).map(|(group, name)| format!("{}:{}", group, name));
+        let coordinates = library.as_text().or(dug_text(library, &["module"])).map(|text| text.to_string()).or(apart).unwrap_or_default();
+        let mut parts = coordinates.split(':');
+        if let (Some(group), Some(name)) = (parts.next(), parts.next()) {
+            found.push(format!("{}:{}", group, name));
+        }
+    }
+    for plugin in entries(&catalog, "plugins") {
+        let id = plugin.as_text().and_then(|text| text.split(':').next()).or(dug_text(plugin, &["id"]));
+        found.extend(id.map(|id| format!("{}:{}.gradle.plugin", id, id)));
+    }
+    found
+}
+
+fn entries<'j>(catalog: &'j Json, table: &str) -> Vec<&'j Json> {
+    catalog.get(table).and_then(|table| table.as_object()).map(|table| table.entries().iter().map(|(_, entry)| entry).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::FakeTree;
+
+    #[test]
+    fn finds_every_way_to_name_one() {
+        let sources = GradleSources::read(&FakeTree::new(&[
+            ("build.gradle.kts", "implementation(\"g:one:1.0\")\n// it's 'g:two'\nid(\"p.one\")\nadd(group = \"g\", name = \"three\")"),
+            ("gradle/libs.versions.toml", "[libraries]\na = { module = \"g:f\\u006fur\", version = \"1\" }\nb = { group = \"h\", name = \"five\" }\n[plugins]\nc = \"p.two:1\"\nd = { id = \"p.three\" }"),
+            ("buildSrc/src/X.kt", "\"g:six\""),
+            ("src/X.kt", "\"g:seven\""),
+            ("broken.toml", "= \"g:eight:1\""),
+        ])).unwrap();
+        for name in ["one", "two", "three", "four", "six", "eight"] {
+            assert!(sources.names("g", name), "{}", name);
+        }
+        assert!(sources.names("h", "five") && !sources.names("g", "seven") && !sources.names("g", "on"));
+        for id in ["p.one", "p.two", "p.three"] {
+            assert!(sources.names(id, &format!("{}.gradle.plugin", id)), "{}", id);
+        }
+        assert!(!sources.names("p.four", "p.four.gradle.plugin"));
+    }
+}

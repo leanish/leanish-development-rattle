@@ -1,0 +1,108 @@
+//! A machine and a tree for tests, with what they're given and nothing else.
+
+use std::time::Duration;
+
+use data::failure::{fail, Outcome};
+use data::moment::Moment;
+use platform::http::{Request, Response, Unanswered};
+use platform::machine::Machine;
+use platform::process::{Command, Environment, Finished};
+
+use crate::tree::Tree;
+
+pub struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    pub fn json(text: &str) -> Reply {
+        Reply { status: 200, headers: Vec::new(), body: text.as_bytes().to_vec() }
+    }
+
+    pub fn status(status: u16) -> Reply {
+        Reply { status, headers: Vec::new(), body: Vec::new() }
+    }
+
+    pub fn with_header(mut self, name: &str, value: &str) -> Reply {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+}
+
+pub struct FakeMachine {
+    replies: Vec<(String, Reply)>,
+    /// Each program's exit code and output, by the end of its path.
+    programs: Vec<(String, i32, String)>,
+    environment: Environment,
+}
+
+impl FakeMachine {
+    /// Any other address isn't there.
+    pub fn new(replies: Vec<(&str, Reply)>) -> FakeMachine {
+        FakeMachine {
+            replies: replies.into_iter().map(|(url, reply)| (url.to_string(), reply)).collect(),
+            programs: Vec::new(),
+            environment: Environment::default(),
+        }
+    }
+
+    pub fn with_program(mut self, name: &str, code: i32, output: &str) -> FakeMachine {
+        self.programs.push((name.to_string(), code, output.to_string()));
+        self
+    }
+}
+
+impl Machine for FakeMachine {
+    fn environment(&self) -> &Environment {
+        &self.environment
+    }
+
+    fn run(&self, command: &Command) -> Outcome<Finished> {
+        match self.programs.iter().find(|(name, _, _)| command.program.ends_with(name.as_str())) {
+            Some((_, code, output)) => Ok(Finished { code: *code, output: output.as_bytes().to_vec(), errors: Vec::new() }),
+            None => fail(format!("{} isn't on this machine", command.program)),
+        }
+    }
+
+    fn request(&self, request: &Request) -> Result<Response, Unanswered> {
+        Ok(match self.replies.iter().find(|(url, _)| *url == request.url) {
+            Some((_, reply)) => Response { status: reply.status, headers: reply.headers.clone(), body: reply.body.clone() },
+            None => Response { status: 404, headers: Vec::new(), body: Vec::new() },
+        })
+    }
+
+    fn now(&self) -> Moment {
+        Moment::read("2026-01-31T00:00:00Z").unwrap()
+    }
+
+    fn pause(&self, _duration: Duration) {}
+}
+
+pub struct FakeTree {
+    files: Vec<(String, String)>,
+}
+
+impl FakeTree {
+    pub fn new(files: &[(&str, &str)]) -> FakeTree {
+        let mut files: Vec<(String, String)> = files.iter().map(|(path, text)| (path.to_string(), text.to_string())).collect();
+        files.sort();
+        FakeTree { files }
+    }
+}
+
+impl Tree for FakeTree {
+    fn id(&self) -> &str {
+        "tree"
+    }
+
+    fn read(&self, path: &str) -> Outcome<Option<String>> {
+        Ok(self.files.iter().find(|(own, _)| own == path).map(|(_, text)| text.clone()))
+    }
+
+    fn list(&self, folder: &str, _with_links: bool) -> Outcome<Vec<String>> {
+        let within = format!("{}/", folder);
+        Ok(self.files.iter().filter(|(path, _)| folder == "." || path.starts_with(&within)).map(|(path, _)| path.clone()).collect())
+    }
+}

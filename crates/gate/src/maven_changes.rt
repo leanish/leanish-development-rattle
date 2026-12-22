@@ -1,0 +1,148 @@
+//! The Maven versions a change adds, with their publish times. A version's is its POM's `Last-Modified` in
+//! the first configured repository that has it. The default ones are immutable, so that's when it was
+//! uploaded. A version that none has fails, since its age can't be told.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use data::failure::{fail, Outcome};
+use data::moment::Moment;
+use data::ordered::distinct;
+use platform::http::{fetch, Request};
+use platform::machine::Machine;
+use platform::work::Memo;
+use versions::scheme::Ecosystem;
+
+use crate::changes::ChangedVersion;
+use crate::config::Config;
+use crate::findings::Located;
+use crate::package::PackageVersion;
+use crate::source_repos::pom_url;
+
+/// Publish times, each version's asked once.
+pub struct MavenDates<'a> {
+    machine: &'a dyn Machine,
+    repositories: &'a [String],
+    known: Memo<Option<Moment>>,
+}
+
+impl<'a> MavenDates<'a> {
+    pub fn new(machine: &'a dyn Machine, repositories: &'a [String]) -> MavenDates<'a> {
+        MavenDates { machine, repositories, known: Memo::new() }
+    }
+
+    /// Nothing when no repository has it.
+    pub fn published(&self, version: &PackageVersion) -> Outcome<Option<Moment>> {
+        self.known.get(&version.label(), || self.look_up(version))
+    }
+
+    fn look_up(&self, version: &PackageVersion) -> Outcome<Option<Moment>> {
+        for repository in self.repositories {
+            let url = pom_url(repository, version)?;
+            let response = fetch(self.machine, &Request::head(&url))?;
+            if response.status == 404 {
+                continue;
+            }
+            if !response.is_ok() {
+                return fail(format!("POM lookup {} failed with HTTP {}", url, response.status));
+            }
+            return match response.header("last-modified").and_then(|date| Moment::read_http(&date)) {
+                Some(published) => Ok(Some(published)),
+                None => fail(format!("{} has no valid Last-Modified header", url)),
+            };
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct MavenChanges {
+    /// Versions whose age no repository can tell.
+    pub problems: Vec<String>,
+    pub changes: Vec<ChangedVersion>,
+}
+
+/// The Maven versions that `head` has and `base` doesn't.
+pub fn between(base: &[Located], head: &[Located], config: &Config, dates: &MavenDates) -> Outcome<MavenChanges> {
+    let before = maven_keys(base);
+    let after = maven_keys(head);
+    let mut found = MavenChanges::default();
+    let mut seen = BTreeSet::new();
+    for located in head {
+        let version = &located.version;
+        let is_new = version.ecosystem() == Ecosystem::Maven && !before.contains(&version.key()) && seen.insert(version.key());
+        if !is_new || config.trusts(&version.package) {
+            continue;
+        }
+        match dates.published(version)? {
+            Some(published) => found.changes.push(ChangedVersion { version: version.clone(), published, replaced: replaced_by(located, base, head, &after) }),
+            None => found.problems.push(format!("{} isn't in {}, so the gate can't check its release age", version.label(), config.maven_repositories.join(" or "))),
+        }
+    }
+    Ok(found)
+}
+
+fn maven_keys(side: &[Located]) -> BTreeSet<String> {
+    side.iter().filter(|located| located.version.ecosystem() == Ecosystem::Maven).map(|located| located.version.key()).collect()
+}
+
+/// The versions `located` replaces: at each of its locations, what base resolved there and head no longer
+/// does, even if head keeps it elsewhere (upgraded at runtime, kept in tests). Where base had none of the
+/// locations, any version that head no longer has anywhere.
+fn replaced_by(located: &Located, base: &[Located], head: &[Located], kept: &BTreeSet<String>) -> Vec<String> {
+    let package = &located.version.package;
+    let (before, after) = (versions_at(&located.version, base), versions_at(&located.version, head));
+    let mut replaced = Vec::new();
+    for location in &located.locations {
+        let still = after.get(location.as_str());
+        let gone = before.get(location.as_str()).into_iter().flatten().filter(|version| still.is_none_or(|still| !still.contains(*version)));
+        replaced.extend(gone.map(|version| version.to_string()));
+    }
+    if replaced.is_empty() && !located.locations.iter().any(|location| before.contains_key(location.as_str())) {
+        let gone = base.iter().filter(|old| old.version.package == *package && !kept.contains(&old.version.key()));
+        replaced.extend(gone.map(|old| old.version.version.clone()));
+    }
+    distinct(replaced)
+}
+
+/// The versions of the package at each location.
+fn versions_at<'l>(version: &PackageVersion, side: &'l [Located]) -> BTreeMap<&'l str, Vec<&'l str>> {
+    let mut at: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for located in side.iter().filter(|located| located.version.package == version.package) {
+        for location in &located.locations {
+            at.entry(location).or_default().push(&located.version.version);
+        }
+    }
+    at
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{FakeMachine, Reply};
+
+    fn maven(version: &str, locations: &[&str]) -> Located {
+        Located { version: PackageVersion::new(Ecosystem::Maven, "g:a", version), locations: locations.iter().map(|location| location.to_string()).collect() }
+    }
+
+    fn compared(base: &[Located], head: &[Located]) -> MavenChanges {
+        let dated = || Reply::status(200).with_header("last-modified", "Thu, 01 Jan 2026 00:00:00 GMT");
+        let machine = FakeMachine::new(vec![("https://plugins.gradle.org/m2/g/a/2/a-2.pom", dated()), ("https://repo1.maven.org/maven2/g/a/3/a-3.pom", dated())]);
+        let config = Config::default_one();
+        between(base, head, &config, &MavenDates::new(&machine, &config.maven_repositories)).unwrap()
+    }
+
+    #[test]
+    fn a_version_replaces_what_was_at_its_locations() {
+        let found = compared(&[maven("1", &["run", "test"])], &[maven("2", &["run"]), maven("1", &["test"])]);
+        assert_eq!((found.changes.len(), found.changes[0].replaced.as_slice()), (1, ["1".to_string()].as_slice()));
+        assert_eq!(found.changes[0].published.iso(), "2026-01-01T00:00:00.000Z");
+        let elsewhere = compared(&[maven("1", &["run"]), maven("0", &["test"])], &[maven("3", &["new"]), maven("0", &["test"])]);
+        assert_eq!(elsewhere.changes[0].replaced, ["1"]);
+    }
+
+    #[test]
+    fn a_version_nobody_has_is_a_problem() {
+        let found = compared(&[], &[maven("9", &["run"])]);
+        assert_eq!(found.problems, ["g:a@9 isn't in https://repo1.maven.org/maven2 or https://plugins.gradle.org/m2, so the gate can't check its release age"]);
+    }
+}

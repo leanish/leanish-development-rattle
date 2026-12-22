@@ -1,0 +1,320 @@
+//! Takes the advisory snapshot of a set of package versions: OSV-Scanner over the npm and Maven ones in one
+//! run, GitHub's database for actions, and the advisories of each one's own repository.
+//!
+//! A reviewed source's report of an advisory replaces the repository's record. For the records that are
+//! left, a lookup by id tells an advisory the databases don't know yet from one whose reviewed ranges clear
+//! the version: they must name the package, and every one must clear it. Withdrawn, affected and unknown
+//! ones stay. Decisions are notes, and a lookup that fails keeps the record and leaves a gap. Malware
+//! always stays.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use data::failure::Outcome;
+use data::ordered::Ordered;
+use platform::machine::Machine;
+use platform::work::map_limited;
+use versions::scheme::Ecosystem;
+
+use crate::actions_github::ActionsGitHub;
+use crate::advisory_records::{RangeVerdict, Records, ReviewedRecord};
+use crate::github::GitHub;
+use crate::osv_scanner::{self, OsvRecord};
+use crate::package::{distinct_versions, PackageVersion};
+use crate::repository_advisories::{self, RepositoryAdvisory};
+use crate::snapshot::{alias_groups, is_malware, Advisory, Aliases, Gathered, Snapshot, Source};
+use crate::source_repos::Sources;
+
+const AT_ONCE: usize = 8;
+/// Ids looked up for one advisory, aliases included.
+const MOST_LOOKUPS: usize = 16;
+
+#[derive(Clone, Copy)]
+pub struct AdvisorySources<'a> {
+    pub machine: &'a dyn Machine,
+    /// OSV-Scanner's program.
+    pub scanner: &'a str,
+    pub repositories: Sources<'a>,
+    pub github: &'a GitHub<'a>,
+    pub actions: &'a ActionsGitHub<'a>,
+}
+
+/// `candidates` for a fix join the scan. Their repository is that of another version of the package in
+/// `versions`, and what couldn't be covered about them isn't reported again.
+pub fn take(versions: &[PackageVersion], candidates: &[PackageVersion], sources: &AdvisorySources) -> Outcome<Snapshot> {
+    let listed = distinct_versions(versions.to_vec());
+    let listed_keys: BTreeSet<String> = listed.iter().map(|version| version.key()).collect();
+    let extra: Vec<PackageVersion> = distinct_versions(candidates.to_vec()).into_iter().filter(|version| !listed_keys.contains(&version.key())).collect();
+    let mut repositories = sources.repositories.repositories(&listed)?;
+    let mut by_package: BTreeMap<String, String> = BTreeMap::new();
+    for version in &listed {
+        if let Some(Some(repository)) = repositories.get(&version.key()) {
+            by_package.entry(version.package.key()).or_insert(repository.clone());
+        }
+    }
+    for version in &extra {
+        repositories.insert(version.key(), by_package.get(&version.package.key()).cloned());
+    }
+    let quiet = extra.iter().map(|version| version.key()).collect();
+    let all: Vec<PackageVersion> = listed.into_iter().chain(extra).collect();
+
+    let own = repository_advisories::matching(&all, &repositories, &quiet, sources.github)?;
+    let (actions, scanned): (Vec<PackageVersion>, Vec<PackageVersion>) = all.iter().cloned().partition(|version| version.ecosystem() == Ecosystem::Actions);
+    let osv = osv_scanner::scan(sources.machine, sources.scanner, &scanned)?;
+    let from_github = map_limited(&actions, AT_ONCE, |action: &PackageVersion| sources.actions.advisories(action.name(), &action.version))?;
+    let mut reviewed: BTreeMap<String, Vec<Advisory>> = osv.iter().map(|(key, records)| (key.clone(), records.iter().map(from_osv).collect())).collect();
+    reviewed.extend(actions.iter().map(|action| action.key()).zip(from_github));
+
+    let aliases: BTreeMap<String, Vec<Aliases>> =
+        own.affecting.iter().map(|(key, records)| (key.clone(), records.iter().map(|record| Aliases { id: record.ghsa_id.clone(), ids: record.ids() }).collect())).collect();
+    let mut affecting = BTreeMap::new();
+    for version in &all {
+        let key = version.key();
+        let repository = own.affecting.get(&key).map(|records| records.iter().map(from_repository).collect()).unwrap_or_default();
+        affecting.insert(key.clone(), combined(reviewed.remove(&key).unwrap_or_default(), repository));
+    }
+    let known = Snapshot::new(Gathered { affecting, aliases: aliases.clone(), gaps: own.gaps, notes: Vec::new() });
+    let records = Records::new(sources.github.clone());
+    let settled = map_limited(&all, AT_ONCE, |version: &PackageVersion| {
+        let repository = repositories.get(&version.key()).cloned().flatten().unwrap_or_default();
+        settle(version, &repository, &known, &records)
+    })?;
+    let mut affecting = BTreeMap::new();
+    let (mut gaps, mut notes) = (Messages::new(), Messages::new());
+    for (version, settled) in all.iter().zip(settled) {
+        affecting.insert(version.key(), settled.kept);
+        gaps.add_all(settled.gaps);
+        notes.add_all(settled.notes);
+    }
+    let gaps = known.gaps.iter().cloned().chain(gaps.into_texts()).collect();
+    Ok(Snapshot::new(Gathered { affecting, aliases, gaps, notes: notes.into_texts() }))
+}
+
+/// One version's advisories: the reviewed ones, then each of its repository's whose group they don't report
+/// for it (malware always). Groups are made from this version's records alone, so the decision doesn't
+/// depend on which other versions share the snapshot.
+fn combined(reviewed: Vec<Advisory>, own: Vec<Advisory>) -> Vec<Advisory> {
+    let groups = alias_groups(reviewed.iter().chain(&own).map(|advisory| advisory.ids.as_slice()));
+    let group_of = |advisory: &Advisory| groups.get(&advisory.id).cloned().unwrap_or(advisory.id.clone());
+    let reported: BTreeSet<String> = reviewed.iter().map(group_of).collect();
+    let kept: Vec<Advisory> = own.into_iter().filter(|advisory| advisory.is_malicious || !reported.contains(&group_of(advisory))).collect();
+    reviewed.into_iter().chain(kept).collect()
+}
+
+/// Messages by what they're about: the first of each counts.
+struct Messages {
+    texts: Ordered<String>,
+}
+
+const LONGEST_MESSAGE: usize = 600;
+const LONGEST_PROBLEMS: usize = 300;
+
+impl Messages {
+    fn new() -> Messages {
+        Messages { texts: Ordered::new() }
+    }
+
+    fn add(&mut self, key: &str, text: String) {
+        self.texts.get_or_add(key, || clipped(&text, LONGEST_MESSAGE));
+    }
+
+    fn add_all(&mut self, others: Messages) {
+        for (key, text) in others.texts.into_entries() {
+            self.add(&key, text);
+        }
+    }
+
+    fn into_texts(self) -> Vec<String> {
+        self.texts.into_values()
+    }
+}
+
+fn clipped(text: &str, most: usize) -> String {
+    text.chars().take(most).collect()
+}
+
+struct Settled {
+    kept: Vec<Advisory>,
+    gaps: Messages,
+    notes: Messages,
+}
+
+/// Settles the version's repository records with a separate read of the reviewed ones. That the scan didn't
+/// report something can't remove it by itself, nor leave to the repository alone what a reviewed record
+/// confirms. Malware can only be confirmed.
+fn settle(version: &PackageVersion, repository: &str, snapshot: &Snapshot, records: &Records) -> Outcome<Settled> {
+    let mut settled = Settled { kept: Vec::new(), gaps: Messages::new(), notes: Messages::new() };
+    for advisory in snapshot.advisories(version)? {
+        if advisory.is_reviewed() {
+            settled.kept.push(advisory.clone());
+            continue;
+        }
+        let group = snapshot.group(&advisory.id);
+        let about = format!("{}|{}", version.package.key(), group);
+        let place = format!("{} ({}) for {}", advisory.id, repository, version.label());
+        // Every version of the package counts for the aliases, whatever was decided about it.
+        let mut ids = vec![advisory.id.clone()];
+        ids.extend(snapshot.aliases(&advisory.id, &version.package));
+        let reviewed = reviewed_group(ids, version, records);
+        let standing = |verdict: RangeVerdict| reviewed.records.iter().filter(move |found| !found.record.is_withdrawn && found.record.verdict(&version.version) == verdict);
+        let is_cleared = !reviewed.records.is_empty() && standing(RangeVerdict::NotAffected).count() == reviewed.records.len();
+        if !advisory.is_malicious && reviewed.problems.is_empty() && is_cleared {
+            settled.notes.add(&format!("drop:{}", group), format!("{}: its reviewed ranges clear this version; the reviewed ranges apply", place));
+            continue;
+        }
+        let is_confirmed = standing(RangeVerdict::Affected).next().is_some();
+        let is_undecided = standing(RangeVerdict::Unknown).next().is_some();
+        let mut kept = advisory.clone();
+        if is_confirmed {
+            kept.source = if version.ecosystem() == Ecosystem::Actions { Source::GitHub } else { Source::Osv };
+            kept.is_malicious |= standing(RangeVerdict::Affected).any(|found| found.is_malicious);
+        } else {
+            kept.is_review_unchecked = is_undecided || !reviewed.problems.is_empty();
+        }
+        settled.kept.push(kept);
+        if is_undecided && !is_confirmed {
+            settled.notes.add(&format!("undecided:{}", about), format!("{}: its reviewed record doesn't say whether this version is affected; repository record kept", place));
+        }
+        if reviewed.records.iter().any(|found| found.record.is_withdrawn) {
+            settled.notes.add(&format!("withdrawn:{}", about), format!("{}: its reviewed record was withdrawn; repository record kept", place));
+        }
+        if is_confirmed {
+            settled.notes.add(&format!("disagreement:{}", about), format!("{}: its reviewed record says affected but the scan didn't report it; it counts as reviewed", place));
+        }
+        if !reviewed.problems.is_empty() {
+            let outcome = if is_confirmed { "another reviewed record confirms it" } else { "repository record kept" };
+            let problems = clipped(&reviewed.problems.join("; "), LONGEST_PROBLEMS);
+            settled.gaps.add(&about, format!("{}: the reviewed database couldn't be asked ({}); {}", place, problems, outcome));
+        }
+    }
+    Ok(settled)
+}
+
+struct ReviewedGroup {
+    records: Vec<ReviewedRecord>,
+    problems: Vec<String>,
+}
+
+/// Looks up every id, and each alias found on the way: one record that clears the version can't hide
+/// another that contradicts it.
+fn reviewed_group(ids: Vec<String>, version: &PackageVersion, records: &Records) -> ReviewedGroup {
+    let mut group = ReviewedGroup { records: Vec::new(), problems: Vec::new() };
+    let mut known = data::ordered::distinct(ids);
+    let mut next = 0;
+    while next < known.len() {
+        if next == MOST_LOOKUPS {
+            group.problems.push(format!("more than {} ids to look up", MOST_LOOKUPS));
+            break;
+        }
+        let id = known[next].clone();
+        next += 1;
+        match records.reviewed(&id, version) {
+            Ok(None) => {}
+            Ok(Some(found)) => {
+                for alias in found.record.ids() {
+                    if !known.contains(&alias) {
+                        known.push(alias);
+                    }
+                }
+                if found.record.names_package {
+                    group.records.push(found);
+                }
+            }
+            Err(failure) => group.problems.push(format!("{}: {}", id, failure.message())),
+        }
+    }
+    group
+}
+
+fn from_osv(record: &OsvRecord) -> Advisory {
+    let mut ids = vec![record.id.clone()];
+    ids.extend(record.aliases.iter().cloned());
+    Advisory {
+        id: record.id.clone(),
+        source: Source::Osv,
+        is_review_unchecked: false,
+        is_malicious: is_malware(&ids, &record.cwe_ids),
+        ids,
+        summary: record.summary.clone(),
+        severity: record.severity.clone(),
+    }
+}
+
+fn from_repository(advisory: &RepositoryAdvisory) -> Advisory {
+    Advisory {
+        id: advisory.ghsa_id.clone(),
+        ids: advisory.ids(),
+        source: Source::Repository,
+        is_review_unchecked: false,
+        is_malicious: is_malware(&advisory.ids(), &advisory.cwe_ids),
+        summary: advisory.summary.clone(),
+        severity: advisory.severity.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{FakeMachine, Reply};
+    use crate::snapshot::tests::npm;
+
+    const OWN: &str = r#"[{"ghsa_id":"GHSA-1","cve_id":"CVE-1","state":"published","vulnerabilities":[{"package":{"ecosystem":"npm","name":"a"},"vulnerable_version_range":"< 2.0.0"}]}]"#;
+
+    fn osv_record(id: &str, fixed: &str) -> String {
+        format!(r#"{{"id":"{}","aliases":["CVE-1"],"affected":[{{"package":{{"ecosystem":"npm","name":"a"}},"ranges":[{{"type":"SEMVER","events":[{{"introduced":"0"}},{{"fixed":"{}"}}]}}]}}]}}"#, id, fixed)
+    }
+
+    /// The snapshot of a@1.0.0, whose repository publishes GHSA-1, with what the databases answer.
+    fn snapshot(scanned: &str, answers: Vec<(&str, Reply)>) -> Snapshot {
+        let report = format!(r#"{{"results":[{{"packages":[{{"package":{{"name":"a","version":"1.0.0","ecosystem":"npm"}},"vulnerabilities":[{}]}}]}}]}}"#, scanned);
+        let mut replies = vec![
+            ("https://registry.npmjs.org/a/1.0.0", Reply::json(r#"{"repository":"acme/a"}"#)),
+            ("https://api.github.com/repos/acme/a/security-advisories?state=published&per_page=100", Reply::json(OWN)),
+        ];
+        replies.extend(answers);
+        let machine = FakeMachine::new(replies).with_program("osv-scanner", 0, &report);
+        let github = GitHub { machine: &machine, token: None };
+        let actions = ActionsGitHub::new(github.clone());
+        let overrides = BTreeMap::new();
+        let repositories = Sources { machine: &machine, overrides: &overrides, maven_repositories: &[] };
+        take(&[npm("a@1.0.0")], &[], &AdvisorySources { machine: &machine, scanner: "osv-scanner", repositories, github: &github, actions: &actions }).unwrap()
+    }
+
+    fn sources(snapshot: &Snapshot) -> Vec<(String, Source, bool)> {
+        snapshot.advisories(&npm("a@1.0.0")).unwrap().iter().map(|advisory| (advisory.id.clone(), advisory.source, advisory.is_review_unchecked)).collect()
+    }
+
+    #[test]
+    fn the_scans_report_replaces_the_repositorys() {
+        let snapshot = snapshot(r#"{"id":"GHSA-9","aliases":["CVE-1"]}"#, vec![]);
+        assert_eq!(sources(&snapshot), [("GHSA-9".to_string(), Source::Osv, false)]);
+        assert_eq!(snapshot.group("GHSA-9"), "GHSA-1");
+    }
+
+    #[test]
+    fn an_advisory_no_database_knows_stays_the_repositorys() {
+        let snapshot = snapshot("", vec![]);
+        assert_eq!(sources(&snapshot), [("GHSA-1".to_string(), Source::Repository, false)]);
+        assert!(snapshot.gaps.is_empty() && snapshot.notes.is_empty());
+    }
+
+    #[test]
+    fn reviewed_ranges_clear_or_confirm_it() {
+        let url = "https://api.osv.dev/v1/vulns/GHSA-1";
+        let cleared = snapshot("", vec![(url, Reply::json(&osv_record("GHSA-1", "0.5.0")))]);
+        assert_eq!(sources(&cleared), []);
+        assert_eq!(cleared.notes, ["GHSA-1 (acme/a) for a@1.0.0: its reviewed ranges clear this version; the reviewed ranges apply"]);
+        let confirmed = snapshot("", vec![(url, Reply::json(&osv_record("GHSA-1", "1.5.0")))]);
+        assert_eq!(sources(&confirmed), [("GHSA-1".to_string(), Source::Osv, false)]);
+        assert_eq!(confirmed.notes.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_lookup_keeps_it_and_leaves_a_gap() {
+        let snapshot = snapshot("", vec![
+            ("https://api.osv.dev/v1/vulns/GHSA-1", Reply::json(&osv_record("GHSA-1", "0.5.0"))),
+            ("https://api.osv.dev/v1/vulns/CVE-1", Reply::status(503)),
+        ]);
+        assert_eq!(sources(&snapshot), [("GHSA-1".to_string(), Source::Repository, true)]);
+        assert_eq!(snapshot.gaps, ["GHSA-1 (acme/a) for a@1.0.0: the reviewed database couldn't be asked (CVE-1: OSV record CVE-1 failed with HTTP 503); repository record kept"]);
+    }
+}

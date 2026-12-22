@@ -2,16 +2,28 @@
 //! The CI gate: what a repository uses, which of it has known problems, and whether what a change adds
 //! may be taken yet.
 
+pub mod actions_changes;
+pub mod actions_github;
+pub mod actions_inventory;
+pub mod advisory_records;
 pub mod age;
+pub mod changes;
 pub mod config;
 pub mod exceptions;
+#[cfg(test)]
+mod fake;
 pub mod findings;
 pub mod git;
+pub mod github;
+pub mod gradle_sources;
+pub mod maven_changes;
 pub mod npm_lock;
 pub mod osv_scanner;
 pub mod package;
 pub mod policy;
+pub mod repository_advisories;
 mod shape;
 pub mod snapshot;
 pub mod source_repos;
+pub mod take_snapshot;
 pub mod tree;

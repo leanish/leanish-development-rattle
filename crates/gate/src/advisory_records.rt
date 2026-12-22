@@ -1,0 +1,587 @@
+//! Looking up one advisory by id in GitHub's database and in OSV's, and what its record says about a
+//! package's versions.
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::ordered::{distinct, Ordered};
+use data::url::encoded;
+use pattern::trim;
+use platform::http::{fetch, Request, Response};
+use platform::work::Memo;
+use versions::scheme::Ecosystem;
+
+use crate::github::{GitHub, API};
+use crate::package::{Package, PackageVersion};
+use crate::repository_advisories::{affects, Vulnerability};
+use crate::shape::dug_text;
+use crate::snapshot::is_malware;
+
+const OSV_API: &str = "https://api.osv.dev/v1";
+
+/// Whether a record's ranges have a version.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RangeVerdict {
+    Affected,
+    NotAffected,
+    /// They can't say.
+    Unknown,
+}
+
+impl RangeVerdict {
+    pub fn name(self) -> &'static str {
+        match self {
+            RangeVerdict::Affected => "affected",
+            RangeVerdict::NotAffected => "not-affected",
+            RangeVerdict::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Record {
+    pub id: String,
+    pub aliases: Vec<String>,
+    pub is_withdrawn: bool,
+    /// Whether GitHub reviewed it, which only its database says.
+    pub is_reviewed: Option<bool>,
+    /// Whether it names the package at all. If not, the rest says nothing about it.
+    pub names_package: bool,
+    /// The fixed versions it declares for the package.
+    pub declared_fixes: Vec<String>,
+    /// By version.
+    pub verdicts: Ordered<RangeVerdict>,
+}
+
+impl Record {
+    pub fn verdict(&self, version: &str) -> RangeVerdict {
+        self.verdicts.get(version).copied().unwrap_or(RangeVerdict::Unknown)
+    }
+
+    pub fn ids(&self) -> Vec<String> {
+        let mut ids = vec![self.id.clone()];
+        ids.extend(self.aliases.iter().cloned());
+        ids
+    }
+}
+
+/// A reviewed database's own record.
+pub struct ReviewedRecord {
+    pub record: Record,
+    pub is_malicious: bool,
+}
+
+/// Each id is asked for once per source, whatever comes back.
+pub struct Records<'a> {
+    github: GitHub<'a>,
+    from_github: Memo<Option<Arc<Json>>>,
+    from_osv: Memo<Option<Arc<Json>>>,
+}
+
+impl<'a> Records<'a> {
+    pub fn new(github: GitHub<'a>) -> Records<'a> {
+        Records { github, from_github: Memo::new(), from_osv: Memo::new() }
+    }
+
+    pub fn github(&self, id: &str, package: &Package, versions: &[String]) -> Outcome<Option<Record>> {
+        match self.raw_github(id)? {
+            Some(raw) => Ok(Some(github_record(&raw, id, package, versions)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn osv(&self, id: &str, package: &Package, versions: &[String]) -> Outcome<Option<Record>> {
+        match self.raw_osv(id)? {
+            Some(raw) => Ok(Some(osv_record(&raw, id, package, versions)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The reviewed record that may overrule a repository's: GitHub's for actions, by GHSA ids alone, and
+    /// OSV's for the rest, by any id. It's checked whole first. GitHub's malware records count only when
+    /// they confirm the version or can't say: they never clear one.
+    pub fn reviewed(&self, id: &str, version: &PackageVersion) -> Outcome<Option<ReviewedRecord>> {
+        let versions = [version.version.clone()];
+        if version.ecosystem() != Ecosystem::Actions {
+            let Some(raw) = self.raw_osv(id)? else {
+                return Ok(None);
+            };
+            let raw = object(&raw, id)?;
+            check(raw, id, Database::Osv)?;
+            let specific = raw.get("database_specific");
+            let is_unreviewed = specific.and_then(|specific| specific.get("github_reviewed")).and_then(|reviewed| reviewed.as_bool()) == Some(false);
+            if is_unreviewed && raw.get("id").and_then(|id| id.as_text()).is_some_and(|id| id.starts_with("GHSA-")) {
+                return Ok(None);
+            }
+            let record = osv_record(&Json::Object(raw.clone()), id, &version.package, &versions)?;
+            let weaknesses = specific.and_then(|specific| specific.get("cwe_ids")).map(texts_among).unwrap_or_default();
+            let is_malicious = is_malware(&record.ids(), &weaknesses);
+            return Ok(Some(ReviewedRecord { record, is_malicious }));
+        }
+        if !id.starts_with("GHSA-") {
+            return Ok(None);
+        }
+        let Some(raw) = self.raw_github(id)? else {
+            return Ok(None);
+        };
+        let raw = object(&raw, id)?;
+        check(raw, id, Database::GitHub)?;
+        let is_tagged_malware = match raw.get("type").and_then(|kind| kind.as_text()) {
+            Some("unreviewed") => return Ok(None),
+            Some("reviewed") => false,
+            Some("malware") => true,
+            _ => return fail(format!("GitHub advisory {} has no readable type", id)),
+        };
+        let record = github_record(&Json::Object(raw.clone()), id, &version.package, &versions)?;
+        if is_tagged_malware && (!record.names_package || record.verdict(&version.version) == RangeVerdict::NotAffected) {
+            return Ok(None);
+        }
+        let weaknesses = weakness_ids(raw);
+        let is_malicious = is_tagged_malware || is_malware(&record.ids(), &weaknesses);
+        Ok(Some(ReviewedRecord { record, is_malicious }))
+    }
+
+    fn raw_github(&self, id: &str) -> Outcome<Option<Arc<Json>>> {
+        self.from_github.get(id, || answer(self.github.get(&format!("{}/advisories/{}", API, encoded(id)))?, &format!("GitHub advisory {}", id)))
+    }
+
+    fn raw_osv(&self, id: &str) -> Outcome<Option<Arc<Json>>> {
+        let request = Request::get(&format!("{}/vulns/{}", OSV_API, encoded(id)));
+        self.from_osv.get(id, || answer(fetch(self.github.machine, &request)?, &format!("OSV record {}", id)))
+    }
+}
+
+fn answer(response: Response, what: &str) -> Outcome<Option<Arc<Json>>> {
+    if response.status == 404 {
+        return Ok(None);
+    }
+    if !response.is_ok() {
+        return fail(format!("{} failed with HTTP {}", what, response.status));
+    }
+    Ok(Some(Arc::new(response.json()?)))
+}
+
+fn object<'j>(raw: &'j Json, id: &str) -> Outcome<&'j Object> {
+    match raw.as_object() {
+        Some(record) => Ok(record),
+        None => fail(format!("reviewed record {} isn't an object", id)),
+    }
+}
+
+/// The `cwe_id`s of one of GitHub's records.
+pub fn weakness_ids(record: &Object) -> Vec<String> {
+    listed(record.get("cwes")).iter().filter_map(|weakness| dug_text(weakness, &["cwe_id"])).map(|id| id.to_string()).collect()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Database {
+    GitHub,
+    Osv,
+}
+
+fn unreadable<T>(what: &str) -> Outcome<T> {
+    fail(format!("reviewed record has unreadable {}", what))
+}
+
+/// Checks a record that may overrule another. Evidence, which only informs, is read more leniently.
+fn check(raw: &Object, id: &str, database: Database) -> Outcome<()> {
+    let is_github = database == Database::GitHub;
+    let (what, id_field, withdrawn_field, list_field) =
+        if is_github { ("GitHub advisory", "ghsa_id", "withdrawn_at", "vulnerabilities") } else { ("OSV record", "id", "withdrawn", "affected") };
+    let Some(own_id) = raw.get(id_field).and_then(whole_text) else {
+        return fail(format!("{} {} has no {}", what, id, id_field));
+    };
+    let aliases = if is_github { Vec::new() } else { whole_texts(raw.get("aliases"), "aliases")? };
+    if own_id != id && !aliases.contains(&id) {
+        return fail(format!("reviewed record {} doesn't identify requested {}", own_id, id));
+    }
+    check_text(raw, withdrawn_field)?;
+    if is_github {
+        if raw.get("cve_id").is_some_and(|cve| !cve.is_null() && whole_text(cve).is_none()) {
+            return unreadable("cve_id");
+        }
+        let has_value = |identifier: &Json| identifier.get("value").and_then(whole_text).is_some();
+        if raw.get("identifiers").is_some_and(|identifiers| !identifiers.as_list().is_some_and(|list| list.iter().all(has_value))) {
+            return unreadable("identifiers");
+        }
+    } else if let Some(specific) = raw.get("database_specific") {
+        let is_readable = specific.as_object().is_some_and(|specific| specific.get("github_reviewed").is_none_or(|reviewed| reviewed.as_bool().is_some()));
+        if !is_readable {
+            return unreadable("github_reviewed metadata");
+        }
+    }
+    let no_list = || fail(format!("reviewed record {} has no readable package list", id));
+    let Some(entries) = raw.get(list_field).and_then(|entries| entries.as_list()) else {
+        return no_list();
+    };
+    for entry in entries {
+        let Some(record) = entry.as_object() else {
+            return no_list();
+        };
+        // An entry about a source repository names no package, and its Git ranges can't decide a version.
+        let Some(package) = record.get("package").filter(|package| !package.is_null()) else {
+            continue;
+        };
+        let has = |field: &str| package.get(field).and_then(whole_text).is_some();
+        if !has("ecosystem") || !has("name") {
+            return no_list();
+        }
+        if is_github { check_github_ranges(record)? } else { check_osv_ranges(record)? }
+    }
+    Ok(())
+}
+
+fn check_text(record: &Object, field: &str) -> Outcome<()> {
+    if record.get(field).is_some_and(|value| !value.is_null() && value.as_text().is_none()) {
+        return unreadable(field);
+    }
+    Ok(())
+}
+
+/// Text that isn't empty and has no space around it.
+fn whole_text(value: &Json) -> Option<&str> {
+    value.as_text().filter(|text| !text.is_empty() && trim(text) == *text)
+}
+
+fn whole_texts<'j>(value: Option<&'j Json>, field: &str) -> Outcome<Vec<&'j str>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    match value.as_list().and_then(|items| items.iter().map(whole_text).collect::<Option<Vec<&str>>>()) {
+        Some(texts) => Ok(texts),
+        None => unreadable(field),
+    }
+}
+
+fn check_github_ranges(entry: &Object) -> Outcome<()> {
+    check_text(entry, "vulnerable_version_range")?;
+    let is_readable = |patched: &Json| patched.is_null() || whole_text(patched).is_some() || patched.get("identifier").and_then(whole_text).is_some();
+    if entry.get("first_patched_version").is_some_and(|patched| !is_readable(patched)) {
+        return unreadable("first_patched_version");
+    }
+    Ok(())
+}
+
+fn check_osv_ranges(entry: &Object) -> Outcome<()> {
+    whole_texts(entry.get("versions"), "versions")?;
+    let Some(ranges) = entry.get("ranges") else {
+        return Ok(());
+    };
+    let Some(ranges) = ranges.as_list() else {
+        return unreadable("ranges");
+    };
+    for range in ranges {
+        let kind = dug_text(range, &["type"]).unwrap_or("");
+        let events = range.get("events").and_then(events_of).filter(|events| events.iter().all(|event| is_whole(&event.at)));
+        let Some(events) = events.filter(|_| ["ECOSYSTEM", "SEMVER", "GIT"].contains(&kind)) else {
+            return unreadable("ranges/events");
+        };
+        let is_comparable = |event: &Event| event.is_origin() || Ecosystem::Npm.compare(&event.at, &event.at).is_ok();
+        if kind == "SEMVER" && !events.iter().all(is_comparable) {
+            return unreadable("SEMVER bounds");
+        }
+    }
+    Ok(())
+}
+
+fn is_whole(text: &str) -> bool {
+    !text.is_empty() && trim(text) == text
+}
+
+static NO_ITEMS: Vec<Json> = Vec::new();
+
+/// The items of a list; none when it isn't one.
+fn listed(value: Option<&Json>) -> &Vec<Json> {
+    value.and_then(|value| value.as_list()).unwrap_or(&NO_ITEMS)
+}
+
+fn texts_among(value: &Json) -> Vec<String> {
+    listed(Some(value)).iter().filter_map(|item| item.as_text()).map(|text| text.to_string()).collect()
+}
+
+fn github_record(raw: &Json, id: &str, package: &Package, versions: &[String]) -> Outcome<Record> {
+    let (Some(record), Some(own_id)) = (raw.as_object(), dug_text(raw, &["ghsa_id"])) else {
+        return fail(format!("GitHub advisory {} has no ghsa_id", id));
+    };
+    let mut aliases: Vec<String> = dug_text(raw, &["cve_id"]).iter().map(|cve| cve.to_string()).collect();
+    aliases.extend(listed(record.get("identifiers")).iter().filter_map(|identifier| dug_text(identifier, &["value"])).map(|value| value.to_string()));
+    aliases.retain(|alias| alias != own_id);
+    // The databases name Maven packages in full. Bare artifacts are for repositories' own records.
+    let vulnerabilities = listed(record.get("vulnerabilities")).iter().filter_map(github_vulnerability).filter(|vulnerability| package.is_named(&vulnerability.name));
+    let kind = dug_text(raw, &["type"]);
+    Ok(Record {
+        aliases: distinct(aliases),
+        is_withdrawn: dug_text(raw, &["withdrawn_at"]).is_some(),
+        is_reviewed: Some(matches!(kind, Some("reviewed" | "malware"))),
+        ..record_of(own_id, &vulnerabilities.collect::<Vec<Vulnerability>>(), package, versions)
+    })
+}
+
+fn github_vulnerability(entry: &Json) -> Option<Vulnerability> {
+    // Older answers wrap the version in an object.
+    let patched = dug_text(entry, &["first_patched_version"]).or(dug_text(entry, &["first_patched_version", "identifier"]));
+    Some(Vulnerability {
+        ecosystem: dug_text(entry, &["package", "ecosystem"])?.to_string(),
+        name: dug_text(entry, &["package", "name"])?.to_string(),
+        range: dug_text(entry, &["vulnerable_version_range"]).map(|range| range.to_string()),
+        patched: patched.map(|version| version.to_string()),
+    })
+}
+
+/// What `vulnerabilities` say about the package's versions.
+pub fn record_of(id: &str, vulnerabilities: &[Vulnerability], package: &Package, versions: &[String]) -> Record {
+    let own: Vec<Vulnerability> = vulnerabilities.iter().filter(|vulnerability| vulnerability.names(package)).cloned().collect();
+    let mut verdicts = Ordered::new();
+    for version in versions {
+        let verdict = if own.is_empty() { None } else { affects(&own, &package.at(version)) };
+        verdicts.set(version, match verdict {
+            None => RangeVerdict::Unknown,
+            Some(true) => RangeVerdict::Affected,
+            Some(false) => RangeVerdict::NotAffected,
+        });
+    }
+    Record {
+        id: id.to_string(),
+        aliases: Vec::new(),
+        is_withdrawn: false,
+        is_reviewed: None,
+        names_package: !own.is_empty(),
+        declared_fixes: distinct(own.iter().filter_map(|vulnerability| vulnerability.patched.as_ref()).map(|patched| trim(patched).to_string()).collect()),
+        verdicts,
+    }
+}
+
+fn osv_record(raw: &Json, id: &str, package: &Package, versions: &[String]) -> Outcome<Record> {
+    let (Some(record), Some(own_id)) = (raw.as_object(), dug_text(raw, &["id"])) else {
+        return fail(format!("OSV record {} has no id", id));
+    };
+    let is_own = |entry: &&Json| {
+        let is_named = dug_text(entry, &["package", "name"]).is_some_and(|name| package.is_named(name));
+        is_named && dug_text(entry, &["package", "ecosystem"]) == Some(package.ecosystem.name())
+    };
+    let own: Vec<&Json> = listed(record.get("affected")).iter().filter(is_own).collect();
+    let mut verdicts = Ordered::new();
+    for version in versions {
+        verdicts.set(version, if own.is_empty() { RangeVerdict::Unknown } else { osv_verdict(&own, package.ecosystem, version) });
+    }
+    let events = own.iter().flat_map(|entry| ranges_of(entry)).filter_map(|range| range.events).flatten();
+    let fixes = events.filter(|event| event.kind == EventKind::Fixed).map(|event| event.at);
+    Ok(Record {
+        id: own_id.to_string(),
+        aliases: record.get("aliases").map(texts_among).unwrap_or_default(),
+        is_withdrawn: dug_text(raw, &["withdrawn"]).is_some(),
+        is_reviewed: None,
+        names_package: !own.is_empty(),
+        declared_fixes: distinct(fixes.collect()),
+        verdicts,
+    })
+}
+
+struct OsvRange {
+    kind: String,
+    /// None when they can't be read, which never counts as not affected.
+    events: Option<Vec<Event>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum EventKind {
+    Introduced,
+    Fixed,
+    LastAffected,
+    Limit,
+}
+
+struct Event {
+    kind: EventKind,
+    at: String,
+}
+
+impl Event {
+    /// It starts before every version.
+    fn is_origin(&self) -> bool {
+        self.kind == EventKind::Introduced && self.at == "0"
+    }
+}
+
+fn ranges_of(entry: &Json) -> Vec<OsvRange> {
+    let ranges = match entry.get("ranges") {
+        None => return Vec::new(),
+        Some(ranges) => ranges.as_list(),
+    };
+    let Some(ranges) = ranges else {
+        return vec![OsvRange { kind: String::new(), events: None }];
+    };
+    let read = |range: &Json| OsvRange { kind: dug_text(range, &["type"]).unwrap_or("").to_string(), events: range.get("events").and_then(events_of) };
+    ranges.iter().map(read).collect()
+}
+
+/// Events a range can be judged by: each one bound, and some of them a start.
+fn events_of(value: &Json) -> Option<Vec<Event>> {
+    let events = value.as_list()?.iter().map(event_of).collect::<Option<Vec<Event>>>()?;
+    if events.iter().any(|event| event.kind == EventKind::Introduced) { Some(events) } else { None }
+}
+
+fn event_of(value: &Json) -> Option<Event> {
+    let [(kind, at)] = value.as_object()?.entries().as_slice() else {
+        return None;
+    };
+    let kind = match kind.as_str() {
+        "introduced" => EventKind::Introduced,
+        "fixed" => EventKind::Fixed,
+        "last_affected" => EventKind::LastAffected,
+        "limit" => EventKind::Limit,
+        _ => return None,
+    };
+    Some(Event { kind, at: at.as_text()?.to_string() })
+}
+
+/// OSV's rule over one package's entries: a list of versions, or ranges judged one by one. Whatever can't
+/// be read or judged turns "not affected" into unknown.
+fn osv_verdict(entries: &[&Json], ecosystem: Ecosystem, version: &str) -> RangeVerdict {
+    let mut is_unknown = false;
+    for entry in entries {
+        let versions = entry.get("versions").and_then(|versions| versions.as_list());
+        if versions.is_some_and(|versions| versions.iter().any(|listed| listed.as_text() == Some(version))) {
+            return RangeVerdict::Affected;
+        }
+        let ranges = ranges_of(entry);
+        is_unknown |= ranges.is_empty() && versions.is_none();
+        for range in ranges {
+            let scheme = match range.kind.as_str() {
+                "ECOSYSTEM" => Some(ecosystem),
+                "SEMVER" => Some(Ecosystem::Npm),
+                _ => None,
+            };
+            let events = range.events.filter(|events| events.iter().all(|event| event.kind != EventKind::Limit));
+            let verdict = match (scheme, events) {
+                (Some(scheme), Some(events)) => range_verdict(scheme, &events, version).unwrap_or(RangeVerdict::Unknown),
+                _ => RangeVerdict::Unknown,
+            };
+            match verdict {
+                RangeVerdict::Affected => return verdict,
+                RangeVerdict::Unknown => is_unknown = true,
+                RangeVerdict::NotAffected => {}
+            }
+        }
+    }
+    if is_unknown { RangeVerdict::Unknown } else { RangeVerdict::NotAffected }
+}
+
+/// The highest event that a version has reached.
+struct Reached<'e> {
+    event: &'e Event,
+    starts: bool,
+    ends: bool,
+}
+
+/// One range as OSV evaluates it, whatever the order of its events: a start makes a version affected and an
+/// end makes it not, so the highest event the version has reached decides. Fails when something doesn't
+/// compare; a start and an end at that same version are unknown.
+fn range_verdict(scheme: Ecosystem, events: &[Event], version: &str) -> Outcome<RangeVerdict> {
+    scheme.compare(version, version)?;
+    let mut highest: Option<Reached> = None;
+    for event in events {
+        let past = if event.is_origin() { Ordering::Greater } else { scheme.compare(version, &event.at)? };
+        // The last affected version is still affected, so that event is reached only past it.
+        let is_reached = if event.kind == EventKind::LastAffected { past == Ordering::Greater } else { past != Ordering::Less };
+        if !is_reached {
+            continue;
+        }
+        let starts = event.kind == EventKind::Introduced;
+        let order = match &highest {
+            None => Ordering::Greater,
+            Some(_) if event.is_origin() => Ordering::Less,
+            Some(highest) if highest.event.is_origin() => Ordering::Greater,
+            Some(highest) => scheme.compare(&event.at, &highest.event.at)?,
+        };
+        match (order, &mut highest) {
+            (Ordering::Equal, Some(highest)) => {
+                highest.starts |= starts;
+                highest.ends |= !starts;
+            }
+            (Ordering::Greater, _) => highest = Some(Reached { event, starts, ends: !starts }),
+            _ => {}
+        }
+    }
+    Ok(match highest {
+        None => RangeVerdict::NotAffected,
+        Some(highest) if highest.starts && highest.ends => RangeVerdict::Unknown,
+        Some(highest) if highest.starts => RangeVerdict::Affected,
+        Some(_) => RangeVerdict::NotAffected,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{FakeMachine, Reply};
+
+    fn osv(ranges: &str, version: &str) -> RangeVerdict {
+        let raw = Json::parse(&format!(r#"{{"id":"X","affected":[{{"package":{{"ecosystem":"npm","name":"a"}},{}}}]}}"#, ranges)).unwrap();
+        osv_record(&raw, "X", &Package::new(Ecosystem::Npm, "a"), &[version.to_string()]).unwrap().verdict(version)
+    }
+
+    fn events(events: &str, version: &str) -> RangeVerdict {
+        osv(&format!(r#""ranges":[{{"type":"SEMVER","events":[{}]}}]"#, events), version)
+    }
+
+    #[test]
+    fn the_highest_event_reached_decides() {
+        let window = r#"{"fixed":"2.0.0"},{"introduced":"1.0.0"}"#;
+        assert_eq!(events(window, "0.9.0"), RangeVerdict::NotAffected);
+        assert_eq!(events(window, "1.0.0"), RangeVerdict::Affected);
+        assert_eq!(events(window, "2.0.0"), RangeVerdict::NotAffected);
+        let last = r#"{"introduced":"0"},{"last_affected":"2.0.0"}"#;
+        assert_eq!(events(last, "2.0.0"), RangeVerdict::Affected);
+        assert_eq!(events(last, "2.0.1"), RangeVerdict::NotAffected);
+        assert_eq!(events(r#"{"introduced":"0"},{"fixed":"2.0.0"},{"introduced":"2.0.0"}"#, "2.1.0"), RangeVerdict::Unknown);
+    }
+
+    #[test]
+    fn what_cant_be_read_is_unknown() {
+        assert_eq!(events(r#"{"fixed":"2.0.0"}"#, "3.0.0"), RangeVerdict::Unknown);
+        assert_eq!(events(r#"{"introduced":"0"},{"limit":"2.0.0"}"#, "3.0.0"), RangeVerdict::Unknown);
+        assert_eq!(events(r#"{"introduced":"zero"}"#, "3.0.0"), RangeVerdict::Unknown);
+        assert_eq!(osv(r#""ranges":{}"#, "1.0.0"), RangeVerdict::Unknown);
+        assert_eq!(osv(r#""x":1"#, "1.0.0"), RangeVerdict::Unknown);
+        assert_eq!(osv(r#""versions":["1.0.0"]"#, "1.0.0"), RangeVerdict::Affected);
+        assert_eq!(osv(r#""versions":["1.0.0"]"#, "1.0.1"), RangeVerdict::NotAffected);
+        assert_eq!(osv(r#""ranges":[{"type":"GIT","events":[{"introduced":"0"}]}]"#, "1.0.0"), RangeVerdict::Unknown);
+    }
+
+    fn reviewed(url: &str, answer: &str, id: &str, version: &PackageVersion) -> Outcome<Option<ReviewedRecord>> {
+        let machine = FakeMachine::new(vec![(url, Reply::json(answer))]);
+        Records::new(GitHub { machine: &machine, token: None }).reviewed(id, version)
+    }
+
+    #[test]
+    fn a_reviewed_record_is_checked_whole() {
+        let version = PackageVersion::new(Ecosystem::Npm, "a", "1.0.0");
+        let at = |answer: &str| reviewed("https://api.osv.dev/v1/vulns/CVE-1", answer, "CVE-1", &version).map(|record| record.is_some());
+        let failing = |answer: &str| at(answer).unwrap_err().message().to_string();
+        assert_eq!(at(r#"{"id":"GHSA-1","aliases":["CVE-1"],"affected":[]}"#), Ok(true));
+        assert_eq!(at(r#"{"id":"GHSA-1","aliases":["CVE-1"],"affected":[],"database_specific":{"github_reviewed":false}}"#), Ok(false));
+        assert_eq!(failing("null"), "reviewed record CVE-1 isn't an object");
+        assert_eq!(failing(r#"{"id":"GHSA-1","affected":[]}"#), "reviewed record GHSA-1 doesn't identify requested CVE-1");
+        assert_eq!(failing(r#"{"id":"CVE-1"}"#), "reviewed record CVE-1 has no readable package list");
+        assert_eq!(
+            failing(r#"{"id":"CVE-1","affected":[{"package":{"ecosystem":"npm","name":"a"},"ranges":[{"type":"SEMVER","events":[{"introduced":"x"}]}]}]}"#),
+            "reviewed record has unreadable SEMVER bounds"
+        );
+    }
+
+    #[test]
+    fn githubs_malware_never_clears_a_version() {
+        let version = PackageVersion::new(Ecosystem::Actions, "acme/a", "v1.0.0");
+        let at = |kind: &str, range: &str| {
+            let answer = format!(r#"{{"ghsa_id":"GHSA-1","type":"{}","vulnerabilities":[{{"package":{{"ecosystem":"actions","name":"acme/a"}},"vulnerable_version_range":"{}"}}]}}"#, kind, range);
+            reviewed("https://api.github.com/advisories/GHSA-1", &answer, "GHSA-1", &version).unwrap().map(|found| (found.record.verdict("v1.0.0"), found.is_malicious))
+        };
+        assert_eq!(at("reviewed", "< 1.0.0"), Some((RangeVerdict::NotAffected, false)));
+        assert_eq!(at("malware", "< 1.0.0"), None);
+        assert_eq!(at("malware", "< 2.0.0"), Some((RangeVerdict::Affected, true)));
+        assert_eq!(at("unreviewed", "< 2.0.0"), None);
+    }
+}

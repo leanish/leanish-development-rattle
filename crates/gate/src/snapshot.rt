@@ -123,7 +123,7 @@ impl Snapshot {
 
 /// Joins the ids that name the same advisory. Each goes to its group's canonical one: the smallest GHSA
 /// id, or else the smallest, so that the choice doesn't depend on the order.
-fn alias_groups<'i, I: Iterator<Item = &'i [String]>>(advisories: I) -> BTreeMap<String, String> {
+pub fn alias_groups<'i, I: Iterator<Item = &'i [String]>>(advisories: I) -> BTreeMap<String, String> {
     let mut numbers: BTreeMap<&str, usize> = BTreeMap::new();
     let mut parents: Vec<usize> = Vec::new();
     for ids in advisories {
