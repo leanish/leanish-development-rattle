@@ -43,12 +43,13 @@ Each has a claim, its reason and whether it's worth doing.
    verbatim is checkable; translating each by hand isn't. It needs a step limit,
    because backtracking on untrusted input can take exponential time; over the limit
    the program stops, and never says "no match". Worth doing: yes.
-5. **The Rust dialect in `.rt` files** (`#![dialect(Rust)]`). Reason: overflow and bad
-   indices stop the program instead of continuing with a wrong value, which plain
-   Rattle doesn't guarantee without proofs, and contracts can be added later. Code
-   stays in the subset `rustc` accepts, so it can be type-checked before the Rattle
-   compiler is ready. `rustc` is a development aid; only the Rattle build counts as
-   evidence. Worth doing: yes.
+5. **Native Rattle, not its Rust dialect.** Reason: the owner wants the rewrite in
+   Rattle itself. Nothing checks overflow, indices or casts at run time there, so each
+   is either proved or written with a checked operation (`get`, `checked_add`); the
+   build that counts is the proved one, without `--unproved`. The first crates were
+   written in the dialect (`#![dialect(Rust)]`) and have to be converted before the
+   port goes on. `rustc` can no longer check the code, so this waits for the Rattle
+   compiler. Worth doing: yes.
 6. **Build the compiler from source in CI, once**, and publish the bundle as a
    prerelease of this repository. Reason: there's no official binary, and a
    stranger's build of a compiler isn't something to trust. Before the port grows, the
