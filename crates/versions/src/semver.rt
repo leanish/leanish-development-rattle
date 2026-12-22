@@ -1,0 +1,154 @@
+//! SemVer 2.0 versions with parts of any size. npm's own ranges are in `npm`.
+
+use std::cmp::Ordering;
+
+use data::failure::{fail, Outcome};
+use data::order::by_code_units;
+use pattern::Lazy;
+
+use crate::natural::Natural;
+
+static VERSION: Lazy = Lazy::new(
+    r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$",
+    "",
+);
+
+static ACTION_TAG: Lazy = Lazy::new(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?([-+].*)?$", "");
+
+#[derive(Clone, Debug)]
+pub struct SemVer {
+    pub major: Natural,
+    pub minor: Natural,
+    pub patch: Natural,
+    pub prerelease: Vec<String>,
+}
+
+impl SemVer {
+    pub fn parse(version: &str) -> Outcome<SemVer> {
+        let parts = VERSION.exec(version).and_then(|found| {
+            Some(SemVer {
+                major: Natural::parse(found.group(1)?)?,
+                minor: Natural::parse(found.group(2)?)?,
+                patch: Natural::parse(found.group(3)?)?,
+                prerelease: match found.group(4) {
+                    Some(identifiers) => identifiers.split('.').map(|part| part.to_string()).collect(),
+                    None => Vec::new(),
+                },
+            })
+        });
+        match parts {
+            Some(parsed) => Ok(parsed),
+            None => fail(format!("not a SemVer version: {}", version)),
+        }
+    }
+
+    pub fn is_prerelease(&self) -> bool {
+        !self.prerelease.is_empty()
+    }
+
+    /// SemVer's precedence. Two versions that differ only in build metadata are equal.
+    pub fn compare(&self, other: &SemVer) -> Ordering {
+        let core = self.major.cmp(&other.major)
+            .then(self.minor.cmp(&other.minor))
+            .then(self.patch.cmp(&other.patch));
+        if core != Ordering::Equal {
+            return core;
+        }
+        match (self.is_prerelease(), other.is_prerelease()) {
+            (false, false) => return Ordering::Equal,
+            (false, true) => return Ordering::Greater,
+            (true, false) => return Ordering::Less,
+            (true, true) => {}
+        }
+        for (left, right) in self.prerelease.iter().zip(other.prerelease.iter()) {
+            let order = compare_identifiers(left, right);
+            if order != Ordering::Equal {
+                return order;
+            }
+        }
+        self.prerelease.len().cmp(&other.prerelease.len())
+    }
+
+    /// What npm's caret range keeps: `1` for 1.9.4, `0.14` for 0.14.2, `0.0.3` for 0.0.3.
+    pub fn line(&self) -> String {
+        if !self.major.is_zero() {
+            return self.major.to_string();
+        }
+        if !self.minor.is_zero() {
+            return format!("0.{}", self.minor);
+        }
+        format!("0.0.{}", self.patch)
+    }
+}
+
+pub fn is_semver(version: &str) -> bool {
+    VERSION.test(version)
+}
+
+fn compare_identifiers(left: &str, right: &str) -> Ordering {
+    match (Natural::parse(left), Natural::parse(right)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => by_code_units(left, right),
+    }
+}
+
+/// `v7.0.1` is `7.0.1`, `v4` is `4.0.0`, `4.1` is `4.1.0`; anything else stays as it is, and
+/// won't parse.
+pub fn from_action_tag(tag: &str) -> String {
+    match ACTION_TAG.exec(tag) {
+        None => tag.to_string(),
+        Some(found) => format!(
+            "{}.{}.{}{}",
+            found.group_or_empty(1),
+            found.group(2).unwrap_or("0"),
+            found.group(3).unwrap_or("0"),
+            found.group_or_empty(4),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn order(left: &str, right: &str) -> Ordering {
+        SemVer::parse(left).unwrap().compare(&SemVer::parse(right).unwrap())
+    }
+
+    #[test]
+    fn follows_the_specifications_precedence() {
+        let ascending = [
+            "0.9.9", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1",
+            "1.0.0", "1.0.1", "1.10.0", "2.0.0", "18446744073709551616.0.0",
+        ];
+        for pair in ascending.windows(2) {
+            assert_eq!(order(pair[0], pair[1]), Ordering::Less, "{} < {}", pair[0], pair[1]);
+            assert_eq!(order(pair[1], pair[0]), Ordering::Greater);
+        }
+        assert_eq!(order("1.0.0+a", "v1.0.0+b"), Ordering::Equal);
+    }
+
+    #[test]
+    fn refuses_what_isnt_semver() {
+        for version in ["1", "1.2", "01.2.3", "1.2.3-", "1.2.3-01", "1.2.3+", " 1.2.3", "1.2.3\n", "x", ""] {
+            assert!(!is_semver(version), "{:?}", version);
+            assert!(SemVer::parse(version).is_err());
+        }
+    }
+
+    #[test]
+    fn names_the_compatible_line() {
+        for (version, line) in [("1.9.4", "1"), ("0.14.2", "0.14"), ("0.0.3", "0.0.3"), ("0.0.0", "0.0.0")] {
+            assert_eq!(SemVer::parse(version).unwrap().line(), line);
+        }
+    }
+
+    #[test]
+    fn pads_action_tags() {
+        for (tag, version) in [("v7.0.1", "7.0.1"), ("v4", "4.0.0"), ("4.1", "4.1.0"), ("v2-beta", "2.0.0-beta"), ("main", "main")] {
+            assert_eq!(from_action_tag(tag), version);
+        }
+    }
+}

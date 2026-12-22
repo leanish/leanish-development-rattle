@@ -1,0 +1,341 @@
+//! Advisories' version ranges, as GitHub's database writes them (`>= 1.0.0, < 1.2.2`, where the
+//! comma means AND) and as maintainers do in repository advisories (`< 1.1.21, >= 2.0.0 < 2.1.7`,
+//! where it means OR; `4.0.0 - 5.0.7`).
+
+use std::cmp::Ordering;
+
+use data::failure::Outcome;
+use pattern::Lazy;
+
+use crate::scheme::Ecosystem;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bound {
+    pub version: String,
+    pub is_inclusive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Interval {
+    pub lower: Option<Bound>,
+    pub upper: Option<Bound>,
+}
+
+fn bound(version: &str, is_inclusive: bool) -> Bound {
+    Bound { version: version.to_string(), is_inclusive }
+}
+
+/// The range as a union of intervals: each lower bound opens an interval that the next upper bound
+/// closes (a lone upper bound starts at zero, a lone lower bound runs to infinity). A bare version
+/// followed by an upper bound is a lower bound (`4.0.0 < 4.1.2`); a bare partial npm version is its
+/// X-range (`6` and `6.x` are 6.x, also in `6 <=6.1.8`); any other bare version is a single point.
+///
+/// `,` and `;` separate bounds; `||` also ends any open interval. What the comma means is a guess: a
+/// lower bound that nothing closes, right after a lone upper bound, closes with it, since the
+/// interval (`< 2.0.0, >= 1.0.0` is `>= 1.0.0, < 2.0.0`) makes more sense than an OR that would cover
+/// every version.
+///
+/// Nothing when any of it can't be read.
+pub fn parse(range: &str, partials_are_x_ranges: bool) -> Option<Vec<Interval>> {
+    let mut intervals = Vec::new();
+    for segment in range.split("||") {
+        intervals.extend(parse_segment(segment, partials_are_x_ranges)?);
+    }
+    if intervals.is_empty() { None } else { Some(intervals) }
+}
+
+static SPACES_BEFORE_DASH: Lazy = Lazy::new("(?<!\\s)\\s+(?=[–—])", "");
+static DASH: Lazy = Lazy::new("[–—]\\s*", "");
+static HYPHEN_RANGE: Lazy = Lazy::new(r"(?<!\S)(\S+)\s+-\s+(\S+)", "");
+static SEPARATOR: Lazy = Lazy::new("[,;]", "");
+static GLUED_OPERATOR: Lazy = Lazy::new("([0-9A-Za-z])(<=|>=|<|>)", "");
+static OPERATOR_SPACE: Lazy = Lazy::new(r"(<=|>=|<|>|=)\s+", "");
+static X_PART: Lazy = Lazy::new(r"(^|\s)(\d+(?:\.\d+)?)\.[xX*](?=\s|$)", "");
+static SPACE: Lazy = Lazy::new(r"\s+", "");
+static TOKEN: Lazy = Lazy::new(r"^(<=|>=|<|>|=)?v?(\d[0-9A-Za-z.+_-]*)$", "");
+static PARTIAL: Lazy = Lazy::new(r"^\d+(\.\d+)?$", "");
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Operator {
+    None,
+    Below,
+    AtMost,
+    Above,
+    AtLeast,
+    Exactly,
+}
+
+impl Operator {
+    fn is_upper(self) -> bool {
+        matches!(self, Operator::Below | Operator::AtMost)
+    }
+}
+
+struct Token {
+    operator: Operator,
+    version: String,
+}
+
+fn tokens(segment: &str) -> Option<Vec<Token>> {
+    let mut text = segment.replace("≤", "<=").replace("≥", ">=").replace("=<", "<=").replace("=>", ">=");
+    text = SPACES_BEFORE_DASH.replace_all(&text, |_| String::new());
+    text = DASH.replace_all(&text, |_| " - ".to_string());
+    text = HYPHEN_RANGE.replace_all(&text, |m| format!(">={} <={}", m.group_or_empty(1), m.group_or_empty(2)));
+    text = SEPARATOR.replace_all(&text, |_| " ".to_string());
+    text = GLUED_OPERATOR.replace_all(&text, |m| format!("{} {}", m.group_or_empty(1), m.group_or_empty(2)));
+    text = OPERATOR_SPACE.replace_all(&text, |m| m.group_or_empty(1).to_string());
+    text = X_PART.replace_all(&text, |m| format!("{}{}", m.group_or_empty(1), m.group_or_empty(2)));
+    let mut tokens = Vec::new();
+    for part in SPACE.split(&text) {
+        if part.is_empty() {
+            continue;
+        }
+        let found = TOKEN.exec(&part)?;
+        let operator = match found.group(1) {
+            None => Operator::None,
+            Some("<") => Operator::Below,
+            Some("<=") => Operator::AtMost,
+            Some(">") => Operator::Above,
+            Some(">=") => Operator::AtLeast,
+            Some(_) => Operator::Exactly,
+        };
+        tokens.push(Token { operator, version: found.group_or_empty(2).to_string() });
+    }
+    if tokens.is_empty() { None } else { Some(tokens) }
+}
+
+/// A lower bound that no upper bound has closed yet.
+struct Pending {
+    lower: Bound,
+    implied_upper: Option<Bound>,
+    /// The interval that a lone upper bound wrote right before this one.
+    completes: Option<usize>,
+}
+
+struct Intervals {
+    done: Vec<Interval>,
+    pending: Option<Pending>,
+}
+
+impl Intervals {
+    fn flush(&mut self) {
+        let pending = match self.pending.take() {
+            Some(pending) => pending,
+            None => return,
+        };
+        match pending.completes {
+            // The same interval written upper bound first (`< 2.0.0, >= 1.0.0`).
+            Some(index) => self.done[index].lower = Some(pending.lower),
+            None => self.done.push(Interval { lower: Some(pending.lower), upper: pending.implied_upper }),
+        }
+    }
+}
+
+/// One part between `||`s.
+fn parse_segment(segment: &str, partials_are_x_ranges: bool) -> Option<Vec<Interval>> {
+    let tokens = tokens(segment)?;
+    let mut intervals = Intervals { done: Vec::new(), pending: None };
+    // The interval that the previous token wrote, if it was an upper bound with no lower one before.
+    let mut lone_upper: Option<usize> = None;
+    for (i, token) in tokens.iter().enumerate() {
+        let previous_lone_upper = lone_upper.take();
+        let version = token.version.as_str();
+        match token.operator {
+            Operator::Above | Operator::AtLeast => {
+                intervals.flush();
+                intervals.pending = Some(Pending {
+                    lower: bound(version, token.operator == Operator::AtLeast),
+                    implied_upper: None,
+                    completes: previous_lone_upper,
+                });
+            }
+            Operator::Below | Operator::AtMost => {
+                let pending = intervals.pending.take();
+                if pending.is_none() {
+                    lone_upper = Some(intervals.done.len());
+                }
+                intervals.done.push(Interval {
+                    lower: pending.map(|pending| pending.lower),
+                    upper: Some(bound(version, token.operator == Operator::AtMost)),
+                });
+            }
+            Operator::None | Operator::Exactly => {
+                intervals.flush();
+                let is_next_upper = tokens.get(i + 1).is_some_and(|next| next.operator.is_upper());
+                if partials_are_x_ranges && PARTIAL.test(version) {
+                    let (lower, upper) = x_range(version)?;
+                    intervals.pending = Some(Pending {
+                        lower: bound(&lower, true),
+                        implied_upper: Some(bound(&upper, false)),
+                        completes: None,
+                    });
+                } else if token.operator == Operator::None && is_next_upper {
+                    intervals.pending = Some(Pending { lower: bound(version, true), implied_upper: None, completes: None });
+                } else {
+                    intervals.done.push(Interval { lower: Some(bound(version, true)), upper: Some(bound(version, true)) });
+                }
+            }
+        }
+    }
+    intervals.flush();
+    Some(intervals.done)
+}
+
+/// The first version of `6` or `6.1`, and the first one past it.
+fn x_range(partial: &str) -> Option<(String, String)> {
+    match partial.split_once('.') {
+        None => {
+            let major = partial.parse::<u32>().ok()? as u64;
+            Some((format!("{}.0.0", major), format!("{}.0.0-0", major + 1)))
+        }
+        Some((major, minor)) => {
+            let major = major.parse::<u32>().ok()?;
+            let minor = minor.parse::<u32>().ok()? as u64;
+            Some((format!("{}.{}.0", major, minor), format!("{}.{}.0-0", major, minor + 1)))
+        }
+    }
+}
+
+/// An interval whose lower bound is above its upper one (`>= 2.0.0, < 1.0.0`), or that is empty
+/// (`>= 1.0.0, < 1.0.0`), only makes sense with the comma as OR: it reads as both open intervals.
+fn split_inverted(ecosystem: Ecosystem, interval: Interval) -> Outcome<Vec<Interval>> {
+    let (lower, upper) = match (&interval.lower, &interval.upper) {
+        (Some(lower), Some(upper)) => (lower.clone(), upper.clone()),
+        _ => return Ok(vec![interval]),
+    };
+    let is_empty = match ecosystem.compare(&lower.version, &upper.version)? {
+        Ordering::Greater => true,
+        Ordering::Equal => !(lower.is_inclusive && upper.is_inclusive),
+        Ordering::Less => false,
+    };
+    if !is_empty {
+        return Ok(vec![interval]);
+    }
+    Ok(vec![Interval { lower: Some(lower), upper: None }, Interval { lower: None, upper: Some(upper) }])
+}
+
+/// A version with a flavor (`33.7.1-jre`) compares as the plain one against a bound without it
+/// (`33.7.1`): `4.0–33.7.1` includes 33.7.1-jre, which Maven's order would put after 33.7.1.
+fn comparable_to<'v>(ecosystem: Ecosystem, version: &'v str, bound: &str) -> &'v str {
+    let flavor = ecosystem.flavor(version);
+    if flavor.is_empty() || flavor.contains('+') || !ecosystem.flavor(bound).is_empty() {
+        return version;
+    }
+    if !version.to_lowercase().ends_with(&flavor) || !version.is_ascii() {
+        return version;
+    }
+    let plain = &version[..version.len() - flavor.len()];
+    plain.strip_suffix('-').or_else(|| plain.strip_suffix('.')).unwrap_or(version)
+}
+
+/// Whether `version` is in the advisory's range; nothing when the range can't be read, which the
+/// caller has to report as a gap.
+pub fn includes(ecosystem: Ecosystem, range: &str, version: &str) -> Option<bool> {
+    let intervals = parse(range, ecosystem == Ecosystem::Npm)?;
+    check(ecosystem, intervals, version).ok()
+}
+
+fn check(ecosystem: Ecosystem, intervals: Vec<Interval>, version: &str) -> Outcome<bool> {
+    let mut split = Vec::new();
+    for interval in intervals {
+        split.extend(split_inverted(ecosystem, interval)?);
+    }
+    for interval in &split {
+        if is_past_lower(ecosystem, interval, version)? && is_before_upper(ecosystem, interval, version)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_past_lower(ecosystem: Ecosystem, interval: &Interval, version: &str) -> Outcome<bool> {
+    let lower = match &interval.lower {
+        Some(lower) => lower,
+        None => return Ok(true),
+    };
+    let order = ecosystem.compare(comparable_to(ecosystem, version, &lower.version), &lower.version)?;
+    Ok(order == Ordering::Greater || (lower.is_inclusive && order == Ordering::Equal))
+}
+
+fn is_before_upper(ecosystem: Ecosystem, interval: &Interval, version: &str) -> Outcome<bool> {
+    let upper = match &interval.upper {
+        Some(upper) => upper,
+        None => return Ok(true),
+    };
+    let order = ecosystem.compare(comparable_to(ecosystem, version, &upper.version), &upper.version)?;
+    Ok(order == Ordering::Less || (upper.is_inclusive && order == Ordering::Equal))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn npm(range: &str, version: &str) -> Option<bool> {
+        includes(Ecosystem::Npm, range, version)
+    }
+
+    fn check_npm(range: &str, inside: &[&str], outside: &[&str]) {
+        for version in inside {
+            assert_eq!(npm(range, version), Some(true), "{} in {}", version, range);
+        }
+        for version in outside {
+            assert_eq!(npm(range, version), Some(false), "{} not in {}", version, range);
+        }
+    }
+
+    #[test]
+    fn reads_githubs_ranges() {
+        check_npm(">= 1.0.0, < 1.2.2", &["1.0.0", "1.2.1"], &["0.9.0", "1.2.2"]);
+        check_npm("= 1.0.0", &["1.0.0"], &["1.0.1"]);
+        check_npm("<= 2.0.0", &["0.0.1", "2.0.0"], &["2.0.1"]);
+        check_npm("> 1.0.0", &["1.0.1"], &["1.0.0"]);
+    }
+
+    #[test]
+    fn reads_maintainers_lists() {
+        check_npm("< 1.1.21, >= 2.0.0 < 2.1.7", &["1.0.0", "2.1.0"], &["1.1.21", "2.1.7"]);
+        check_npm("4.0.0 - 5.0.7", &["4.0.0", "5.0.7"], &["3.9.9", "5.0.8"]);
+        check_npm("4.0.0–5.0.7", &["4.0.0", "5.0.7"], &["3.9.9", "5.0.8"]);
+        check_npm("4.0.0 < 4.1.2", &["4.0.0"], &["4.1.2", "3.0.0"]);
+        check_npm("≥1.0.0;≤1.5.0", &["1.0.0", "1.5.0"], &["1.5.1"]);
+        check_npm("1.0.0 || 2.0.0", &["1.0.0", "2.0.0"], &["1.5.0"]);
+        check_npm(">=1.0.0<2.0.0", &["1.0.0"], &["2.0.0"]);
+    }
+
+    #[test]
+    fn reads_partial_npm_versions_as_x_ranges() {
+        check_npm("6", &["6.0.0", "6.9.9"], &["5.9.9", "7.0.0", "7.0.0-rc.1"]);
+        check_npm("6.x", &["6.9.9"], &["7.0.0"]);
+        check_npm("6.1.*", &["6.1.9"], &["6.2.0"]);
+        check_npm("6 <=6.1.8", &["6.0.0", "6.1.8"], &["6.1.9"]);
+    }
+
+    #[test]
+    fn closes_an_interval_written_upper_bound_first() {
+        check_npm("< 2.0.0, >= 1.0.0", &["1.0.0"], &["0.9.0", "2.0.0"]);
+        check_npm("< 1.0.0, >= 2.0.0", &["0.9.0", "2.0.0"], &["1.0.0", "1.5.0"]);
+        check_npm(">= 2.0.0, < 1.0.0", &["0.9.0", "2.0.0"], &["1.5.0"]);
+    }
+
+    #[test]
+    fn an_unreadable_range_is_no_answer() {
+        for range in ["", "all versions", ">= 1.0.0, foo", "||", "< 1.0.0 ||", "< 1.0"] {
+            assert_eq!(npm(range, "1.0.0"), None, "{}", range);
+        }
+        assert_eq!(npm("< 2.0.0", "not a version"), None);
+    }
+
+    #[test]
+    fn a_flavor_doesnt_push_a_version_past_a_plain_bound() {
+        assert_eq!(includes(Ecosystem::Maven, "4.0 - 33.7.1", "33.7.1-jre"), Some(true));
+        assert_eq!(includes(Ecosystem::Maven, "< 33.7.1", "33.7.1-jre"), Some(false));
+        assert_eq!(includes(Ecosystem::Maven, "< 33.7.1-jre", "33.7.0-jre"), Some(true));
+    }
+
+    #[test]
+    fn actions_compare_by_padded_tags() {
+        assert_eq!(includes(Ecosystem::Actions, "< 4.1.0", "v4"), Some(true));
+        assert_eq!(includes(Ecosystem::Actions, "< 4", "v4"), Some(false));
+        assert_eq!(includes(Ecosystem::Actions, "<= 4", "main"), None);
+    }
+}

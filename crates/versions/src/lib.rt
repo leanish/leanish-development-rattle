@@ -1,0 +1,10 @@
+#![dialect(Rust)]
+//! Version numbers and ranges, by each ecosystem's own rules.
+
+pub mod advisory;
+pub mod gradle;
+pub mod maven;
+pub mod natural;
+pub mod npm;
+pub mod scheme;
+pub mod semver;

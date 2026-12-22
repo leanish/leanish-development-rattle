@@ -1,0 +1,5 @@
+# Every crate, in build order: its name, lib or bin, and the crates it uses besides core and std.
+pattern lib
+data lib pattern
+versions lib data pattern
+probe bin data pattern versions

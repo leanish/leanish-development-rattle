@@ -1,0 +1,562 @@
+//! Maven's XML (POMs, `maven-metadata.xml`) as data, the way the original's `fast-xml-parser` reads
+//! it under fixed budgets: a size cap, a nesting limit, and DOCTYPE entities kept few, small and
+//! rarely expanded (nothing external is read). Entities, numeric character references and CDATA are
+//! decoded, comments and attributes dropped, and namespace prefixes ignored. A document over budget
+//! or using reserved names reads as nothing, and so does one whose root doesn't close at the end (a
+//! truncated download). Otherwise reading is tolerant: closing tags aren't matched with their names.
+//!
+//! An entity whose own text has markup is left as written, while the original leaves only those with
+//! markup it considers dangerous.
+
+use std::collections::BTreeMap;
+
+use pattern::{is_space, trim, trim_end, trim_start};
+
+/// POMs and Maven metadata are kilobytes; anything near this is hostile or broken.
+const MAX_LENGTH: usize = 5_000_000;
+const MAX_DEPTH: usize = 100;
+const MAX_ENTITIES: usize = 50;
+const MAX_ENTITY_LENGTH: usize = 1_000;
+const MAX_EXPANSIONS: usize = 1_000;
+const MAX_EXPANDED_LENGTH: usize = 100_000;
+
+/// How long a reference can be, `&` and `;` aside.
+const MAX_REFERENCE: usize = 32;
+
+/// How far from the end the root's closing tag may start.
+const MAX_CLOSING_TAG: usize = 300;
+
+#[derive(Clone, Debug, Default)]
+pub struct Element {
+    children: Vec<(String, Element)>,
+    text: String,
+}
+
+impl Element {
+    /// The document's root element when it's named `name` (any namespace); nothing when it isn't,
+    /// or when the XML can't be read.
+    pub fn root(xml: &str, name: &str) -> Option<Element> {
+        if xml.len() > MAX_LENGTH && xml.encode_utf16().count() > MAX_LENGTH {
+            return None;
+        }
+        if !closes_at_end(xml, name) {
+            return None;
+        }
+        let text = xml.replace("\r\n", "\n").replace('\r', "\n");
+        let document = Reader { text: &text, entities: BTreeMap::new(), expansions: 0, expanded: 0 }.read()?;
+        document.child(name).cloned()
+    }
+
+    /// Its own child elements with their names, in document order.
+    pub fn children(&self) -> &Vec<(String, Element)> {
+        &self.children
+    }
+
+    /// The first own child element named `name` (any namespace).
+    pub fn child(&self, name: &str) -> Option<&Element> {
+        self.children.iter().find(|(child, _)| child == name).map(|(_, element)| element)
+    }
+
+    /// Its own text, trimmed; nothing when that's blank.
+    pub fn text(&self) -> Option<&str> {
+        let text = trim(&self.text);
+        if text.is_empty() { None } else { Some(text) }
+    }
+}
+
+/// Whether the root's closing tag ends the document, past any trailing white space, comments and
+/// processing instructions.
+fn closes_at_end(xml: &str, root: &str) -> bool {
+    let mut end = trim_end(xml);
+    loop {
+        let (open, close) = if end.ends_with("-->") {
+            ("<!--", "-->")
+        } else if end.ends_with("?>") {
+            ("<?", "?>")
+        } else {
+            break;
+        };
+        let limit = (end.len() - close.len()).max(1);
+        match end.rmatch_indices(open).map(|(at, _)| at).find(|at| *at < limit) {
+            Some(start) => end = trim_end(&end[..start]),
+            None => return false,
+        }
+    }
+    let before = match end.strip_suffix('>').map(trim_end).and_then(|rest| rest.strip_suffix(root)) {
+        Some(before) => before,
+        None => return false,
+    };
+    let is_prefix = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+    let opening = match before.strip_suffix(':') {
+        Some(rest) => {
+            let name_start = rest.trim_end_matches(is_prefix);
+            if name_start.len() == rest.len() {
+                return false;
+            }
+            name_start
+        }
+        None => before,
+    };
+    match opening.strip_suffix("</") {
+        Some(rest) => end[rest.len()..].encode_utf16().count() <= MAX_CLOSING_TAG,
+        None => false,
+    }
+}
+
+/// Every step gives nothing as soon as the document can't be read.
+struct Reader<'a> {
+    text: &'a str,
+    entities: BTreeMap<String, String>,
+    expansions: usize,
+    expanded: usize,
+}
+
+struct Tag<'a> {
+    name: &'a str,
+    /// What follows the name or, when nothing does, the whole tag.
+    rest: &'a str,
+    /// Where its closing `>` or `?>` is.
+    close: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn read(mut self) -> Option<Element> {
+        let text = self.text;
+        // The elements still open, from the document down.
+        let mut open: Vec<(String, Element)> = vec![(String::new(), Element::default())];
+        let mut pending = String::new();
+        let mut has_doctype = false;
+        let mut at = 0;
+        while let Some(found) = text[at..].find('<') {
+            pending.push_str(&text[at..at + found]);
+            at += found;
+            let rest = &text[at..];
+            if rest.starts_with("<!--") {
+                at += 4 + rest[4..].find("-->")? + 3;
+            } else if rest.starts_with("<!D") {
+                if has_doctype {
+                    return None;
+                }
+                has_doctype = true;
+                at = self.doctype(at)?;
+            } else if rest.starts_with("<![") {
+                let close = rest.find("]]>")?;
+                let content = rest.get("<![CDATA[".len()..close)?;
+                self.flush(&mut pending, &mut open)?;
+                open.last_mut()?.1.text.push_str(content);
+                at += close + 3;
+            } else if rest.starts_with("</") {
+                let close = rest.find('>')?;
+                checked_name(without_namespace(trim(&rest[2..close])))?;
+                self.flush(&mut pending, &mut open)?;
+                close_last(&mut open);
+                at += close + 1;
+            } else if rest.starts_with("<?") {
+                let tag = self.tag(at + 1, "?>")?;
+                self.flush(&mut pending, &mut open)?;
+                open.last_mut()?.1.children.push((tag.name.to_string(), Element::default()));
+                at = tag.close + 2;
+            } else {
+                let tag = self.tag(at + 1, ">")?;
+                // Text outside the root is dropped.
+                if open.len() > 1 {
+                    self.flush(&mut pending, &mut open)?;
+                }
+                pending.clear();
+                let closes_itself = tag.rest.ends_with('/');
+                let name = without_namespace(tag.name);
+                let name = if closes_itself { name.strip_suffix('/').unwrap_or(name) } else { name };
+                let name = checked_name(name)?;
+                if !closes_itself && open.len() > MAX_DEPTH + 1 {
+                    return None;
+                }
+                open.push((name, Element::default()));
+                if closes_itself {
+                    close_last(&mut open);
+                }
+                at = tag.close + 1;
+            }
+        }
+        while open.len() > 1 {
+            close_last(&mut open);
+        }
+        open.pop().map(|(_, document)| document)
+    }
+
+    /// Adds the text read so far to the element it's in.
+    fn flush(&mut self, pending: &mut String, open: &mut Vec<(String, Element)>) -> Option<()> {
+        let text = std::mem::take(pending);
+        let decoded = self.decoded(trim(&text))?;
+        open.last_mut()?.1.text.push_str(&decoded);
+        Some(())
+    }
+
+    /// The tag from `start`, up to the first `closing` outside quotes.
+    fn tag(&self, start: usize, closing: &str) -> Option<Tag<'a>> {
+        let bytes = self.text.as_bytes();
+        let mut at = start;
+        loop {
+            match bytes.get(at)? {
+                quote @ (b'"' | b'\'') => at += 1 + bytes[at + 1..].iter().position(|b| b == quote)?,
+                _ if self.text.as_bytes()[at..].starts_with(closing.as_bytes()) => break,
+                _ => {}
+            }
+            at += 1;
+        }
+        let whole = &self.text[start..at];
+        let (name, rest) = match whole.find(is_space) {
+            Some(space) => (&whole[..space], trim_start(&whole[space..])),
+            None => (whole, whole),
+        };
+        Some(Tag { name, rest, close: at })
+    }
+
+    // ---- References ----
+
+    /// `text` with its entities and character references replaced; unknown ones stay.
+    fn decoded(&mut self, text: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find('&') {
+            out.push_str(&rest[..at]);
+            rest = &rest[at..];
+            let name = rest[1..].char_indices().take(MAX_REFERENCE + 1).find(|(_, c)| *c == ';').map(|(end, _)| &rest[1..1 + end]);
+            match name.and_then(|name| self.replacement(name).map(|text| (name, text))) {
+                Some((name, replacement)) => {
+                    self.expansions += 1;
+                    self.expanded += replacement.encode_utf16().count().saturating_sub(name.encode_utf16().count() + 2);
+                    if self.expansions > MAX_EXPANSIONS || self.expanded > MAX_EXPANDED_LENGTH {
+                        return None;
+                    }
+                    out.push_str(&replacement);
+                    rest = &rest[name.len() + 2..];
+                }
+                None => {
+                    out.push('&');
+                    rest = &rest[1..];
+                }
+            }
+        }
+        out.push_str(rest);
+        Some(out)
+    }
+
+    fn replacement(&self, name: &str) -> Option<String> {
+        if let Some(reference) = name.strip_prefix('#') {
+            return character(reference);
+        }
+        if let Some(text) = self.entities.get(name) {
+            return Some(text.clone());
+        }
+        NAMED.iter().find(|(known, _)| *known == name).map(|(_, text)| text.to_string())
+    }
+
+    // ---- DOCTYPE ----
+
+    /// Keeps the entities the DOCTYPE at `start` declares, and gives where it ends.
+    fn doctype(&mut self, start: usize) -> Option<usize> {
+        let text = self.text;
+        let bytes = text.as_bytes();
+        if !text[start..].starts_with("<!DOCTYPE") {
+            return None;
+        }
+        let mut entities = BTreeMap::new();
+        let mut count = 0;
+        let mut depth = 1;
+        let mut has_body = false;
+        let mut in_comment = false;
+        let mut at = start + "<!DOCTYPE".len();
+        loop {
+            match *bytes.get(at)? {
+                quote @ (b'"' | b'\'') if !has_body && !in_comment => {
+                    at += 1 + bytes[at + 1..].iter().position(|b| *b == quote)?;
+                }
+                b'<' if !in_comment => {
+                    let rest = &text[at..];
+                    if has_body && rest.starts_with("<!ENTITY") {
+                        let (name, value, end) = self.entity(at + "<!ENTITY".len())?;
+                        at = end;
+                        if !value.contains('&') {
+                            if count >= MAX_ENTITIES {
+                                return None;
+                            }
+                            count += 1;
+                            entities.insert(name.to_string(), value.to_string());
+                        }
+                    } else if has_body && rest.starts_with("<!ELEMENT") {
+                        at = self.element_declaration(at + "<!ELEMENT".len())?;
+                    } else if has_body && rest.starts_with("<!ATTLIST") {
+                        at += "<!ATTLIST".len() - 1;
+                    } else if has_body && rest.starts_with("<!NOTATION") {
+                        at = self.notation(at + "<!NOTATION".len())?;
+                    } else if rest.starts_with("<!--") {
+                        in_comment = true;
+                    } else {
+                        return None;
+                    }
+                    depth += 1;
+                }
+                b'>' => {
+                    if !in_comment {
+                        depth -= 1;
+                    } else if bytes[..at].ends_with(b"--") {
+                        in_comment = false;
+                        depth -= 1;
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                b'[' => has_body = true,
+                _ => {}
+            }
+            at += 1;
+        }
+        entities.retain(|_, value: &mut String| !value.contains('<') && !value.contains('>'));
+        self.entities = entities;
+        // As the original counts them: from here on.
+        self.expansions = 0;
+        self.expanded = 0;
+        Some(at + 1)
+    }
+
+    /// An internal entity's name and text, and where its closing quote is.
+    fn entity(&self, at: usize) -> Option<(&'a str, &'a str, usize)> {
+        let at = self.after_space(at);
+        let length = self.text[at..].find(|c: char| is_space(c) || c == '"' || c == '\'')?;
+        let name = &self.text[at..at + length];
+        if !is_qualified_name(name) {
+            return None;
+        }
+        // External entities have a word here instead.
+        let (value, end) = self.quoted(self.after_space(at + length))?;
+        if value.encode_utf16().count() > MAX_ENTITY_LENGTH {
+            return None;
+        }
+        Some((name, value, end))
+    }
+
+    fn element_declaration(&self, at: usize) -> Option<usize> {
+        let (name, at) = self.word(self.after_space(at))?;
+        if !is_qualified_name(name) {
+            return None;
+        }
+        let at = self.after_space(at);
+        let rest = &self.text[at..];
+        if rest.starts_with("EMPTY") {
+            Some(at + 4)
+        } else if rest.starts_with("ANY") {
+            Some(at + 2)
+        } else if rest.starts_with('(') {
+            Some(at + rest.find(')')?)
+        } else {
+            None
+        }
+    }
+
+    fn notation(&self, at: usize) -> Option<usize> {
+        let (name, at) = self.word(self.after_space(at))?;
+        if !is_qualified_name(name) {
+            return None;
+        }
+        let at = self.after_space(at);
+        let kind = self.text.get(at..at + 6)?.to_ascii_uppercase();
+        let (value, end) = match kind.as_str() {
+            "SYSTEM" | "PUBLIC" => self.quoted(self.after_space(at + 6))?,
+            _ => return None,
+        };
+        if kind == "SYSTEM" {
+            return if value.is_empty() { None } else { Some(end) };
+        }
+        let next = self.after_space(end + 1);
+        if self.text[next..].starts_with(|c: char| c == '"' || c == '\'') {
+            return self.quoted(next).map(|(_, end)| end);
+        }
+        Some(next - 1)
+    }
+
+    fn after_space(&self, at: usize) -> usize {
+        self.text.len() - trim_start(&self.text[at..]).len()
+    }
+
+    fn word(&self, at: usize) -> Option<(&'a str, usize)> {
+        let length = self.text[at..].find(is_space)?;
+        Some((&self.text[at..at + length], at + length))
+    }
+
+    /// The text between the quotes that start at `at`, and where the closing one is.
+    fn quoted(&self, at: usize) -> Option<(&'a str, usize)> {
+        let rest = &self.text[at..];
+        let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+        let length = rest[1..].find(quote)?;
+        Some((&rest[1..1 + length], at + 1 + length))
+    }
+}
+
+/// Ends the innermost open element; the document itself stays open.
+fn close_last(open: &mut Vec<(String, Element)>) {
+    if open.len() < 2 {
+        return;
+    }
+    if let Some((name, element)) = open.pop() {
+        if let Some((_, parent)) = open.last_mut() {
+            parent.children.push((name, element));
+        }
+    }
+}
+
+fn without_namespace(name: &str) -> &str {
+    name.split_once(':').map_or(name, |(_, local)| local)
+}
+
+/// Names JavaScript objects can't hold safely are refused or written differently, as the original does.
+fn checked_name(name: &str) -> Option<String> {
+    match name {
+        "__proto__" | "constructor" | "prototype" | "#text" => None,
+        "hasOwnProperty" | "toString" | "valueOf" | "__defineGetter__" | "__defineSetter__" | "__lookupGetter__" | "__lookupSetter__" => {
+            Some(format!("__{}", name))
+        }
+        _ => Some(name.to_string()),
+    }
+}
+
+/// A character reference's text (`38`, `x26`): nothing when it isn't one, and empty when XML
+/// doesn't allow that character.
+fn character(reference: &str) -> Option<String> {
+    let (digits, base) = match reference.strip_prefix(|c: char| c == 'x' || c == 'X') {
+        Some(hex) => (hex, 16),
+        None => (reference, 10),
+    };
+    let digits = trim_start(digits);
+    let digits = digits.strip_prefix('+').unwrap_or(digits);
+    let digits = if base == 16 { digits.strip_prefix("0x").or(digits.strip_prefix("0X")).unwrap_or(digits) } else { digits };
+    let mut code: Option<u32> = None;
+    for digit in digits.chars().map_while(|c| c.to_digit(base)) {
+        code = Some(code.unwrap_or(0).saturating_mul(base).saturating_add(digit));
+    }
+    let code = code.filter(|code| *code <= 0x10_ffff)?;
+    let is_control = code < 0x20 && !matches!(code, 0x9 | 0xa | 0xd);
+    if is_control {
+        return Some(String::new());
+    }
+    // Halves of a pair aren't characters.
+    Some(char::from_u32(code).map_or(String::new(), |c| c.to_string()))
+}
+
+fn is_qualified_name(name: &str) -> bool {
+    let is_part = |part: &str| part.starts_with(is_name_start) && part.chars().all(is_name_char);
+    match name.split_once(':') {
+        Some((prefix, local)) => is_part(prefix) && is_part(local),
+        None => is_part(name),
+    }
+}
+
+fn is_name_start(c: char) -> bool {
+    matches!(c,
+        'A'..='Z' | 'a'..='z' | '_' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{2ff}' | '\u{370}'..='\u{37d}'
+        | '\u{37f}'..='\u{486}' | '\u{488}'..='\u{1fff}' | '\u{200c}'..='\u{200d}' | '\u{2070}'..='\u{218f}' | '\u{2c00}'..='\u{2fef}'
+        | '\u{3001}'..='\u{d7ff}' | '\u{f900}'..='\u{fdcf}' | '\u{fdf0}'..='\u{fffd}')
+}
+
+fn is_name_char(c: char) -> bool {
+    is_name_start(c) || matches!(c, '-' | '.' | '0'..='9' | '\u{b7}' | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}')
+}
+
+const NAMED: [(&str, &str); 40] = [
+    ("amp", "&"),
+    ("apos", "'"),
+    ("gt", ">"),
+    ("lt", "<"),
+    ("quot", "\""),
+    ("nbsp", "\u{a0}"),
+    ("copy", "\u{a9}"),
+    ("reg", "\u{ae}"),
+    ("trade", "\u{2122}"),
+    ("mdash", "\u{2014}"),
+    ("ndash", "\u{2013}"),
+    ("hellip", "\u{2026}"),
+    ("laquo", "\u{ab}"),
+    ("raquo", "\u{bb}"),
+    ("lsquo", "\u{2018}"),
+    ("rsquo", "\u{2019}"),
+    ("ldquo", "\u{201c}"),
+    ("rdquo", "\u{201d}"),
+    ("bull", "\u{2022}"),
+    ("para", "\u{b6}"),
+    ("sect", "\u{a7}"),
+    ("deg", "\u{b0}"),
+    ("frac12", "\u{bd}"),
+    ("frac14", "\u{bc}"),
+    ("frac34", "\u{be}"),
+    ("cent", "¢"),
+    ("pound", "£"),
+    ("curren", "¤"),
+    ("yen", "¥"),
+    ("euro", "€"),
+    ("dollar", "$"),
+    ("fnof", "ƒ"),
+    ("inr", "₹"),
+    ("af", "؋"),
+    ("birr", "ብር"),
+    ("peso", "₱"),
+    ("rub", "₽"),
+    ("won", "₩"),
+    ("yuan", "¥"),
+    ("cedil", "¸"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_at(xml: &str, path: &[&str]) -> Option<String> {
+        let mut element = Element::root(xml, "project")?;
+        for name in path {
+            element = element.child(name)?.clone();
+        }
+        element.text().map(|text| text.to_string())
+    }
+
+    #[test]
+    fn reads_a_pom() {
+        let pom = "<?xml version=\"1.0\"?>\n<!-- c -->\n<project xmlns=\"x>y\">\n  <version>1.10</version>\n  <m:scm><url> https://example.test/a?b&amp;c </url></m:scm>\n  <empty/>\n</project>\n<!-- end -->\n";
+        assert_eq!(text_at(pom, &["version"]), Some("1.10".to_string()));
+        assert_eq!(text_at(pom, &["scm", "url"]), Some("https://example.test/a?b&c".to_string()));
+        assert_eq!(text_at(pom, &["empty"]), None);
+        assert_eq!(Element::root(pom, "metadata").map(|_| ()), None);
+    }
+
+    #[test]
+    fn decodes_references_and_cdata() {
+        let xml = "<project><a>&#49;&#x2e;2<![CDATA[ <&amp;> ]]></a><b>&unknown; &#0;&copy;</b></project>";
+        assert_eq!(text_at(xml, &["a"]), Some("1.2 <&amp;>".to_string()));
+        assert_eq!(text_at(xml, &["b"]), Some("&unknown; ©".to_string()));
+    }
+
+    #[test]
+    fn a_truncated_document_reads_as_nothing() {
+        assert!(Element::root("<project><version>1</version>", "project").is_none());
+        assert!(Element::root("<project></project", "project").is_none());
+        assert!(Element::root("<project></project><!-- x", "project").is_none());
+        assert!(Element::root("<p:project></p:project >", "project").is_some());
+    }
+
+    #[test]
+    fn entities_are_internal_few_and_small() {
+        let with = |declarations: &str, body: &str| format!("<!DOCTYPE project [{}]><project><a>{}</a></project>", declarations, body);
+        assert_eq!(text_at(&with("<!ENTITY v \"1.2\"><!-- > --><!ELEMENT a (#PCDATA)>", "&v;"), &["a"]), Some("1.2".to_string()));
+        assert_eq!(text_at(&with("<!ENTITY v SYSTEM \"file:///etc/passwd\">", "x"), &["a"]), None);
+        assert_eq!(text_at(&with(&format!("<!ENTITY v \"{}\">", "x".repeat(1001)), "x"), &["a"]), None);
+        assert_eq!(text_at(&with("<!ENTITY v \"1\">", &"&v;".repeat(1001)), &["a"]), None);
+        let many: String = (0..51).map(|i| format!("<!ENTITY v{} \"1\">", i)).collect();
+        assert_eq!(text_at(&with(&many, "x"), &["a"]), None);
+    }
+
+    #[test]
+    fn refuses_reserved_names_and_deep_nesting() {
+        assert!(Element::root("<project><__proto__/></project>", "project").is_none());
+        let deep = |levels: usize| format!("<project>{}{}</project>", "<a>".repeat(levels), "</a>".repeat(levels));
+        assert!(Element::root(&deep(100), "project").is_some());
+        assert!(Element::root(&deep(101), "project").is_none());
+    }
+}

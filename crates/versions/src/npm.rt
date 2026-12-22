@@ -1,0 +1,716 @@
+//! npm's ranges, as the `semver` package (7.8) reads them. Its way of getting there is kept, a
+//! series of rewrites of the range's text, since its corner cases come from it.
+
+use std::cmp::Ordering;
+use std::sync::OnceLock;
+
+use data::order::by_code_units;
+use pattern::Regex;
+
+/// JavaScript's `Number.MAX_SAFE_INTEGER`: `semver` refuses a version with a larger part.
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+const MAX_LENGTH: usize = 256;
+
+struct Patterns {
+    space: Regex,
+    build: Regex,
+    full: Regex,
+    hyphen_range: Regex,
+    comparator_trim: Regex,
+    tilde_trim: Regex,
+    caret_trim: Regex,
+    tilde: Regex,
+    caret: Regex,
+    x_range: Regex,
+    star: Regex,
+    at_least_zero: Regex,
+    at_least_zero_prerelease: Regex,
+    comparator: Regex,
+}
+
+static PATTERNS: OnceLock<Patterns> = OnceLock::new();
+
+/// `semver`'s own patterns, put together as `internal/re.js` does.
+fn patterns() -> &'static Patterns {
+    PATTERNS.get_or_init(|| {
+        let number = r"0|[1-9]\d*";
+        let loose_number = r"\d+";
+        let text = r"\d*[a-zA-Z-][a-zA-Z0-9-]*";
+        let main = format!(r"({number})\.({number})\.({number})");
+        let loose_main = format!(r"({loose_number})\.({loose_number})\.({loose_number})");
+        let identifier = format!("(?:{text}|{number})");
+        let loose_identifier = format!("(?:{text}|{loose_number})");
+        let prerelease = format!(r"(?:-({identifier}(?:\.{identifier})*))");
+        let loose_prerelease = format!(r"(?:-?({loose_identifier}(?:\.{loose_identifier})*))");
+        let build = r"(?:\+([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*))";
+        let full = format!("v?{main}{prerelease}?{build}?");
+        let loose = format!(r"[v=\s]*{loose_main}{loose_prerelease}?{build}?");
+        let gtlt = "((?:<|>)?=?)";
+        let x_identifier = format!(r"{number}|x|X|\*");
+        let x_plain = format!(r"[v=\s]*({x_identifier})(?:\.({x_identifier})(?:\.({x_identifier})(?:{prerelease})?{build}?)?)?");
+        Patterns {
+            space: Regex::new(r"\s+", ""),
+            build: Regex::new(build, ""),
+            full: Regex::new(&format!("^{full}$"), ""),
+            hyphen_range: Regex::new(&format!(r"^\s*({x_plain})\s+-\s+({x_plain})\s*$"), ""),
+            comparator_trim: Regex::new(&format!(r"(\s*){gtlt}\s*({loose}|{x_plain})"), ""),
+            tilde_trim: Regex::new(r"(\s*)(?:~>?)\s+", ""),
+            caret_trim: Regex::new(r"(\s*)(?:\^)\s+", ""),
+            tilde: Regex::new(&format!("^(?:~>?){x_plain}$"), ""),
+            caret: Regex::new(&format!(r"^(?:\^){x_plain}$"), ""),
+            x_range: Regex::new(&format!(r"^{gtlt}\s*{x_plain}$"), ""),
+            star: Regex::new(r"(<|>)?=?\s*\*", ""),
+            at_least_zero: Regex::new(r"^\s*>=\s*0\.0\.0\s*$", ""),
+            at_least_zero_prerelease: Regex::new(r"^\s*>=\s*0\.0\.0-0\s*$", ""),
+            comparator: Regex::new(&format!(r"^{gtlt}\s*({full})$|^$"), ""),
+        }
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Version {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<String>,
+}
+
+impl Version {
+    /// `semver.parse(text)`.
+    pub fn parse(text: &str) -> Option<Version> {
+        if text.len() > MAX_LENGTH {
+            return None;
+        }
+        let found = patterns().full.exec(pattern::trim(text))?;
+        Some(Version {
+            major: part(found.group(1)?)?,
+            minor: part(found.group(2)?)?,
+            patch: part(found.group(3)?)?,
+            prerelease: match found.group(4) {
+                Some(identifiers) => identifiers.split('.').map(|one| one.to_string()).collect(),
+                None => Vec::new(),
+            },
+        })
+    }
+
+    pub fn major(&self) -> u64 {
+        self.major
+    }
+
+    pub fn minor(&self) -> u64 {
+        self.minor
+    }
+
+    pub fn patch(&self) -> u64 {
+        self.patch
+    }
+
+    pub fn is_prerelease(&self) -> bool {
+        !self.prerelease.is_empty()
+    }
+
+    /// Its canonical text, with no `v` and no build metadata.
+    pub fn text(&self) -> String {
+        let core = format!("{}.{}.{}", self.major, self.minor, self.patch);
+        if self.is_prerelease() { format!("{}-{}", core, self.prerelease.join(".")) } else { core }
+    }
+
+    pub fn compare(&self, other: &Version) -> Ordering {
+        let core = self.major.cmp(&other.major).then(self.minor.cmp(&other.minor)).then(self.patch.cmp(&other.patch));
+        if core != Ordering::Equal {
+            return core;
+        }
+        match (self.is_prerelease(), other.is_prerelease()) {
+            (true, false) => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+            _ => {}
+        }
+        for (left, right) in self.prerelease.iter().zip(other.prerelease.iter()) {
+            if left != right {
+                return compare_identifiers(left, right);
+            }
+        }
+        self.prerelease.len().cmp(&other.prerelease.len())
+    }
+
+    fn has_same_core(&self, other: &Version) -> bool {
+        self.major == other.major && self.minor == other.minor && self.patch == other.patch
+    }
+}
+
+fn part(digits: &str) -> Option<u64> {
+    digits.parse::<u64>().ok().filter(|value| *value <= MAX_SAFE_INTEGER)
+}
+
+/// Numbers compare as JavaScript's do, so two beyond its exact ones can be equal.
+fn compare_identifiers(left: &str, right: &str) -> Ordering {
+    match (number(left), number(right)) {
+        (Some(a), Some(b)) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => by_code_units(left, right),
+    }
+}
+
+fn number(identifier: &str) -> Option<f64> {
+    if !identifier.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    identifier.parse::<f64>().ok()
+}
+
+/// `semver.valid(text)`: the canonical version, or nothing.
+pub fn valid(text: &str) -> Option<String> {
+    Version::parse(text).map(|version| version.text())
+}
+
+/// `semver.prerelease(text) !== null`.
+pub fn is_prerelease(text: &str) -> bool {
+    Version::parse(text).is_some_and(|version| version.is_prerelease())
+}
+
+/// `semver.compare(left, right)`; nothing where it would throw.
+pub fn compare(left: &str, right: &str) -> Option<Ordering> {
+    Some(Version::parse(left)?.compare(&Version::parse(right)?))
+}
+
+/// `semver.gt(left, right)`, but false where it would throw. Callers check validity first.
+pub fn is_above(left: &str, right: &str) -> bool {
+    compare(left, right) == Some(Ordering::Greater)
+}
+
+/// `semver.gte(left, right)`, likewise.
+pub fn is_at_least(left: &str, right: &str) -> bool {
+    matches!(compare(left, right), Some(Ordering::Greater | Ordering::Equal))
+}
+
+/// `semver.satisfies(version, range)`.
+pub fn satisfies(version: &str, range: &str) -> bool {
+    Range::parse(range).is_some_and(|range| range.test(version))
+}
+
+/// `semver.satisfies(version, range, { includePrerelease: true })`.
+pub fn satisfies_with_prereleases(version: &str, range: &str) -> bool {
+    Range::with_prereleases(range).is_some_and(|range| range.test(version))
+}
+
+/// `semver.validRange(range) !== null`.
+pub fn is_range(range: &str) -> bool {
+    Range::parse(range).is_some()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Operator {
+    Equal,
+    Above,
+    AtLeast,
+    Below,
+    AtMost,
+}
+
+impl Operator {
+    fn text(self) -> &'static str {
+        match self {
+            Operator::Equal => "",
+            Operator::Above => ">",
+            Operator::AtLeast => ">=",
+            Operator::Below => "<",
+            Operator::AtMost => "<=",
+        }
+    }
+
+    fn goes_up(self) -> bool {
+        matches!(self, Operator::Above | Operator::AtLeast)
+    }
+
+    fn goes_down(self) -> bool {
+        matches!(self, Operator::Below | Operator::AtMost)
+    }
+
+    fn is_inclusive(self) -> bool {
+        matches!(self, Operator::AtLeast | Operator::AtMost)
+    }
+
+    fn holds(self, order: Ordering) -> bool {
+        match self {
+            Operator::Equal => order == Ordering::Equal,
+            Operator::Above => order == Ordering::Greater,
+            Operator::AtLeast => order != Ordering::Less,
+            Operator::Below => order == Ordering::Less,
+            Operator::AtMost => order != Ordering::Greater,
+        }
+    }
+}
+
+/// One condition on a version; with no version, any will do.
+#[derive(Clone, Debug, PartialEq)]
+struct Comparator {
+    operator: Operator,
+    version: Option<Version>,
+}
+
+impl Comparator {
+    fn parse(text: &str) -> Option<Comparator> {
+        let found = patterns().comparator.exec(text)?;
+        let operator = match found.group_or_empty(1) {
+            ">" => Operator::Above,
+            ">=" => Operator::AtLeast,
+            "<" => Operator::Below,
+            "<=" => Operator::AtMost,
+            _ => Operator::Equal,
+        };
+        match found.group(2) {
+            None => Some(Comparator { operator, version: None }),
+            Some(version) => Some(Comparator { operator, version: Some(Version::parse(version)?) }),
+        }
+    }
+
+    fn text(&self) -> String {
+        match &self.version {
+            None => String::new(),
+            Some(version) => format!("{}{}", self.operator.text(), version.text()),
+        }
+    }
+
+    fn is_any(&self) -> bool {
+        self.version.is_none()
+    }
+
+    fn is_none(&self) -> bool {
+        self.text() == "<0.0.0-0"
+    }
+
+    fn test(&self, version: &Version) -> bool {
+        match &self.version {
+            None => true,
+            Some(own) => self.operator.holds(version.compare(own)),
+        }
+    }
+
+    fn intersects(&self, other: &Comparator) -> bool {
+        let own = match &self.version {
+            Some(own) => own,
+            None => return true,
+        };
+        // Before looking for "any" in the other: that range doesn't include a prerelease.
+        if self.operator == Operator::Equal {
+            return satisfies(&own.text(), &other.text());
+        }
+        let theirs = match &other.version {
+            Some(theirs) => theirs,
+            None => return true,
+        };
+        if other.operator == Operator::Equal {
+            return satisfies(&theirs.text(), &self.text());
+        }
+        if self.text().starts_with("<0.0.0") || other.text().starts_with("<0.0.0") {
+            return false;
+        }
+        if (self.operator.goes_up() && other.operator.goes_up()) || (self.operator.goes_down() && other.operator.goes_down()) {
+            return true;
+        }
+        let order = own.compare(theirs);
+        (own.text() == theirs.text() && self.operator.is_inclusive() && other.operator.is_inclusive())
+            || (order == Ordering::Less && self.operator.goes_up())
+            || (order == Ordering::Greater && self.operator.goes_down())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Range {
+    /// A version is in the range if it meets every condition of any of these.
+    sets: Vec<Vec<Comparator>>,
+    includes_prereleases: bool,
+}
+
+impl Range {
+    /// `new Range(text)`; nothing where it would throw.
+    pub fn parse(text: &str) -> Option<Range> {
+        Range::read(text, false)
+    }
+
+    /// `new Range(text, { includePrerelease: true })`.
+    pub fn with_prereleases(text: &str) -> Option<Range> {
+        Range::read(text, true)
+    }
+
+    fn read(text: &str, includes_prereleases: bool) -> Option<Range> {
+        let raw = patterns().space.replace_all(pattern::trim(text), |_| " ".to_string());
+        let rewriter = Rewriter { includes_prereleases };
+        let mut sets = Vec::new();
+        for part in raw.split("||") {
+            sets.push(rewriter.comparators(pattern::trim(part))?);
+        }
+        if sets.len() > 1 {
+            let first = sets[0].clone();
+            sets.retain(|set| !set[0].is_none());
+            if sets.is_empty() {
+                sets.push(first);
+            } else if let Some(any) = sets.iter().find(|set| set.len() == 1 && set[0].is_any()).cloned() {
+                sets = vec![any];
+            }
+        }
+        Some(Range { sets, includes_prereleases })
+    }
+
+    /// `semver.validRange(text)`: the range as plain comparators.
+    pub fn text(&self) -> String {
+        let sets: Vec<String> = self.sets.iter().map(|set| {
+            let texts: Vec<String> = set.iter().map(|comparator| comparator.text()).collect();
+            texts.join(" ")
+        }).collect();
+        let text = sets.join("||");
+        if text.is_empty() { "*".to_string() } else { text }
+    }
+
+    /// `range.test(version)`.
+    pub fn test(&self, version: &str) -> bool {
+        Version::parse(version).is_some_and(|version| self.includes(&version))
+    }
+
+    fn includes(&self, version: &Version) -> bool {
+        self.sets.iter().any(|set| self.set_includes(set, version))
+    }
+
+    fn set_includes(&self, set: &[Comparator], version: &Version) -> bool {
+        if !set.iter().all(|comparator| comparator.test(version)) {
+            return false;
+        }
+        if !version.is_prerelease() || self.includes_prereleases {
+            return true;
+        }
+        // A prerelease only counts next to a condition that names one of the same version.
+        set.iter().filter_map(|comparator| comparator.version.as_ref()).any(|own| own.is_prerelease() && own.has_same_core(version))
+    }
+
+    /// `semver.intersects(this, other)`.
+    pub fn intersects(&self, other: &Range) -> bool {
+        self.sets.iter().any(|own| {
+            is_satisfiable(own)
+                && other.sets.iter().any(|theirs| {
+                    is_satisfiable(theirs) && own.iter().all(|a| theirs.iter().all(|b| a.intersects(b)))
+                })
+        })
+    }
+
+    /// `semver.minVersion(this)`: the lowest version it includes.
+    pub fn lowest(&self) -> Option<Version> {
+        for text in ["0.0.0", "0.0.0-0"] {
+            let version = Version::parse(text)?;
+            if self.includes(&version) {
+                return Some(version);
+            }
+        }
+        let mut lowest: Option<Version> = None;
+        for set in &self.sets {
+            let start = match highest_start(set) {
+                Some(start) => start,
+                None => continue,
+            };
+            if lowest.as_ref().is_none_or(|known| known.compare(&start) == Ordering::Greater) {
+                lowest = Some(start);
+            }
+        }
+        lowest.filter(|version| self.includes(version))
+    }
+}
+
+/// The first version past all of the set's lower bounds.
+fn highest_start(set: &[Comparator]) -> Option<Version> {
+    let mut highest: Option<Version> = None;
+    for comparator in set {
+        let mut version = match &comparator.version {
+            Some(version) => version.clone(),
+            None => continue,
+        };
+        if comparator.operator.goes_down() {
+            continue;
+        }
+        if comparator.operator == Operator::Above {
+            if version.is_prerelease() {
+                version.prerelease.push("0".to_string());
+            } else {
+                version.patch += 1;
+            }
+        }
+        if highest.as_ref().is_none_or(|known| version.compare(known) == Ordering::Greater) {
+            highest = Some(version);
+        }
+    }
+    highest
+}
+
+/// Whether some version can meet all of them.
+fn is_satisfiable(set: &[Comparator]) -> bool {
+    for (i, one) in set.iter().enumerate() {
+        for other in &set[..i] {
+            if !one.intersects(other) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Turns what a range can say into plain comparators.
+struct Rewriter {
+    includes_prereleases: bool,
+}
+
+/// `major.minor.patch-prerelease` where any part can be `x` or missing.
+struct Partial<'t> {
+    major: &'t str,
+    minor: &'t str,
+    patch: &'t str,
+    prerelease: &'t str,
+}
+
+fn is_x(part: &str) -> bool {
+    part.is_empty() || part == "x" || part == "X" || part == "*"
+}
+
+/// The next number, as text. A number `semver` can't hold stays as it is, and is refused later.
+fn next(part: &str) -> String {
+    match part.parse::<u64>() {
+        Ok(value) if value <= MAX_SAFE_INTEGER => (value + 1).to_string(),
+        _ => part.to_string(),
+    }
+}
+
+impl Rewriter {
+    fn comparators(&self, range: &str) -> Option<Vec<Comparator>> {
+        let known = patterns();
+        let mut text = known.build.replace_all(range, |_| String::new());
+        text = known.hyphen_range.replace_first(&text, |m| self.hyphen(m));
+        text = known.comparator_trim.replace_all(&text, |m| format!("{}{}{}", m.group_or_empty(1), m.group_or_empty(2), m.group_or_empty(3)));
+        text = known.tilde_trim.replace_all(&text, |m| format!("{}~", m.group_or_empty(1)));
+        text = known.caret_trim.replace_all(&text, |m| format!("{}^", m.group_or_empty(1)));
+        let plain: Vec<String> = text.split(' ').map(|part| self.plain(part)).collect();
+        let zero = if self.includes_prereleases { &known.at_least_zero_prerelease } else { &known.at_least_zero };
+        // All of them first: one that can't be read makes the range invalid, even past a `<0.0.0-0`.
+        let mut all = Vec::new();
+        for part in known.space.split(&plain.join(" ")) {
+            all.push(Comparator::parse(&zero.replace_first(pattern::trim(&part), |_| String::new()))?);
+        }
+        let mut found: Vec<Comparator> = Vec::new();
+        for comparator in all {
+            if comparator.is_none() {
+                return Some(vec![comparator]);
+            }
+            // By its text, as `semver` does: repeating a condition changes nothing.
+            if !found.iter().any(|known| known.text() == comparator.text()) {
+                found.push(comparator);
+            }
+        }
+        if found.len() > 1 {
+            found.retain(|comparator| !comparator.is_any());
+        }
+        Some(found)
+    }
+
+    fn plain(&self, part: &str) -> String {
+        let known = patterns();
+        let mut text = known.build.replace_first(part, |_| String::new());
+        text = known.caret.replace_first(pattern::trim(&text), |m| self.caret(&partial(m, 1)));
+        text = self.each(&text, |one| known.tilde.replace_first(one, |m| self.tilde(&partial(m, 1))));
+        text = self.each(&text, |one| known.x_range.replace_first(one, |m| self.x_range(one, m.group_or_empty(1), &partial(m, 2))));
+        known.star.replace_first(pattern::trim(&text), |_| String::new())
+    }
+
+    fn each<F: Fn(&str) -> String>(&self, text: &str, rewrite: F) -> String {
+        let parts: Vec<String> = patterns().space.split(pattern::trim(text)).iter().map(|part| rewrite(part)).collect();
+        parts.join(" ")
+    }
+
+    /// The lowest prerelease, when those count.
+    fn zero(&self) -> &'static str {
+        if self.includes_prereleases { "-0" } else { "" }
+    }
+
+    fn caret(&self, p: &Partial) -> String {
+        let (major, minor, patch) = (p.major, p.minor, p.patch);
+        if is_x(major) {
+            return String::new();
+        }
+        if is_x(minor) {
+            return format!(">={}.0.0{} <{}.0.0-0", major, self.zero(), next(major));
+        }
+        let lower = if is_x(patch) {
+            format!(">={}.{}.0{}", major, minor, self.zero())
+        } else if p.prerelease.is_empty() {
+            format!(">={}.{}.{}", major, minor, patch)
+        } else {
+            format!(">={}.{}.{}-{}", major, minor, patch, p.prerelease)
+        };
+        if major != "0" {
+            return format!("{} <{}.0.0-0", lower, next(major));
+        }
+        if minor != "0" || is_x(patch) {
+            return format!("{} <0.{}.0-0", lower, next(minor));
+        }
+        format!("{} <0.0.{}-0", lower, next(patch))
+    }
+
+    fn tilde(&self, p: &Partial) -> String {
+        let (major, minor, patch) = (p.major, p.minor, p.patch);
+        if is_x(major) {
+            return String::new();
+        }
+        if is_x(minor) {
+            return format!(">={}.0.0{} <{}.0.0-0", major, self.zero(), next(major));
+        }
+        let upper = format!("<{}.{}.0-0", major, next(minor));
+        if is_x(patch) {
+            return format!(">={}.{}.0{} {}", major, minor, self.zero(), upper);
+        }
+        if p.prerelease.is_empty() {
+            return format!(">={}.{}.{} {}", major, minor, patch, upper);
+        }
+        format!(">={}.{}.{}-{} {}", major, minor, patch, p.prerelease, upper)
+    }
+
+    fn x_range(&self, whole: &str, operator: &str, p: &Partial) -> String {
+        let (major, minor, patch) = (p.major, p.minor, p.patch);
+        if (is_x(major) && !is_x(minor)) || (is_x(minor) && !patch.is_empty() && !is_x(patch)) {
+            return whole.to_string();
+        }
+        if is_x(major) {
+            return if operator == ">" || operator == "<" { "<0.0.0-0".to_string() } else { "*".to_string() };
+        }
+        if !is_x(patch) && !is_x(minor) {
+            return whole.to_string();
+        }
+        let is_minor_open = is_x(minor);
+        match operator {
+            ">" if is_minor_open => format!(">={}.0.0{}", next(major), self.zero()),
+            ">" => format!(">={}.{}.0{}", major, next(minor), self.zero()),
+            "<=" if is_minor_open => format!("<{}.0.0-0", next(major)),
+            "<=" => format!("<{}.{}.0-0", major, next(minor)),
+            "<" => format!("<{}.{}.0-0", major, if is_minor_open { "0" } else { minor }),
+            ">=" => format!(">={}.{}.0{}", major, if is_minor_open { "0" } else { minor }, self.zero()),
+            _ if is_minor_open => format!(">={}.0.0{} <{}.0.0-0", major, self.zero(), next(major)),
+            _ => format!(">={}.{}.0{} <{}.{}.0-0", major, minor, self.zero(), major, next(minor)),
+        }
+    }
+
+    /// `1.2 - 3.4.5`. The first version's text is group 1, and its parts are groups 2 to 6; the
+    /// second's are group 7 and groups 8 to 12.
+    fn hyphen(&self, found: &pattern::Match) -> String {
+        let from = partial(found, 2);
+        let to = partial(found, 8);
+        let lower = if is_x(from.major) {
+            String::new()
+        } else if is_x(from.minor) {
+            format!(">={}.0.0{}", from.major, self.zero())
+        } else if is_x(from.patch) {
+            format!(">={}.{}.0{}", from.major, from.minor, self.zero())
+        } else if !from.prerelease.is_empty() {
+            format!(">={}", found.group_or_empty(1))
+        } else {
+            format!(">={}{}", found.group_or_empty(1), self.zero())
+        };
+        let upper = if is_x(to.major) {
+            String::new()
+        } else if is_x(to.minor) {
+            format!("<{}.0.0-0", next(to.major))
+        } else if is_x(to.patch) {
+            format!("<{}.{}.0-0", to.major, next(to.minor))
+        } else if !to.prerelease.is_empty() {
+            format!("<={}.{}.{}-{}", to.major, to.minor, to.patch, to.prerelease)
+        } else if self.includes_prereleases {
+            format!("<{}.{}.{}-0", to.major, to.minor, next(to.patch))
+        } else {
+            format!("<={}", found.group_or_empty(7))
+        };
+        pattern::trim(&format!("{} {}", lower, upper)).to_string()
+    }
+}
+
+/// The parts that a match took, from group `first` on.
+fn partial<'t>(found: &pattern::Match<'t>, first: usize) -> Partial<'t> {
+    Partial {
+        major: found.group_or_empty(first),
+        minor: found.group_or_empty(first + 1),
+        patch: found.group_or_empty(first + 2),
+        prerelease: found.group_or_empty(first + 3),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn range(text: &str) -> Option<String> {
+        Range::parse(text).map(|range| range.text())
+    }
+
+    fn is(text: &str, expected: &str) {
+        assert_eq!(range(text), Some(expected.to_string()), "{}", text);
+    }
+
+    #[test]
+    fn rewrites_ranges_as_comparators() {
+        is("^1.2.3", ">=1.2.3 <2.0.0-0");
+        is("^0.2.3", ">=0.2.3 <0.3.0-0");
+        is("^0.0.3", ">=0.0.3 <0.0.4-0");
+        is("^0.0", "<0.1.0-0");
+        is("~1.2", ">=1.2.0 <1.3.0-0");
+        is("1.x || >=2.5.0 || 5.0.0 - 7.2.3", ">=1.0.0 <2.0.0-0||>=2.5.0||>=5.0.0 <=7.2.3");
+        is("1 - 2", ">=1.0.0 <3.0.0-0");
+        is("<=0.7.x", "<0.8.0-0");
+        is(">1", ">=2.0.0");
+        is("> 1.2.3 < 2", ">1.2.3 <2.0.0-0");
+        is("", "*");
+        is("1 || *", "*");
+        is(">=0.0.0", "*");
+        is("v1.2.3+build", "1.2.3");
+    }
+
+    #[test]
+    fn refuses_what_isnt_a_range() {
+        for text in ["latest", "1.2.3 foo", "file:x", "npm:a@1", "01.2.3", "9007199254740992.0.0", "<* ^"] {
+            assert_eq!(range(text), None, "{}", text);
+            assert!(!satisfies("1.2.3", text));
+        }
+    }
+
+    #[test]
+    fn a_prerelease_needs_a_condition_of_its_own_version() {
+        assert!(satisfies("1.2.3-beta.2", "^1.2.3-beta.1"));
+        assert!(!satisfies("1.2.4-beta.2", "^1.2.3-beta.1"));
+        assert!(!satisfies("2.0.0-rc.1", "*"));
+        assert!(satisfies_with_prereleases("2.0.0-rc.1", "*"));
+        assert!(!satisfies_with_prereleases("2.0.0-rc.1", "^1.0.0"));
+        assert!(!satisfies("not a version", "*"));
+    }
+
+    #[test]
+    fn finds_the_lowest_version() {
+        for (text, expected) in [(">1.2.3", "1.2.4"), (">1.2.3-a", "1.2.3-a.0"), ("^2 || ^1.5", "1.5.0"), ("<1", "0.0.0"), ("*", "0.0.0")] {
+            assert_eq!(Range::parse(text).unwrap().lowest().unwrap().text(), expected, "{}", text);
+        }
+        assert!(Range::parse(">2 <1").unwrap().lowest().is_none());
+    }
+
+    #[test]
+    fn tells_whether_ranges_meet() {
+        let meet = |a: &str, b: &str| Range::parse(a).unwrap().intersects(&Range::parse(b).unwrap());
+        assert!(meet("^1.2.0", "1.5.0"));
+        assert!(!meet("^1.2.0", "2.0.0"));
+        assert!(meet(">=1 <3", "^2"));
+        assert!(!meet("<1.0.0", ">=1.0.0"));
+        assert!(!meet("1.0.0-rc.1", "*"));
+    }
+
+    #[test]
+    fn compares_and_cleans_versions() {
+        assert_eq!(valid(" v1.2.3+a "), Some("1.2.3".to_string()));
+        assert_eq!(valid("=1.2.3"), None);
+        assert_eq!(valid("1.2"), None);
+        assert!(is_prerelease("1.0.0-0"));
+        assert!(!is_prerelease("1.0.0"));
+        assert!(is_above("1.0.0", "1.0.0-rc.1"));
+        assert!(is_at_least("1.0.0", "1.0.0"));
+        assert!(!is_at_least("x", "1.0.0"));
+    }
+}

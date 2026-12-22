@@ -1,0 +1,731 @@
+//! YAML's first step: a text cut into tokens. It follows the lexer of the original's `yaml` package
+//! (2.9) state by state, because what counts as a value, a comment or an error decides which
+//! dependencies get checked. Every position is in bytes.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    ByteOrderMark,
+    /// A document starts with the next token. It has no text.
+    DocumentMode,
+    /// A flow collection was cut short. It has no text.
+    FlowErrorEnd,
+    DocumentStart,
+    DocumentEnd,
+    Newline,
+    SeqItem,
+    ExplicitKey,
+    MapValue,
+    FlowMapStart,
+    FlowMapEnd,
+    FlowSeqStart,
+    FlowSeqEnd,
+    Comma,
+    Space,
+    Comment,
+    Directive,
+    Alias,
+    Anchor,
+    Tag,
+    SingleQuoted,
+    DoubleQuoted,
+    BlockScalarHeader,
+    /// Plain text, or a block scalar's lines.
+    Scalar,
+    // What tokens build; the lexer doesn't give these.
+    BlockScalar,
+    BlockMap,
+    BlockSeq,
+    FlowCollection,
+    Document,
+    Error,
+}
+
+impl Kind {
+    /// What messages call it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::ByteOrderMark => "byte-order-mark",
+            Kind::DocumentMode => "doc-mode",
+            Kind::FlowErrorEnd => "flow-error-end",
+            Kind::DocumentStart => "doc-start",
+            Kind::DocumentEnd => "doc-end",
+            Kind::Newline => "newline",
+            Kind::SeqItem => "seq-item-ind",
+            Kind::ExplicitKey => "explicit-key-ind",
+            Kind::MapValue => "map-value-ind",
+            Kind::FlowMapStart => "flow-map-start",
+            Kind::FlowMapEnd => "flow-map-end",
+            Kind::FlowSeqStart => "flow-seq-start",
+            Kind::FlowSeqEnd => "flow-seq-end",
+            Kind::Comma => "comma",
+            Kind::Space => "space",
+            Kind::Comment => "comment",
+            Kind::Directive => "directive-line",
+            Kind::Alias => "alias",
+            Kind::Anchor => "anchor",
+            Kind::Tag => "tag",
+            Kind::SingleQuoted => "single-quoted-scalar",
+            Kind::DoubleQuoted => "double-quoted-scalar",
+            Kind::BlockScalarHeader => "block-scalar-header",
+            Kind::Scalar => "scalar",
+            Kind::BlockScalar => "block-scalar",
+            Kind::BlockMap => "block-map",
+            Kind::BlockSeq => "block-seq",
+            Kind::FlowCollection => "flow-collection",
+            Kind::Document => "document",
+            Kind::Error => "error",
+        }
+    }
+}
+
+/// The tokens of `text`, in order; their texts add up to it.
+pub fn tokens(text: &str) -> Vec<(Kind, &str)> {
+    let mut lexer = Lexer {
+        text,
+        bytes: text.as_bytes(),
+        at: 0,
+        line_end: None,
+        block_scalar_indent: None,
+        keeps_trailing_lines: false,
+        after_flow_key: false,
+        flow_level: 0,
+        indent_next: 0,
+        indent_value: 0,
+        out: Vec::new(),
+    };
+    let mut state = State::Stream;
+    while lexer.at < lexer.bytes.len() {
+        state = match state {
+            State::Stream => lexer.stream(),
+            State::BlockStart => lexer.block_start(),
+            State::Document => lexer.document(),
+            State::Flow => lexer.flow_collection(),
+        };
+    }
+    lexer.out
+}
+
+enum State {
+    Stream,
+    BlockStart,
+    Document,
+    Flow,
+}
+
+struct Lexer<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    at: usize,
+    /// Where the current line ends, kept so that a long line isn't searched again and again.
+    line_end: Option<usize>,
+    /// The indent a block scalar's header states, less one.
+    block_scalar_indent: Option<usize>,
+    keeps_trailing_lines: bool,
+    /// Whether a `:` right here ends a key, in a flow collection.
+    after_flow_key: bool,
+    flow_level: usize,
+    /// How far the next lines have to be indented to go on with the current value.
+    indent_next: usize,
+    indent_value: usize,
+    out: Vec<(Kind, &'a str)>,
+}
+
+fn is_blank(byte: Option<u8>) -> bool {
+    matches!(byte, None | Some(b' ' | b'\n' | b'\r' | b'\t'))
+}
+
+fn is_flow_indicator(byte: Option<u8>) -> bool {
+    matches!(byte, Some(b',' | b'[' | b']' | b'{' | b'}'))
+}
+
+fn ends_anchor(byte: Option<u8>) -> bool {
+    is_blank(byte) || is_flow_indicator(byte)
+}
+
+fn is_tag_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'-' | b'#' | b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+        )
+}
+
+fn kind_of(text: &str) -> Kind {
+    match text {
+        "\u{feff}" => return Kind::ByteOrderMark,
+        "---" => return Kind::DocumentStart,
+        "..." => return Kind::DocumentEnd,
+        "\n" | "\r\n" => return Kind::Newline,
+        "-" => return Kind::SeqItem,
+        "?" => return Kind::ExplicitKey,
+        ":" => return Kind::MapValue,
+        "{" => return Kind::FlowMapStart,
+        "}" => return Kind::FlowMapEnd,
+        "[" => return Kind::FlowSeqStart,
+        "]" => return Kind::FlowSeqEnd,
+        "," => return Kind::Comma,
+        _ => {}
+    }
+    match text.as_bytes()[0] {
+        b' ' | b'\t' => Kind::Space,
+        b'#' => Kind::Comment,
+        b'%' => Kind::Directive,
+        b'*' => Kind::Alias,
+        b'&' => Kind::Anchor,
+        b'!' => Kind::Tag,
+        b'\'' => Kind::SingleQuoted,
+        b'"' => Kind::DoubleQuoted,
+        b'|' | b'>' => Kind::BlockScalarHeader,
+        // The lexer cuts nothing else; if it did, the document would be refused.
+        _ => Kind::Error,
+    }
+}
+
+impl<'a> Lexer<'a> {
+    fn byte(&self, at: usize) -> Option<u8> {
+        self.bytes.get(at).copied()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.byte(self.at)
+    }
+
+    fn find(&self, wanted: u8, from: usize, to: usize) -> Option<usize> {
+        if from >= to {
+            return None;
+        }
+        self.bytes[from..to].iter().position(|b| *b == wanted).map(|found| from + found)
+    }
+
+    /// The end of the current line, without its line end.
+    fn end_of_line(&mut self) -> usize {
+        let end = match self.line_end {
+            Some(end) if end >= self.at => end,
+            _ => self.find(b'\n', self.at, self.bytes.len()).unwrap_or(self.bytes.len()),
+        };
+        self.line_end = Some(end);
+        if end < self.bytes.len() && end > self.at && self.bytes[end - 1] == b'\r' { end - 1 } else { end }
+    }
+
+    /// The byte here, unless the line has ended.
+    fn peek_in_line(&mut self) -> Option<u8> {
+        if self.at < self.end_of_line() { self.peek() } else { None }
+    }
+
+    fn push_to(&mut self, end: usize) {
+        let end = end.min(self.bytes.len());
+        if end > self.at {
+            let text = &self.text[self.at..end];
+            self.out.push((kind_of(text), text));
+            self.at = end;
+        }
+    }
+
+    /// A value's text up to `end`, which can be empty.
+    fn push_scalar(&mut self, end: usize) {
+        let end = end.min(self.bytes.len()).max(self.at);
+        self.out.push((Kind::Scalar, &self.text[self.at..end]));
+        self.at = end;
+    }
+
+    fn push_rest_of_line(&mut self) {
+        let end = self.end_of_line();
+        self.push_to(end);
+    }
+
+    /// Whether there was one.
+    fn push_newline(&mut self) -> bool {
+        let length = match (self.peek(), self.byte(self.at + 1)) {
+            (Some(b'\n'), _) => 1,
+            (Some(b'\r'), Some(b'\n')) => 2,
+            _ => return false,
+        };
+        self.push_to(self.at + length);
+        true
+    }
+
+    /// How many there were.
+    fn push_spaces(&mut self, with_tabs: bool) -> usize {
+        let mut end = self.at;
+        while self.byte(end) == Some(b' ') || (with_tabs && self.byte(end) == Some(b'\t')) {
+            end += 1;
+        }
+        let count = end - self.at;
+        self.push_to(end);
+        count
+    }
+
+    fn push_anchor(&mut self) {
+        let mut end = self.at;
+        while !ends_anchor(self.byte(end)) {
+            end += 1;
+        }
+        self.push_to(end);
+    }
+
+    fn push_tag(&mut self) {
+        let mut end = self.at + 1;
+        if self.byte(end) == Some(b'<') {
+            end += 1;
+            while !is_blank(self.byte(end)) && self.byte(end) != Some(b'>') {
+                end += 1;
+            }
+            if self.byte(end) == Some(b'>') {
+                end += 1;
+            }
+            self.push_to(end);
+            return;
+        }
+        while let Some(byte) = self.byte(end) {
+            let is_hex = |at: usize| matches!(self.byte(at), Some(b) if b.is_ascii_hexdigit());
+            if is_tag_byte(byte) {
+                end += 1;
+            } else if byte == b'%' && is_hex(end + 1) && is_hex(end + 2) {
+                end += 3;
+            } else {
+                break;
+            }
+        }
+        self.push_to(end);
+    }
+
+    /// Anchors, tags and `-`, `?` and `:` before a value.
+    fn push_indicators(&mut self) {
+        loop {
+            match self.peek() {
+                Some(b'!') => self.push_tag(),
+                Some(b'&') => self.push_anchor(),
+                Some(b'-' | b'?' | b':') => {
+                    let is_in_flow = self.flow_level > 0;
+                    let next = self.byte(self.at + 1);
+                    if !is_blank(next) && !(is_in_flow && is_flow_indicator(next)) {
+                        return;
+                    }
+                    if is_in_flow {
+                        self.after_flow_key = false;
+                    } else {
+                        self.indent_next = self.indent_value + 1;
+                    }
+                    self.push_to(self.at + 1);
+                }
+                _ => return,
+            }
+            self.push_spaces(true);
+        }
+    }
+
+    // ---- States ----
+
+    fn stream(&mut self) -> State {
+        if self.text[self.at..].starts_with('\u{feff}') {
+            self.push_to(self.at + '\u{feff}'.len_utf8());
+        }
+        if self.peek() == Some(b'%') {
+            self.push_directive();
+            return State::Stream;
+        }
+        let mut end = self.at;
+        while matches!(self.byte(end), Some(b' ' | b'\t')) {
+            end += 1;
+        }
+        let has_nothing = match self.byte(end) {
+            None | Some(b'#' | b'\n') => true,
+            Some(b'\r') => self.byte(end + 1) == Some(b'\n'),
+            _ => false,
+        };
+        if has_nothing {
+            self.push_spaces(true);
+            self.push_rest_of_line();
+            self.push_newline();
+            return State::Stream;
+        }
+        self.out.push((Kind::DocumentMode, ""));
+        self.line_start()
+    }
+
+    fn push_directive(&mut self) {
+        let line_end = self.end_of_line();
+        let is_space = |byte: u8| byte == b' ' || byte == b'\t';
+        let mut end = line_end;
+        for at in self.at + 1..line_end {
+            if self.bytes[at] == b'#' && is_space(self.bytes[at - 1]) {
+                end = at - 1;
+                break;
+            }
+        }
+        while is_space(self.bytes[end - 1]) {
+            end -= 1;
+        }
+        self.push_to(end);
+        self.push_spaces(true);
+        self.push_to(line_end);
+    }
+
+    fn line_start(&mut self) -> State {
+        let rest = &self.bytes[self.at..];
+        let is_marker = rest.starts_with(b"---") || rest.starts_with(b"...");
+        if is_marker && is_blank(self.byte(self.at + 3)) {
+            let starts = self.peek() == Some(b'-');
+            self.push_to(self.at + 3);
+            self.indent_value = 0;
+            self.indent_next = 0;
+            return if starts { State::Document } else { State::Stream };
+        }
+        self.indent_value = self.push_spaces(false);
+        if self.indent_next > self.indent_value && !is_blank(self.byte(self.at + 1)) {
+            self.indent_next = self.indent_value;
+        }
+        self.block_start()
+    }
+
+    fn block_start(&mut self) -> State {
+        if matches!(self.peek(), Some(b'-' | b'?' | b':')) && is_blank(self.byte(self.at + 1)) {
+            self.push_to(self.at + 1);
+            let spaces = self.push_spaces(true);
+            self.indent_next = self.indent_value + 1;
+            self.indent_value += 1 + spaces;
+            return State::BlockStart;
+        }
+        State::Document
+    }
+
+    fn document(&mut self) -> State {
+        self.push_spaces(true);
+        self.push_indicators();
+        match self.peek_in_line() {
+            None | Some(b'#') => {
+                self.push_rest_of_line();
+                self.push_newline();
+                self.line_start()
+            }
+            Some(b'{' | b'[') => {
+                self.push_to(self.at + 1);
+                self.after_flow_key = false;
+                self.flow_level = 1;
+                State::Flow
+            }
+            // An error, which the next step reports.
+            Some(b'}' | b']') => {
+                self.push_to(self.at + 1);
+                State::Document
+            }
+            Some(b'*') => {
+                self.push_anchor();
+                State::Document
+            }
+            Some(b'"' | b'\'') => self.quoted_scalar(),
+            Some(b'|' | b'>') => {
+                self.push_block_scalar_header();
+                self.push_spaces(true);
+                self.push_rest_of_line();
+                self.push_newline();
+                self.block_scalar()
+            }
+            _ => self.plain_scalar(),
+        }
+    }
+
+    fn flow_collection(&mut self) -> State {
+        let mut indent: Option<usize> = None;
+        loop {
+            let had_newline = self.push_newline();
+            let mut spaces = 0;
+            if had_newline {
+                spaces = self.push_spaces(false);
+                self.indent_value = spaces;
+                indent = Some(spaces);
+            }
+            spaces += self.push_spaces(true);
+            if !had_newline && spaces == 0 {
+                break;
+            }
+        }
+        let first = self.peek_in_line();
+        let rest = &self.bytes[self.at..];
+        let is_marker = (rest.starts_with(b"---") || rest.starts_with(b"...")) && is_blank(self.byte(self.at + 3));
+        let is_cut = match indent {
+            Some(indent) => (indent < self.indent_next && first != Some(b'#')) || (indent == 0 && is_marker),
+            None => false,
+        };
+        if is_cut {
+            // A last ] or } as far left as the line that opened the collection is let through.
+            let closes = matches!(first, Some(b']' | b'}')) && self.flow_level == 1 && indent.map(|i| i + 1) == Some(self.indent_next);
+            if !closes {
+                self.flow_level = 0;
+                self.out.push((Kind::FlowErrorEnd, ""));
+                return self.line_start();
+            }
+        }
+        while self.peek_in_line() == Some(b',') {
+            self.push_to(self.at + 1);
+            self.push_spaces(true);
+            self.after_flow_key = false;
+        }
+        self.push_indicators();
+        match self.peek_in_line() {
+            None => State::Flow,
+            Some(b'#') => {
+                self.push_rest_of_line();
+                State::Flow
+            }
+            Some(b'{' | b'[') => {
+                self.push_to(self.at + 1);
+                self.after_flow_key = false;
+                self.flow_level += 1;
+                State::Flow
+            }
+            Some(b'}' | b']') => {
+                self.push_to(self.at + 1);
+                self.after_flow_key = true;
+                self.flow_level -= 1;
+                if self.flow_level > 0 { State::Flow } else { State::Document }
+            }
+            Some(b'*') => {
+                self.push_anchor();
+                State::Flow
+            }
+            Some(b'"' | b'\'') => {
+                self.after_flow_key = true;
+                self.quoted_scalar()
+            }
+            Some(b':') if self.after_flow_key || is_blank(self.byte(self.at + 1)) || self.byte(self.at + 1) == Some(b',') => {
+                self.after_flow_key = false;
+                self.push_to(self.at + 1);
+                self.push_spaces(true);
+                State::Flow
+            }
+            _ => {
+                self.after_flow_key = false;
+                self.plain_scalar()
+            }
+        }
+    }
+
+    // ---- Scalars ----
+
+    /// Where a value goes on in the line that starts at `start`; nothing if it has ended.
+    fn continued(&self, start: usize) -> Option<usize> {
+        if self.indent_next > 0 {
+            let mut at = start;
+            while self.byte(at) == Some(b' ') {
+                at += 1;
+            }
+            if self.byte(at) == Some(b'\r') && self.byte(at + 1) == Some(b'\n') {
+                return Some(at + 1);
+            }
+            let goes_on = self.byte(at) == Some(b'\n') || at - start >= self.indent_next;
+            return if goes_on { Some(at) } else { None };
+        }
+        let rest = &self.bytes[start.min(self.bytes.len())..];
+        let is_marker = rest.starts_with(b"---") || rest.starts_with(b"...");
+        if is_marker && is_blank(self.byte(start + 3)) { None } else { Some(start) }
+    }
+
+    fn quoted_scalar(&mut self) -> State {
+        let quote = self.bytes[self.at];
+        let length = self.bytes.len();
+        let mut close = self.find(quote, self.at + 1, length);
+        while let Some(at) = close {
+            if quote == b'\'' {
+                if self.byte(at + 1) != Some(b'\'') {
+                    break;
+                }
+                close = self.find(quote, at + 2, length);
+            } else {
+                let backslashes = self.bytes[..at].iter().rev().take_while(|b| **b == b'\\').count();
+                if backslashes % 2 == 0 {
+                    break;
+                }
+                close = self.find(quote, at + 1, length);
+            }
+        }
+        let mut end = match close {
+            Some(at) => at + 1,
+            None => length,
+        };
+        if let Some(at) = close {
+            let mut newline = self.find(b'\n', self.at, at);
+            while let Some(found) = newline {
+                match self.continued(found + 1) {
+                    Some(next) => newline = self.find(b'\n', next, at),
+                    None => {
+                        // An error: a line inside the quotes isn't indented enough.
+                        end = if self.bytes[found - 1] == b'\r' { found - 1 } else { found };
+                        break;
+                    }
+                }
+            }
+        }
+        self.push_to(end);
+        if self.flow_level > 0 { State::Flow } else { State::Document }
+    }
+
+    fn push_block_scalar_header(&mut self) {
+        self.block_scalar_indent = None;
+        self.keeps_trailing_lines = false;
+        let mut at = self.at + 1;
+        loop {
+            match self.byte(at) {
+                Some(b'+') => self.keeps_trailing_lines = true,
+                Some(digit @ b'1'..=b'9') => self.block_scalar_indent = Some((digit - b'1') as usize),
+                Some(b'-') => {}
+                _ => break,
+            }
+            at += 1;
+        }
+        let mut end = self.at;
+        while !is_blank(self.byte(end)) && self.byte(end) != Some(b'#') {
+            end += 1;
+        }
+        self.push_to(end);
+    }
+
+    fn block_scalar(&mut self) -> State {
+        // Where the scalar ends, just past its last line end.
+        let mut end = self.at;
+        let mut indent = 0;
+        let mut at = self.at;
+        loop {
+            match self.byte(at) {
+                Some(b' ') => indent += 1,
+                Some(b'\n') => {
+                    end = at + 1;
+                    indent = 0;
+                }
+                Some(b'\r') if self.byte(at + 1) == Some(b'\n') => {}
+                _ => break,
+            }
+            at += 1;
+        }
+        let length = self.bytes.len();
+        if indent >= self.indent_next {
+            self.indent_next = match self.block_scalar_indent {
+                None => indent,
+                Some(stated) => stated + self.indent_next.max(1),
+            };
+            while let Some(next) = self.continued(end) {
+                match self.find(b'\n', next, length) {
+                    Some(found) => end = found + 1,
+                    None => {
+                        end = length + 1;
+                        break;
+                    }
+                }
+            }
+        }
+        // Tabs that aren't indented enough are an error; they're left in the value to be noticed.
+        let mut after = end;
+        while self.byte(after) == Some(b' ') {
+            after += 1;
+        }
+        if self.byte(after) == Some(b'\t') {
+            while matches!(self.byte(after), Some(b'\t' | b' ' | b'\r' | b'\n')) {
+                after += 1;
+            }
+            end = after;
+        } else if !self.keeps_trailing_lines {
+            end = self.without_blank_lines(end, indent);
+        }
+        self.push_scalar(end);
+        self.line_start()
+    }
+
+    /// `end` moved back over the last lines that hold no more than the scalar's indent.
+    fn without_blank_lines(&self, end: usize, indent: usize) -> usize {
+        let mut end = end;
+        loop {
+            // The line before the one that ends at `end`: its last character.
+            if end < 2 {
+                return end;
+            }
+            let mut at = end - 2;
+            if self.byte(at) == Some(b'\r') {
+                if at == 0 {
+                    return end;
+                }
+                at -= 1;
+            }
+            let last = at;
+            while self.byte(at) == Some(b' ') && at > 0 {
+                at -= 1;
+            }
+            if self.byte(at) == Some(b'\n') && at >= self.at && at + 1 + indent > last {
+                end = at + 1;
+            } else {
+                return end;
+            }
+        }
+    }
+
+    fn plain_scalar(&mut self) -> State {
+        let is_in_flow = self.flow_level > 0;
+        let mut end = self.at;
+        let mut at = self.at;
+        while let Some(byte) = self.byte(at) {
+            if byte == b':' {
+                let next = self.byte(at + 1);
+                if is_blank(next) || (is_in_flow && is_flow_indicator(next)) {
+                    break;
+                }
+                end = at + 1;
+            } else if is_blank(Some(byte)) {
+                let mut is_newline = byte == b'\n';
+                if byte == b'\r' {
+                    if self.byte(at + 1) == Some(b'\n') {
+                        at += 1;
+                        is_newline = true;
+                    } else {
+                        end = at + 1;
+                    }
+                }
+                let next = self.byte(at + 1);
+                if next == Some(b'#') || (is_in_flow && is_flow_indicator(next)) {
+                    break;
+                }
+                if is_newline {
+                    match self.continued(at + 1) {
+                        // Up to the space before a possible comment.
+                        Some(next) => at = at.max(next.saturating_sub(2)),
+                        None => break,
+                    }
+                }
+            } else {
+                if is_in_flow && is_flow_indicator(Some(byte)) {
+                    break;
+                }
+                end = at + 1;
+            }
+            at += 1;
+        }
+        self.push_scalar(end);
+        if is_in_flow { State::Flow } else { State::Document }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(text: &str) -> Vec<&'static str> {
+        tokens(text).iter().map(|(kind, _)| kind.name()).collect()
+    }
+
+    #[test]
+    fn cuts_a_step_into_tokens() {
+        let found = tokens("- uses: a/b@1 # v1\n");
+        let texts: Vec<&str> = found.iter().map(|(_, text)| *text).collect();
+        assert_eq!(texts, ["", "-", " ", "uses", ":", " ", "a/b@1", " ", "# v1", "\n"]);
+        assert_eq!(
+            kinds("- uses: a # v1\n"),
+            ["doc-mode", "seq-item-ind", "space", "scalar", "map-value-ind", "space", "scalar", "space", "comment", "newline"]
+        );
+    }
+
+    #[test]
+    fn its_tokens_add_up_to_the_text() {
+        for text in ["a: |\n  x\n\n  y\n \nb: 'c\n  d'\n", "[a, {b: c}, \"d\"]", "%TAG ! x # y\n--- !a &b c\n...\n", "a: >2-\n    x\n\ty", "\u{feff}é: ü\r\n- x\r\n"] {
+            let joined: String = tokens(text).iter().map(|(_, text)| *text).collect();
+            assert_eq!(joined, text);
+        }
+    }
+}

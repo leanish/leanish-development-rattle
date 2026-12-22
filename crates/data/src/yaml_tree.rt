@@ -1,0 +1,837 @@
+//! YAML's second step: tokens built into a tree of collections and values, each still with the
+//! spaces, comments and line ends around it. It follows the parser of the original's `yaml`
+//! package (2.9), misplaced tokens included: they stay in the tree, and the next step reports them.
+
+use crate::failure::{fail, Outcome};
+use crate::yaml_tokens::{tokens, Kind};
+
+/// Deeper than any workflow. Building nodes and dropping a tree recurse.
+const DEPTH_LIMIT: usize = 200;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Token<'a> {
+    pub kind: Kind,
+    pub offset: usize,
+    pub indent: usize,
+    pub text: &'a str,
+}
+
+/// An item of a collection, or a pair: what comes before it, its key, what comes between, its value.
+#[derive(Default)]
+pub struct Item<'a> {
+    pub start: Vec<Token<'a>>,
+    pub is_explicit: bool,
+    pub key: Option<Box<Tree<'a>>>,
+    pub separator: Option<Vec<Token<'a>>>,
+    pub value: Option<Box<Tree<'a>>>,
+}
+
+pub struct Tree<'a> {
+    pub offset: usize,
+    pub indent: usize,
+    pub shape: Shape<'a>,
+}
+
+pub enum Shape<'a> {
+    /// An alias, or a plain or quoted scalar, with what follows it on its line.
+    Flow { kind: Kind, text: &'a str, end: Option<Vec<Token<'a>>> },
+    BlockScalar { header: Vec<Token<'a>>, text: &'a str },
+    Map(Vec<Item<'a>>),
+    Seq(Vec<Item<'a>>),
+    FlowCollection { open: Token<'a>, items: Vec<Item<'a>>, end: Vec<Token<'a>> },
+    Document { start: Vec<Token<'a>>, value: Option<Box<Tree<'a>>>, end: Vec<Token<'a>> },
+    DocumentEnd { text: &'a str, end: Vec<Token<'a>> },
+    Error { message: String, text: &'a str },
+    /// A token outside any document.
+    Loose(Token<'a>),
+}
+
+impl<'a> Tree<'a> {
+    pub fn kind(&self) -> Kind {
+        match &self.shape {
+            Shape::Flow { kind, .. } => *kind,
+            Shape::BlockScalar { .. } => Kind::BlockScalar,
+            Shape::Map(_) => Kind::BlockMap,
+            Shape::Seq(_) => Kind::BlockSeq,
+            Shape::FlowCollection { .. } => Kind::FlowCollection,
+            Shape::Document { .. } => Kind::Document,
+            Shape::DocumentEnd { .. } => Kind::DocumentEnd,
+            Shape::Error { .. } => Kind::Error,
+            Shape::Loose(token) => token.kind,
+        }
+    }
+
+    /// An alias, a scalar on its line, or a flow collection.
+    fn is_flow(&self) -> bool {
+        matches!(self.shape, Shape::Flow { .. } | Shape::FlowCollection { .. })
+    }
+
+    /// What follows it on its line, if anything can and does.
+    fn end(&mut self) -> Option<&mut Vec<Token<'a>>> {
+        match &mut self.shape {
+            Shape::Flow { end, .. } => end.as_mut(),
+            Shape::FlowCollection { end, .. } => Some(end),
+            _ => None,
+        }
+    }
+}
+
+/// The documents of `text`, and what's around them, in order.
+pub fn trees(text: &str) -> Outcome<Vec<Tree<'_>>> {
+    let mut parser = Parser {
+        is_at_new_line: true,
+        indent: 0,
+        offset: 0,
+        is_on_key_line: false,
+        stack: Vec::new(),
+        text: "",
+        kind: Kind::DocumentMode,
+        out: Vec::new(),
+    };
+    for (kind, token) in tokens(text) {
+        parser.next(kind, token);
+        if parser.stack.len() > DEPTH_LIMIT {
+            return fail(format!("nested deeper than {}", DEPTH_LIMIT));
+        }
+    }
+    while !parser.stack.is_empty() {
+        parser.pop();
+    }
+    Ok(parser.out)
+}
+
+struct Parser<'a> {
+    /// Whether spaces and `-` still count as indentation.
+    is_at_new_line: bool,
+    indent: usize,
+    offset: usize,
+    /// Whether this line has a block map's key.
+    is_on_key_line: bool,
+    /// What's being built, the innermost last. Each joins its parent when it's finished.
+    stack: Vec<Tree<'a>>,
+    text: &'a str,
+    kind: Kind,
+    out: Vec<Tree<'a>>,
+}
+
+fn has(tokens: &[Token], kind: Kind) -> bool {
+    tokens.iter().any(|token| token.kind == kind)
+}
+
+fn is_filler(kind: Kind) -> bool {
+    matches!(kind, Kind::Space | Kind::Comment | Kind::Newline)
+}
+
+/// Takes what belongs to the first key of a new map (an anchor, a tag) from what came before it.
+fn take_key_start<'a>(before: &mut Vec<Token<'a>>) -> Vec<Token<'a>> {
+    let is_boundary = |kind: Kind| {
+        matches!(kind, Kind::DocumentStart | Kind::ExplicitKey | Kind::MapValue | Kind::SeqItem | Kind::Newline)
+    };
+    let mut from = match before.iter().rposition(|token| is_boundary(token.kind)) {
+        Some(at) => at + 1,
+        None => 0,
+    };
+    while from < before.len() && before[from].kind == Kind::Space {
+        from += 1;
+    }
+    before.split_off(from)
+}
+
+/// In `[a, b]`, a value without `:` was read as a key; makes it a value.
+fn settle_flow_seq_items(open: &Token, items: &mut Vec<Item>) {
+    if open.kind != Kind::FlowSeqStart {
+        return;
+    }
+    for item in items {
+        let is_plain_value = match &item.separator {
+            Some(separator) => item.value.is_none() && !has(&item.start, Kind::ExplicitKey) && !has(separator, Kind::MapValue),
+            None => false,
+        };
+        if !is_plain_value {
+            continue;
+        }
+        let mut separator = item.separator.take().unwrap_or_default();
+        item.value = item.key.take();
+        match item.value.as_mut().map(|value| &mut value.shape) {
+            Some(Shape::Flow { end, .. }) => end.get_or_insert_with(Vec::new).append(&mut separator),
+            Some(Shape::FlowCollection { end, .. }) => end.append(&mut separator),
+            _ => item.start.append(&mut separator),
+        }
+    }
+}
+
+fn item_starting(start: Vec<Token<'_>>) -> Item<'_> {
+    Item { start, ..Item::default() }
+}
+
+fn item_with_key<'a>(start: Vec<Token<'a>>, key: Option<Tree<'a>>, separator: Vec<Token<'a>>) -> Item<'a> {
+    Item { start, key: key.map(Box::new), separator: Some(separator), ..Item::default() }
+}
+
+impl<'a> Parser<'a> {
+    fn next(&mut self, kind: Kind, text: &'a str) {
+        self.kind = kind;
+        self.text = text;
+        if kind == Kind::Scalar {
+            self.is_at_new_line = false;
+            self.step();
+            self.offset += text.len();
+            return;
+        }
+        if kind == Kind::Error {
+            self.out.push(self.error(format!("Not a YAML token: {}", text)));
+            self.offset += text.len();
+            return;
+        }
+        self.step();
+        match kind {
+            Kind::Newline => {
+                self.is_at_new_line = true;
+                self.indent = 0;
+            }
+            Kind::Space => {
+                if self.is_at_new_line && text.starts_with(' ') {
+                    self.indent += text.len();
+                }
+            }
+            Kind::ExplicitKey | Kind::MapValue | Kind::SeqItem => {
+                if self.is_at_new_line {
+                    self.indent += text.len();
+                }
+            }
+            Kind::DocumentMode | Kind::FlowErrorEnd => return,
+            _ => self.is_at_new_line = false,
+        }
+        self.offset += text.len();
+    }
+
+    fn token(&self) -> Token<'a> {
+        Token { kind: self.kind, offset: self.offset, indent: self.indent, text: self.text }
+    }
+
+    fn tree(&self, shape: Shape<'a>) -> Tree<'a> {
+        Tree { offset: self.offset, indent: self.indent, shape }
+    }
+
+    fn error(&self, message: String) -> Tree<'a> {
+        self.tree(Shape::Error { message, text: self.text })
+    }
+
+    fn map_of(&self, item: Item<'a>) -> Tree<'a> {
+        self.tree(Shape::Map(vec![item]))
+    }
+
+    fn scalar_here(&self) -> Tree<'a> {
+        self.tree(Shape::Flow { kind: self.kind, text: self.text, end: None })
+    }
+
+    fn step(&mut self) {
+        let top = match self.stack.last() {
+            Some(top) => top.kind(),
+            None if self.kind == Kind::DocumentEnd => Kind::Document,
+            None => return self.stream(),
+        };
+        if self.kind == Kind::DocumentEnd && top != Kind::DocumentEnd {
+            while !self.stack.is_empty() {
+                self.pop();
+            }
+            let end = self.tree(Shape::DocumentEnd { text: self.text, end: Vec::new() });
+            self.stack.push(end);
+            return;
+        }
+        match top {
+            Kind::Document => self.document(),
+            Kind::BlockScalar => self.block_scalar(),
+            Kind::BlockMap => self.block_map(),
+            Kind::BlockSeq => self.block_seq(),
+            Kind::FlowCollection => self.flow_collection(),
+            Kind::DocumentEnd => self.document_end(),
+            _ => self.scalar(),
+        }
+    }
+
+    fn pop_and_step(&mut self) {
+        self.pop();
+        self.step();
+    }
+
+    /// The innermost thing being built is finished.
+    fn pop(&mut self) {
+        if let Some(finished) = self.stack.pop() {
+            self.attach(finished);
+        }
+    }
+
+    fn attach(&mut self, mut token: Tree<'a>) {
+        let top = match self.stack.last_mut() {
+            Some(top) => top,
+            None => {
+                self.out.push(token);
+                return;
+            }
+        };
+        let is_in_document = matches!(top.shape, Shape::Document { .. });
+        match &mut token.shape {
+            // Its indent is its parent's, not its header's.
+            Shape::BlockScalar { .. } => token.indent = if is_in_document { 0 } else { top.indent },
+            Shape::FlowCollection { open, items, .. } => {
+                settle_flow_seq_items(open, items);
+                if is_in_document {
+                    token.indent = 0;
+                }
+            }
+            _ => {}
+        }
+        match &mut top.shape {
+            Shape::Document { value, end, .. } => {
+                if let Some(start) = take_trailing_start(&mut token) {
+                    *end = start;
+                }
+                *value = Some(Box::new(token));
+            }
+            Shape::Map(items) => {
+                let last = items.last_mut().expect("a block map has items");
+                if last.value.is_some() {
+                    items.push(item_with_key(Vec::new(), Some(token), Vec::new()));
+                    self.is_on_key_line = true;
+                } else if last.separator.is_some() {
+                    let start = take_trailing_start(&mut token);
+                    last.value = Some(Box::new(token));
+                    if let Some(start) = start {
+                        items.push(item_starting(start));
+                    }
+                } else {
+                    last.key = Some(Box::new(token));
+                    last.separator = Some(Vec::new());
+                    self.is_on_key_line = !last.is_explicit;
+                }
+            }
+            Shape::Seq(items) => {
+                let start = take_trailing_start(&mut token);
+                let last = items.last_mut().expect("a block sequence has items");
+                if last.value.is_some() {
+                    items.push(Item { value: Some(Box::new(token)), ..Item::default() });
+                } else {
+                    last.value = Some(Box::new(token));
+                }
+                if let Some(start) = start {
+                    items.push(item_starting(start));
+                }
+            }
+            Shape::FlowCollection { items, .. } => match items.last_mut() {
+                Some(last) if last.value.is_none() => {
+                    if last.separator.is_some() {
+                        last.value = Some(Box::new(token));
+                    } else {
+                        last.key = Some(Box::new(token));
+                        last.separator = Some(Vec::new());
+                    }
+                }
+                _ => items.push(item_with_key(Vec::new(), Some(token), Vec::new())),
+            },
+            _ => {
+                self.pop();
+                self.attach(token);
+            }
+        }
+    }
+
+    // ---- One step for each thing that can be innermost ----
+
+    fn stream(&mut self) {
+        match self.kind {
+            Kind::Directive | Kind::ByteOrderMark | Kind::Space | Kind::Comment | Kind::Newline => {
+                let loose = self.tree(Shape::Loose(self.token()));
+                self.out.push(loose);
+            }
+            Kind::DocumentMode | Kind::DocumentStart => {
+                let start = if self.kind == Kind::DocumentStart { vec![self.token()] } else { Vec::new() };
+                let document = self.tree(Shape::Document { start, value: None, end: Vec::new() });
+                self.stack.push(document);
+            }
+            _ => {
+                let error = self.error(format!("Unexpected {} token in YAML stream", self.kind.name()));
+                self.out.push(error);
+            }
+        }
+    }
+
+    fn document(&mut self) {
+        let token = self.token();
+        let (start, has_value) = match self.stack.last_mut().map(|top| &mut top.shape) {
+            Some(Shape::Document { start, value, .. }) => (start, value.is_some()),
+            _ => return,
+        };
+        if has_value {
+            return self.line_end();
+        }
+        match token.kind {
+            Kind::DocumentStart => {
+                if start.iter().any(|before| !is_filler(before.kind)) {
+                    self.pop_and_step();
+                } else {
+                    start.push(token);
+                }
+            }
+            Kind::Anchor | Kind::Tag | Kind::Space | Kind::Comment | Kind::Newline => start.push(token),
+            _ => match self.block_value() {
+                Some(value) => self.stack.push(value),
+                None => {
+                    let error = self.error(format!("Unexpected {} token in YAML document", self.kind.name()));
+                    self.out.push(error);
+                }
+            },
+        }
+    }
+
+    fn scalar(&mut self) {
+        if self.kind != Kind::MapValue {
+            return self.line_end();
+        }
+        // It was a key: a block map takes its place.
+        let start = self.take_start_from_parent(2);
+        let token = self.token();
+        let mut key = match self.stack.pop() {
+            Some(key) => key,
+            None => return,
+        };
+        let mut separator = match &mut key.shape {
+            Shape::Flow { end, .. } => end.take().unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        separator.push(token);
+        self.replace_with_map(start, key, separator);
+    }
+
+    fn replace_with_map(&mut self, start: Vec<Token<'a>>, key: Tree<'a>, separator: Vec<Token<'a>>) {
+        let (offset, indent) = (key.offset, key.indent);
+        let items = vec![item_with_key(start, Some(key), separator)];
+        self.is_on_key_line = true;
+        self.stack.push(Tree { offset, indent, shape: Shape::Map(items) });
+    }
+
+    fn block_scalar(&mut self) {
+        let token = self.token();
+        if let Some(Shape::BlockScalar { header, text }) = self.stack.last_mut().map(|top| &mut top.shape) {
+            if is_filler(token.kind) {
+                header.push(token);
+                return;
+            }
+            if token.kind == Kind::Scalar {
+                *text = token.text;
+                // Its lines include the last one's end.
+                self.is_at_new_line = true;
+                self.indent = 0;
+                self.pop();
+                return;
+            }
+        }
+        self.pop_and_step();
+    }
+
+    fn block_map(&mut self) {
+        let token = self.token();
+        let map_indent = self.stack.last().map_or(0, |top| top.indent);
+        let is_on_key_line = self.is_on_key_line;
+        let items = match self.stack.last_mut().map(|top| &mut top.shape) {
+            Some(Shape::Map(items)) => items,
+            _ => return,
+        };
+        if is_filler(token.kind) {
+            if token.kind == Kind::Newline {
+                self.is_on_key_line = false;
+            }
+            return add_filler(items, token, map_indent);
+        }
+        if token.indent < map_indent {
+            return self.pop_and_step();
+        }
+        let is_at_map_indent = !is_on_key_line && token.indent == map_indent;
+        let last = items.last_mut().expect("a block map has items");
+        let is_at_next_item = is_at_map_indent && (last.separator.is_some() || last.is_explicit) && token.kind != Kind::SeqItem;
+        // After an empty value, lines that aren't indented belong to the next item.
+        let mut start = Vec::new();
+        if is_at_next_item && last.value.is_none() {
+            if let Some(separator) = last.separator.as_mut() {
+                start = take_next_item_start(separator, map_indent);
+            }
+        }
+        match token.kind {
+            Kind::Anchor | Kind::Tag => {
+                if is_at_next_item || last.value.is_some() {
+                    start.push(token);
+                    items.push(item_starting(start));
+                    self.is_on_key_line = true;
+                } else if let Some(separator) = last.separator.as_mut() {
+                    separator.push(token);
+                } else {
+                    last.start.push(token);
+                }
+            }
+            Kind::ExplicitKey => {
+                if last.separator.is_none() && !last.is_explicit {
+                    last.start.push(token);
+                    last.is_explicit = true;
+                } else if is_at_next_item || last.value.is_some() {
+                    start.push(token);
+                    items.push(Item { start, is_explicit: true, ..Item::default() });
+                } else {
+                    let map = self.map_of(Item { start: vec![token], is_explicit: true, ..Item::default() });
+                    self.stack.push(map);
+                }
+                self.is_on_key_line = true;
+            }
+            Kind::MapValue => {
+                if let Some(nested) = add_map_value(items, token, start, is_at_next_item) {
+                    let map = self.map_of(nested);
+                    self.stack.push(map);
+                }
+                self.is_on_key_line = true;
+            }
+            Kind::Alias | Kind::Scalar | Kind::SingleQuoted | Kind::DoubleQuoted => {
+                let scalar = Tree { offset: token.offset, indent: token.indent, shape: Shape::Flow { kind: token.kind, text: token.text, end: None } };
+                if is_at_next_item || last.value.is_some() {
+                    items.push(item_with_key(start, Some(scalar), Vec::new()));
+                    self.is_on_key_line = true;
+                } else if last.separator.is_some() {
+                    self.stack.push(scalar);
+                } else {
+                    last.key = Some(Box::new(scalar));
+                    last.separator = Some(Vec::new());
+                    self.is_on_key_line = true;
+                }
+            }
+            Kind::SeqItem => {
+                let is_beside_key = !last.is_explicit && last.separator.as_ref().is_some_and(|separator| !has(separator, Kind::Newline));
+                if is_beside_key {
+                    let error = self.error("Unexpected block-seq-ind on same line with key".to_string());
+                    self.attach(error);
+                } else if let Some(value) = self.block_value() {
+                    self.stack.push(value);
+                }
+            }
+            Kind::BlockScalarHeader | Kind::FlowMapStart | Kind::FlowSeqStart => {
+                if is_at_map_indent {
+                    items.push(item_starting(start));
+                }
+                if let Some(value) = self.block_value() {
+                    self.stack.push(value);
+                }
+            }
+            _ => self.pop_and_step(),
+        }
+    }
+
+    fn block_seq(&mut self) {
+        let token = self.token();
+        let seq_indent = self.stack.last().map_or(0, |top| top.indent);
+        let items = match self.stack.last_mut().map(|top| &mut top.shape) {
+            Some(Shape::Seq(items)) => items,
+            _ => return,
+        };
+        if is_filler(token.kind) {
+            return add_filler(items, token, seq_indent);
+        }
+        let last = items.last_mut().expect("a block sequence has items");
+        match token.kind {
+            Kind::Anchor | Kind::Tag if last.value.is_none() && token.indent > seq_indent => {
+                last.start.push(token);
+                return;
+            }
+            Kind::SeqItem if token.indent == seq_indent => {
+                if last.value.is_some() || has(&last.start, Kind::SeqItem) {
+                    items.push(item_starting(vec![token]));
+                } else {
+                    last.start.push(token);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if token.indent > seq_indent {
+            if let Some(value) = self.block_value() {
+                self.stack.push(value);
+                return;
+            }
+        }
+        self.pop_and_step();
+    }
+
+    fn flow_collection(&mut self) {
+        if self.kind == Kind::FlowErrorEnd {
+            self.pop();
+            while self.stack.last().map(|top| top.kind()) == Some(Kind::FlowCollection) {
+                self.pop();
+            }
+            return;
+        }
+        let token = self.token();
+        let (items, end) = match self.stack.last_mut().map(|top| &mut top.shape) {
+            Some(Shape::FlowCollection { items, end, .. }) => (items, end),
+            _ => return,
+        };
+        if !end.is_empty() {
+            return self.after_flow_collection();
+        }
+        // The item this token can still join.
+        let open = match items.last_mut() {
+            Some(last) if last.value.is_none() => Some(last),
+            _ => None,
+        };
+        match token.kind {
+            Kind::Comma | Kind::ExplicitKey => match open {
+                Some(last) if last.separator.is_none() => last.start.push(token),
+                _ => items.push(item_starting(vec![token])),
+            },
+            Kind::MapValue => match open {
+                Some(last) => last.separator.get_or_insert_with(Vec::new).push(token),
+                None => items.push(item_with_key(Vec::new(), None, vec![token])),
+            },
+            Kind::Space | Kind::Comment | Kind::Newline | Kind::Anchor | Kind::Tag => match open {
+                Some(last) => match last.separator.as_mut() {
+                    Some(separator) => separator.push(token),
+                    None => last.start.push(token),
+                },
+                None => items.push(item_starting(vec![token])),
+            },
+            Kind::Alias | Kind::Scalar | Kind::SingleQuoted | Kind::DoubleQuoted => {
+                let scalar = Tree { offset: token.offset, indent: token.indent, shape: Shape::Flow { kind: token.kind, text: token.text, end: None } };
+                match open {
+                    Some(last) if last.separator.is_some() => self.stack.push(scalar),
+                    Some(last) => {
+                        last.key = Some(Box::new(scalar));
+                        last.separator = Some(Vec::new());
+                    }
+                    None => items.push(item_with_key(Vec::new(), Some(scalar), Vec::new())),
+                }
+            }
+            Kind::FlowMapEnd | Kind::FlowSeqEnd => end.push(token),
+            _ => match self.block_value() {
+                Some(value) => self.stack.push(value),
+                None => self.pop_and_step(),
+            },
+        }
+    }
+
+    /// A token after the collection's `]` or `}`.
+    fn after_flow_collection(&mut self) {
+        let own_indent = self.stack.last().map_or(0, |top| top.indent);
+        let parent = match self.stack.len().checked_sub(2) {
+            Some(at) => &self.stack[at],
+            None => return self.line_end(),
+        };
+        let is_done = match &parent.shape {
+            Shape::Map(items) => {
+                let has_separator = items.last().is_some_and(|last| last.separator.is_some());
+                (self.kind == Kind::MapValue && parent.indent == own_indent) || (self.kind == Kind::Newline && !has_separator)
+            }
+            _ => false,
+        };
+        if is_done {
+            return self.pop_and_step();
+        }
+        if self.kind != Kind::MapValue || parent.kind() == Kind::FlowCollection {
+            return self.line_end();
+        }
+        // It was a key: a block map takes its place.
+        let start = self.take_start_from_parent(2);
+        let token = self.token();
+        let mut key = match self.stack.pop() {
+            Some(key) => key,
+            None => return,
+        };
+        let mut separator = Vec::new();
+        if let Shape::FlowCollection { open, items, end } = &mut key.shape {
+            settle_flow_seq_items(open, items);
+            separator = end.split_off(1);
+        }
+        separator.push(token);
+        self.replace_with_map(start, key, separator);
+    }
+
+    fn document_end(&mut self) {
+        if self.kind == Kind::DocumentMode {
+            return;
+        }
+        let token = self.token();
+        if let Some(Shape::DocumentEnd { end, .. }) = self.stack.last_mut().map(|top| &mut top.shape) {
+            end.push(token);
+        }
+        if token.kind == Kind::Newline {
+            self.pop();
+        }
+    }
+
+    /// The rest of a finished value's line.
+    fn line_end(&mut self) {
+        let is_next = matches!(
+            self.kind,
+            Kind::Comma | Kind::DocumentStart | Kind::DocumentEnd | Kind::FlowSeqEnd | Kind::FlowMapEnd | Kind::MapValue
+        );
+        if is_next {
+            return self.pop_and_step();
+        }
+        let token = self.token();
+        match self.stack.last_mut().map(|top| &mut top.shape) {
+            Some(Shape::Flow { end, .. }) => end.get_or_insert_with(Vec::new).push(token),
+            Some(Shape::FlowCollection { end, .. } | Shape::Document { end, .. }) => end.push(token),
+            _ => {}
+        }
+        if token.kind == Kind::Newline {
+            self.is_on_key_line = false;
+            self.pop();
+        }
+    }
+
+    // ---- Starting something new ----
+
+    /// What this token starts, inside the innermost thing being built.
+    fn block_value(&mut self) -> Option<Tree<'a>> {
+        let token = self.token();
+        match token.kind {
+            Kind::Alias | Kind::Scalar | Kind::SingleQuoted | Kind::DoubleQuoted => Some(self.scalar_here()),
+            Kind::BlockScalarHeader => Some(self.tree(Shape::BlockScalar { header: vec![token], text: "" })),
+            Kind::FlowMapStart | Kind::FlowSeqStart => {
+                Some(self.tree(Shape::FlowCollection { open: token, items: Vec::new(), end: Vec::new() }))
+            }
+            Kind::SeqItem => Some(self.tree(Shape::Seq(vec![item_starting(vec![token])]))),
+            Kind::ExplicitKey => {
+                self.is_on_key_line = true;
+                let mut start = self.take_start_from_parent(1);
+                start.push(token);
+                Some(self.map_of(Item { start, is_explicit: true, ..Item::default() }))
+            }
+            Kind::MapValue => {
+                self.is_on_key_line = true;
+                let start = self.take_start_from_parent(1);
+                Some(self.map_of(item_with_key(start, None, vec![token])))
+            }
+            _ => None,
+        }
+    }
+
+    /// Takes a new map's start from what its parent, the `depth`th from the innermost, has read.
+    fn take_start_from_parent(&mut self, depth: usize) -> Vec<Token<'a>> {
+        let at = match self.stack.len().checked_sub(depth) {
+            Some(at) => at,
+            None => return Vec::new(),
+        };
+        match &mut self.stack[at].shape {
+            Shape::Document { start, .. } => take_key_start(start),
+            Shape::Map(items) => match items.last_mut() {
+                Some(last) => take_key_start(last.separator.as_mut().unwrap_or(&mut last.start)),
+                None => Vec::new(),
+            },
+            Shape::Seq(items) => match items.last_mut() {
+                Some(last) => take_key_start(&mut last.start),
+                None => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Spaces, comments and line ends after a block collection's last item, or inside it.
+fn add_filler<'a>(items: &mut Vec<Item<'a>>, token: Token<'a>, indent: usize) {
+    let last = items.last_mut().expect("a block collection has items");
+    if let Some(value) = last.value.as_mut() {
+        if token.kind == Kind::Newline {
+            if let Some(end) = value.end() {
+                if end.last().map(|before| before.kind) == Some(Kind::Comment) {
+                    end.push(token);
+                    return;
+                }
+            }
+        }
+        items.push(item_starting(vec![token]));
+        return;
+    }
+    if let Some(separator) = last.separator.as_mut() {
+        separator.push(token);
+        return;
+    }
+    last.start.push(token);
+    let is_indented_comment = token.kind == Kind::Comment
+        && token.indent > indent
+        && last.start[..last.start.len() - 1].iter().all(|before| before.kind == Kind::Newline || before.kind == Kind::Space);
+    if !is_indented_comment || items.len() < 2 {
+        return;
+    }
+    // It goes on with the comment that follows the item before.
+    let before = items.len() - 2;
+    if items[before].value.as_mut().is_some_and(|value| value.end().is_some()) {
+        let moved = items.pop().map(|item| item.start).unwrap_or_default();
+        if let Some(end) = items[before].value.as_mut().and_then(|value| value.end()) {
+            end.extend(moved);
+        }
+    }
+}
+
+/// What a `:` does in a block map; gives the first item of a map nested in it, if it starts one.
+fn add_map_value<'a>(items: &mut Vec<Item<'a>>, token: Token<'a>, start: Vec<Token<'a>>, is_at_next_item: bool) -> Option<Item<'a>> {
+    let last = items.last_mut().expect("a block map has items");
+    let has_value = last.value.is_some();
+    let separator = match last.separator.as_mut() {
+        Some(separator) => separator,
+        None => {
+            if last.is_explicit && !has(&last.start, Kind::Newline) {
+                return Some(item_with_key(take_key_start(&mut last.start), None, vec![token]));
+            }
+            last.key = None;
+            last.separator = Some(vec![token]);
+            return None;
+        }
+    };
+    if has_value || (is_at_next_item && !last.is_explicit) {
+        let start = if last.is_explicit { Vec::new() } else { start };
+        items.push(item_with_key(start, None, vec![token]));
+        return None;
+    }
+    if has(separator, Kind::MapValue) {
+        let start = if last.is_explicit { start } else { Vec::new() };
+        return Some(item_with_key(start, None, vec![token]));
+    }
+    if last.is_explicit {
+        if last.key.as_ref().is_some_and(|key| key.is_flow()) && !has(separator, Kind::Newline) {
+            let mut separator = last.separator.take().unwrap_or_default();
+            separator.push(token);
+            let key = last.key.take();
+            return Some(Item { start: take_key_start(&mut last.start), key, separator: Some(separator), ..Item::default() });
+        }
+        separator.extend(start);
+    }
+    separator.push(token);
+    None
+}
+
+/// From the second line end on, when nothing but indented comments comes in between.
+fn take_next_item_start<'a>(separator: &mut Vec<Token<'a>>, indent: usize) -> Vec<Token<'a>> {
+    let mut newlines = Vec::new();
+    for (i, token) in separator.iter().enumerate() {
+        match token.kind {
+            Kind::Newline => newlines.push(i),
+            Kind::Space => {}
+            Kind::Comment if token.indent <= indent => {}
+            _ => newlines.clear(),
+        }
+    }
+    if newlines.len() >= 2 { separator.split_off(newlines[1]) } else { Vec::new() }
+}
+
+/// Lines and comments after a block collection's last item that belong to what follows it.
+fn take_trailing_start<'a>(token: &mut Tree<'a>) -> Option<Vec<Token<'a>>> {
+    let indent = token.indent;
+    let items = match &mut token.shape {
+        Shape::Map(items) | Shape::Seq(items) => items,
+        _ => return None,
+    };
+    let last = items.last()?;
+    let is_empty = last.separator.is_none() && last.value.is_none() && !last.start.is_empty();
+    let is_outside = last.start.iter().all(|before| {
+        is_filler(before.kind) && (indent == 0 || before.kind != Kind::Comment || before.indent < indent)
+    });
+    if !is_empty || !is_outside {
+        return None;
+    }
+    items.pop().map(|item| item.start)
+}

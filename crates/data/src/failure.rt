@@ -1,0 +1,37 @@
+//! The one error type: a message for the person who reads the output.
+
+use std::fmt;
+
+/// Why something couldn't be done. Nothing may read it as "there was nothing to do".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    message: String,
+}
+
+pub type Outcome<T> = Result<T, Failure>;
+
+impl Failure {
+    pub fn new(message: String) -> Failure {
+        Failure { message }
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The same failure, saying first where it happened.
+    pub fn within(self, place: &str) -> Failure {
+        Failure { message: format!("{}: {}", place, self.message) }
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// `Err` with this message.
+pub fn fail<T>(message: String) -> Outcome<T> {
+    Err(Failure::new(message))
+}
