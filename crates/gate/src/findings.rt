@@ -1,0 +1,194 @@
+//! Findings, and the comparison of two sides' findings. A finding is a package version that an advisory
+//! group affects. Two are the same when their package and group are, whatever the version or location,
+//! so an upgrade that fixes A and leaves B passes, and B shows up as inherited.
+//!
+//! Whether a finding was reviewed qualifies its inheritance, and isn't part of what it is. A reviewed
+//! finding is inherited only from reviewed evidence of the same one on the baseline, while one that only
+//! the project's repository publishes is inherited from either. So a repository's record with a wider
+//! range than OSV's can't make a reviewed finding on the new version look inherited.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use data::failure::Outcome;
+use data::ordered::Ordered;
+
+use crate::package::PackageVersion;
+use crate::snapshot::Snapshot;
+
+/// A package version and where it's installed or resolved: lockfile paths, Gradle configurations, or
+/// workflow files.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Located {
+    pub version: PackageVersion,
+    pub locations: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Finding {
+    pub version: PackageVersion,
+    /// The advisory group's canonical id.
+    pub advisory: String,
+    /// Every id the group has across the advisories that affect this version, sorted.
+    pub ids: Vec<String>,
+    pub is_malicious: bool,
+    /// Some advisory of the group on this version comes from a reviewed source.
+    pub is_reviewed: bool,
+    /// Only the project's repository reports it, and every reviewed source answered.
+    pub is_repository_only: bool,
+    pub summary: Option<String>,
+    pub severity: Option<String>,
+    pub locations: Vec<String>,
+}
+
+impl Finding {
+    /// `npm|lib|GHSA-…`: what makes two findings the same.
+    pub fn key(&self) -> String {
+        format!("{}|{}", self.version.package.key(), self.advisory)
+    }
+}
+
+/// What a baseline has: per key, whether some of its records there come from a reviewed source.
+#[derive(Clone, Debug, Default)]
+pub struct Evidence {
+    reviewed: BTreeMap<String, bool>,
+}
+
+impl Evidence {
+    /// A key is reviewed when any of its entries is.
+    pub fn add(&mut self, key: &str, is_reviewed: bool) {
+        *self.reviewed.entry(key.to_string()).or_insert(false) |= is_reviewed;
+    }
+
+    /// The rule for whatever may count as already there: the baseline has it and, if it's reviewed here,
+    /// it's reviewed there too.
+    pub fn passes_on(&self, key: &str, is_reviewed: bool) -> bool {
+        self.reviewed.get(key).is_some_and(|was_reviewed| *was_reviewed || !is_reviewed)
+    }
+}
+
+struct Group {
+    ids: BTreeSet<String>,
+    is_malicious: bool,
+    is_reviewed: bool,
+    is_unchecked: bool,
+    summary: Option<String>,
+    severity: Option<String>,
+}
+
+/// Every finding on these packages, one per version and advisory group.
+pub fn findings_of(packages: &[Located], snapshot: &Snapshot) -> Outcome<Vec<Finding>> {
+    let mut findings = Vec::new();
+    for located in packages {
+        let mut groups: Ordered<Group> = Ordered::new();
+        for advisory in snapshot.advisories(&located.version)? {
+            let group = groups.get_or_add(&snapshot.group(&advisory.id), || Group {
+                ids: BTreeSet::new(),
+                is_malicious: false,
+                is_reviewed: false,
+                is_unchecked: false,
+                summary: None,
+                severity: None,
+            });
+            group.ids.extend(advisory.ids.iter().cloned());
+            group.is_malicious |= advisory.is_malicious;
+            group.is_reviewed |= advisory.is_reviewed();
+            group.is_unchecked |= advisory.is_review_unchecked;
+            group.summary = group.summary.take().or(advisory.summary.clone());
+            group.severity = group.severity.take().or(advisory.severity.clone());
+        }
+        findings.extend(groups.into_entries().into_iter().map(|(advisory, group)| Finding {
+            version: located.version.clone(),
+            advisory,
+            ids: group.ids.into_iter().collect(),
+            is_malicious: group.is_malicious,
+            is_reviewed: group.is_reviewed,
+            is_repository_only: !group.is_reviewed && !group.is_unchecked,
+            summary: group.summary,
+            severity: group.severity,
+            locations: located.locations.clone(),
+        }));
+    }
+    Ok(findings)
+}
+
+pub struct Comparison {
+    /// In head, and not inherited: these fail unless they're excepted.
+    pub added: Vec<Finding>,
+    pub inherited: Vec<Inherited>,
+    /// In base, and gone from head.
+    pub fixed: Vec<Finding>,
+}
+
+pub struct Inherited {
+    pub finding: Finding,
+    /// Base has it on the same version at every one of its locations: the change left it as it was.
+    pub is_unchanged: bool,
+}
+
+pub fn compare(base: &[Finding], head: &[Finding]) -> Comparison {
+    // Every base finding with a key counts together, so one reviewed among them is enough.
+    let mut baseline = Evidence::default();
+    let mut on_base: BTreeSet<(String, &str, &str)> = BTreeSet::new();
+    for finding in base {
+        baseline.add(&finding.key(), finding.is_reviewed);
+        for location in &finding.locations {
+            on_base.insert((finding.key(), &finding.version.version, location));
+        }
+    }
+    let mut added = Vec::new();
+    let mut inherited = Vec::new();
+    for finding in head {
+        if !baseline.passes_on(&finding.key(), finding.is_reviewed) {
+            added.push(finding.clone());
+            continue;
+        }
+        let is_unchanged = finding.locations.iter().all(|location| on_base.contains(&(finding.key(), finding.version.version.as_str(), location.as_str())));
+        inherited.push(Inherited { finding: finding.clone(), is_unchanged });
+    }
+    let on_head: BTreeSet<String> = head.iter().map(|finding| finding.key()).collect();
+    let fixed = base.iter().filter(|finding| !on_head.contains(&finding.key())).cloned().collect();
+    Comparison { added, inherited, fixed }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::snapshot::tests::{advisory, npm, snapshot_of};
+    use crate::snapshot::{Advisory, Source};
+
+    pub fn located(label: &str, locations: &[&str]) -> Located {
+        Located { version: npm(label), locations: locations.iter().map(|location| location.to_string()).collect() }
+    }
+
+    #[test]
+    fn joins_the_advisories_of_a_group() {
+        let osv = Advisory { summary: Some("first".to_string()), ..advisory(&["GHSA-a", "CVE-1"], Source::Osv) };
+        let repository = Advisory { severity: Some("HIGH".to_string()), summary: Some("second".to_string()), ..advisory(&["CVE-1", "X"], Source::Repository) };
+        let alone = Advisory { is_review_unchecked: true, ..advisory(&["GHSA-z"], Source::Repository) };
+        let snapshot = snapshot_of(vec![("a@1", vec![osv, repository, alone])]);
+        let findings = findings_of(&[located("a@1", &["x"])], &snapshot).unwrap();
+        assert_eq!((findings.len(), findings[0].advisory.as_str()), (2, "GHSA-a"));
+        assert_eq!(findings[0].ids, ["CVE-1", "GHSA-a", "X"]);
+        assert_eq!((findings[0].summary.as_deref(), findings[0].severity.as_deref()), (Some("first"), Some("HIGH")));
+        assert!(findings[0].is_reviewed && !findings[0].is_repository_only);
+        assert!(!findings[1].is_reviewed && !findings[1].is_repository_only);
+    }
+
+    #[test]
+    fn a_reviewed_finding_needs_reviewed_evidence() {
+        let snapshot = snapshot_of(vec![
+            ("a@1", vec![advisory(&["GHSA-a"], Source::Repository), advisory(&["GHSA-b"], Source::Osv)]),
+            ("a@2", vec![advisory(&["GHSA-a"], Source::Osv), advisory(&["GHSA-b"], Source::Repository)]),
+            ("a@3", vec![advisory(&["GHSA-b"], Source::Osv)]),
+        ]);
+        let findings = |label: &str, places: &[&str]| findings_of(&[located(label, places)], &snapshot).unwrap();
+        let upgrade = compare(&findings("a@1", &["x"]), &findings("a@2", &["x"]));
+        assert_eq!(upgrade.added.iter().map(|finding| finding.advisory.as_str()).collect::<Vec<_>>(), ["GHSA-a"]);
+        assert_eq!(upgrade.inherited.iter().map(|inherited| (inherited.finding.advisory.as_str(), inherited.is_unchanged)).collect::<Vec<_>>(), [("GHSA-b", false)]);
+        let fix = compare(&findings("a@1", &["x"]), &findings("a@3", &["x"]));
+        assert_eq!(fix.fixed.iter().map(|finding| finding.advisory.as_str()).collect::<Vec<_>>(), ["GHSA-a"]);
+        let moved = compare(&findings("a@3", &["x"]), &findings("a@3", &["x", "y"]));
+        assert!(!moved.inherited[0].is_unchanged);
+        assert!(compare(&findings("a@3", &["x", "y"]), &findings("a@3", &["y"])).inherited[0].is_unchanged);
+    }
+}

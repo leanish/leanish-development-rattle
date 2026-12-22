@@ -1,0 +1,17 @@
+#![dialect(Rust)]
+//! The CI gate: what a repository uses, which of it has known problems, and whether what a change adds
+//! may be taken yet.
+
+pub mod age;
+pub mod config;
+pub mod exceptions;
+pub mod findings;
+pub mod git;
+pub mod npm_lock;
+pub mod osv_scanner;
+pub mod package;
+pub mod policy;
+mod shape;
+pub mod snapshot;
+pub mod source_repos;
+pub mod tree;

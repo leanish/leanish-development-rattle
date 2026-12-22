@@ -267,7 +267,7 @@ impl PartialEq for Object {
 }
 
 impl Object {
-    pub fn new() -> Object {
+    pub const fn new() -> Object {
         Object { entries: Vec::new(), positions: None }
     }
 

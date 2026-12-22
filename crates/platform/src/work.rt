@@ -1,6 +1,8 @@
-//! Doing several slow things at once.
+//! Doing several slow things at once, and none of them twice.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use data::failure::Outcome;
@@ -33,6 +35,27 @@ pub fn map_limited<T: Sync, R: Send, F: Fn(&T) -> Outcome<R> + Sync>(items: &[T]
     });
     results.sort_by_key(|(index, _)| *index);
     results.into_iter().map(|(_, result)| result).collect()
+}
+
+/// Answers that are looked up once each, failures included. Whoever asks for one that is being looked
+/// up waits for it.
+pub struct Memo<T> {
+    answers: Mutex<BTreeMap<String, Arc<OnceLock<Outcome<T>>>>>,
+}
+
+impl<T: Clone> Memo<T> {
+    pub fn new() -> Memo<T> {
+        Memo { answers: Mutex::new(BTreeMap::new()) }
+    }
+
+    pub fn get<F: FnOnce() -> Outcome<T>>(&self, key: &str, look_up: F) -> Outcome<T> {
+        let answer = {
+            // A thread that panics ends the whole program, so none leaves the lock broken.
+            let mut answers = self.answers.lock().unwrap();
+            answers.entry(key.to_string()).or_insert_with(|| Arc::new(OnceLock::new())).clone()
+        };
+        answer.get_or_init(look_up).clone()
+    }
 }
 
 #[cfg(test)]
@@ -72,5 +95,23 @@ mod tests {
     #[test]
     fn does_nothing_with_no_items() {
         assert_eq!(map_limited(&[], 8, |item: &usize| Ok(*item)), Ok(vec![]));
+    }
+
+    #[test]
+    fn looks_up_each_answer_once() {
+        let memo = Memo::new();
+        let asked = AtomicUsize::new(0);
+        let items = ["a", "b", "a", "a", "b", "a"];
+        let answers = map_limited(&items, 6, |item: &&str| {
+            memo.get(item, || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(5));
+                Ok(format!("{}!", item))
+            })
+        });
+        assert_eq!(answers.map(|answers| answers.concat()), Ok("a!b!a!a!b!a!".to_string()));
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert!(memo.get("c", || fail("no".to_string())).is_err());
+        assert!(memo.get("c", || Ok("yes".to_string())).is_err());
     }
 }

@@ -1,0 +1,73 @@
+//! Git reads use fixed metadata and real objects, without ambient configuration or hooks to run.
+
+use data::failure::{fail, Outcome};
+use platform::machine::Machine;
+use platform::process::{Command, Environment, Finished};
+
+const SETTINGS: [&str; 5] = ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
+
+/// A checkout and where its metadata is.
+pub struct Repository<'m> {
+    machine: &'m dyn Machine,
+    root: String,
+    directory: String,
+}
+
+impl<'m> Repository<'m> {
+    /// The checkout at `root`, whose metadata is looked up now, once, before anything is read.
+    pub fn find(machine: &'m dyn Machine, root: &str) -> Outcome<Repository<'m>> {
+        let mut arguments = SETTINGS.to_vec();
+        arguments.extend(["rev-parse", "--absolute-git-dir"]);
+        let found = machine.run(&git(machine, root, &arguments))?;
+        let output = found.output_text();
+        let directory = output.trim();
+        if found.code != 0 || !directory.starts_with('/') {
+            return fail(format!("git can't locate {}'s metadata: {}", root, found.errors_text().trim()));
+        }
+        Repository::at(machine, root, directory)
+    }
+
+    /// The checkout at `root`, whose metadata was found before.
+    pub fn at(machine: &'m dyn Machine, root: &str, directory: &str) -> Outcome<Repository<'m>> {
+        if !directory.starts_with('/') {
+            return fail(format!("{} needs an absolute recorded git metadata directory", root));
+        }
+        Ok(Repository { machine, root: root.to_string(), directory: directory.to_string() })
+    }
+
+    pub fn run(&self, arguments: &[&str]) -> Outcome<Finished> {
+        let directory = format!("--git-dir={}", self.directory);
+        let root = format!("--work-tree={}", self.root);
+        let mut all = SETTINGS.to_vec();
+        all.push(&directory);
+        all.push(&root);
+        all.extend(arguments);
+        self.machine.run(&git(self.machine, &self.root, &all))
+    }
+}
+
+fn git(machine: &dyn Machine, root: &str, arguments: &[&str]) -> Command {
+    Command::new("git", arguments).within(root).with_environment(environment(machine.environment()))
+}
+
+fn environment(own: &Environment) -> Environment {
+    let mut environment: Environment = own.iter().filter(|(name, _)| !name.starts_with("GIT_")).map(|(name, value)| (name.clone(), value.clone())).collect();
+    for (name, value) in [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_TERMINAL_PROMPT", "0")] {
+        environment.insert(name.to_string(), value.to_string());
+    }
+    environment
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaves_ambient_git_settings_out() {
+        let own = [("GIT_DIR", "/evil"), ("PATH", "/bin"), ("GIT_CONFIG_GLOBAL", "/evil")];
+        let environment = environment(&own.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect());
+        assert_eq!(environment.get("GIT_DIR"), None);
+        assert_eq!(environment.get("PATH").map(|path| path.as_str()), Some("/bin"));
+        assert_eq!(environment.get("GIT_CONFIG_GLOBAL").map(|path| path.as_str()), Some("/dev/null"));
+    }
+}

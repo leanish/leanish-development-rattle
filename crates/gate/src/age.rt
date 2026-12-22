@@ -1,0 +1,47 @@
+//! The release-age arithmetic every part shares. A version has aged once `days` whole days have passed
+//! since it was published, the exact threshold included. One published in the future hasn't aged, and
+//! one whose date is unknown never has: an age that can't be read is never an exemption.
+
+use data::failure::{Failure, Outcome};
+use data::moment::Moment;
+
+const DAY_MILLISECONDS: i128 = 86_400_000;
+
+pub fn has_aged(published: Moment, days: u64, now: Moment) -> bool {
+    now.milliseconds as i128 - published.milliseconds as i128 >= days as i128 * DAY_MILLISECONDS
+}
+
+/// Whether it's still waiting: what makes it young, and so what an exemption or a hold applies to.
+pub fn is_under_wait(published: Moment, days: u64, now: Moment) -> bool {
+    !has_aged(published, days, now)
+}
+
+/// When a version published at `published` will have waited `days`.
+pub fn eligible_at(published: Moment, days: u64) -> Outcome<Moment> {
+    let eligible = i64::try_from(days).ok().and_then(|days| published.plus_days(days));
+    eligible.ok_or_else(|| Failure::new("Invalid time value".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn day(day: i64) -> Moment {
+        Moment { milliseconds: day * 86_400_000 }
+    }
+
+    #[test]
+    fn ages_at_the_exact_threshold() {
+        assert!(has_aged(day(10), 7, day(17)));
+        assert!(is_under_wait(day(10), 7, Moment { milliseconds: day(17).milliseconds - 1 }));
+        assert!(is_under_wait(day(20), 0, day(17)));
+        assert!(has_aged(day(17), 0, day(17)));
+        assert!(!has_aged(day(0), u64::MAX, day(17)));
+    }
+
+    #[test]
+    fn says_when_the_wait_ends() {
+        assert_eq!(eligible_at(day(10), 7), Ok(day(17)));
+        assert!(eligible_at(day(10), u64::MAX).is_err());
+    }
+}

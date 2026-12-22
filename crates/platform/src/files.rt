@@ -3,12 +3,15 @@
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 
 use data::failure::{fail, Failure, Outcome};
 
 use crate::{paths, time};
 
 const NO_SUCH_FILE: i32 = 2;
+/// Something on the way to the file isn't a folder, so there's no such file either.
+const NOT_A_FOLDER: i32 = 20;
 
 /// What is at a path.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -83,7 +86,18 @@ fn entry_of(metadata: &fs::Metadata) -> Entry {
 
 /// The names in a folder, in no particular order.
 pub fn names(folder: &str) -> Outcome<Vec<String>> {
-    let entries = fs::read_dir(folder).map_err(|error| failure(&error, "scandir", folder))?;
+    names_from(fs::read_dir(folder).map_err(|error| failure(&error, "scandir", folder))?, folder)
+}
+
+/// The same; nothing when there's no such folder.
+pub fn names_if_there(folder: &str) -> Outcome<Option<Vec<String>>> {
+    match unless_missing(fs::read_dir(folder), "scandir", folder)? {
+        Some(entries) => Ok(Some(names_from(entries, folder)?)),
+        None => Ok(None),
+    }
+}
+
+fn names_from(entries: fs::ReadDir, folder: &str) -> Outcome<Vec<String>> {
     let mut names = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|error| failure(&error, "scandir", folder))?;
@@ -94,7 +108,18 @@ pub fn names(folder: &str) -> Outcome<Vec<String>> {
 
 /// The path with every link followed.
 pub fn real_path(path: &str) -> Outcome<String> {
-    let real = fs::canonicalize(path).map_err(|error| failure(&error, "realpath", path))?;
+    path_text(fs::canonicalize(path).map_err(|error| failure(&error, "realpath", path))?, path)
+}
+
+/// The same; nothing when there's nothing at its end, or a link on the way is broken.
+pub fn real_path_if_there(path: &str) -> Outcome<Option<String>> {
+    match unless_missing(fs::canonicalize(path), "realpath", path)? {
+        Some(real) => Ok(Some(path_text(real, path)?)),
+        None => Ok(None),
+    }
+}
+
+fn path_text(real: PathBuf, path: &str) -> Outcome<String> {
     match real.to_str() {
         Some(real) => Ok(real.to_string()),
         None => fail(format!("the real path of {} isn't text", path)),
@@ -155,7 +180,7 @@ impl Drop for TemporaryFolder {
 fn unless_missing<T>(result: io::Result<T>, call: &str, path: &str) -> Outcome<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(error) if error.raw_os_error() == Some(NO_SUCH_FILE) => Ok(None),
+        Err(error) if matches!(error.raw_os_error(), Some(NO_SUCH_FILE | NOT_A_FOLDER)) => Ok(None),
         Err(error) => Err(failure(&error, call, path)),
     }
 }
@@ -166,7 +191,7 @@ fn failure(error: &io::Error, call: &str, path: &str) -> Failure {
         Some(NO_SUCH_FILE) => "ENOENT: no such file or directory",
         Some(13) => "EACCES: permission denied",
         Some(17) => "EEXIST: file already exists",
-        Some(20) => "ENOTDIR: not a directory",
+        Some(NOT_A_FOLDER) => "ENOTDIR: not a directory",
         Some(21) => "EISDIR: illegal operation on a directory",
         Some(28) => "ENOSPC: no space left on device",
         Some(30) => "EROFS: read-only file system",
@@ -187,10 +212,12 @@ mod tests {
         let folder = TemporaryFolder::new("files-").unwrap();
         let path = folder.file("a.txt");
         assert_eq!(read_if_there(&path), Ok(None));
+        assert_eq!(names_if_there(&path), Ok(None));
         write(&path, b"one").unwrap();
         append(&path, b"\xfftwo").unwrap();
         assert_eq!(read_text(&path), Ok("one\u{fffd}two".to_string()));
         assert_eq!(names(folder.path()), Ok(vec!["a.txt".to_string()]));
+        assert_eq!(real_path_if_there(&folder.file("a.txt/b")), Ok(None));
         assert_eq!(entry(&path).map(|entry| entry.map(|entry| (entry.kind, entry.size))), Ok(Some((Kind::File, 7))));
         let kept = folder.path().to_string();
         drop(folder);

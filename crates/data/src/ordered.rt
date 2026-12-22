@@ -1,0 +1,95 @@
+//! JavaScript's `Map` and `Set` with text keys: they keep the order in which keys were first added,
+//! and the original's output shows it.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug)]
+pub struct Ordered<V> {
+    entries: Vec<(String, V)>,
+    positions: BTreeMap<String, usize>,
+}
+
+impl<V> Ordered<V> {
+    pub fn new() -> Ordered<V> {
+        Ordered { entries: Vec::new(), positions: BTreeMap::new() }
+    }
+
+    /// Sets the value at `key`, which keeps its place if it has one.
+    pub fn set(&mut self, key: &str, value: V) {
+        match self.positions.get(key) {
+            Some(position) => self.entries[*position].1 = value,
+            None => self.add(key, value),
+        }
+    }
+
+    fn add(&mut self, key: &str, value: V) {
+        self.positions.insert(key.to_string(), self.entries.len());
+        self.entries.push((key.to_string(), value));
+    }
+
+    pub fn get(&self, key: &str) -> Option<&V> {
+        self.positions.get(key).map(|position| &self.entries[*position].1)
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.positions.contains_key(key)
+    }
+
+    /// The value at `key`, added first with `initial` when there's none.
+    pub fn get_or_add<F: FnOnce() -> V>(&mut self, key: &str, initial: F) -> &mut V {
+        if !self.positions.contains_key(key) {
+            self.add(key, initial());
+        }
+        let position = self.positions[key];
+        &mut self.entries[position].1
+    }
+
+    pub fn entries(&self) -> &Vec<(String, V)> {
+        &self.entries
+    }
+
+    pub fn into_entries(self) -> Vec<(String, V)> {
+        self.entries
+    }
+
+    pub fn into_values(self) -> Vec<V> {
+        self.entries.into_iter().map(|(_, value)| value).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// `[...new Set(texts)]`: each text once, where it first was.
+pub fn distinct(texts: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    texts.into_iter().filter(|text| seen.insert(text.clone())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_keeps_its_first_place() {
+        let mut map = Ordered::new();
+        map.set("b", 1);
+        map.set("a", 2);
+        map.set("b", 3);
+        *map.get_or_add("a", || 0) += 10;
+        *map.get_or_add("c", || 5) += 1;
+        assert_eq!(map.entries(), &vec![("b".to_string(), 3), ("a".to_string(), 12), ("c".to_string(), 6)]);
+        assert_eq!((map.get("a"), map.get("d"), map.has("b"), map.len()), (Some(&12), None, true, 3));
+    }
+
+    #[test]
+    fn keeps_each_text_once() {
+        let texts = ["b", "a", "b", "c", "a"].iter().map(|text| text.to_string()).collect();
+        assert_eq!(distinct(texts), ["b", "a", "c"]);
+    }
+}

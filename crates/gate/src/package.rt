@@ -1,0 +1,119 @@
+//! Packages and their versions, in any ecosystem.
+
+use std::collections::BTreeSet;
+
+use versions::scheme::Ecosystem;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Package {
+    pub ecosystem: Ecosystem,
+    /// npm: the package name; Maven: `group:artifact`; Actions: `owner/repo[/path]`.
+    pub name: String,
+}
+
+impl Package {
+    pub fn new(ecosystem: Ecosystem, name: &str) -> Package {
+        Package { ecosystem, name: name.to_string() }
+    }
+
+    /// `npm|@scope/name`: identifies a package across versions.
+    pub fn key(&self) -> String {
+        format!("{}|{}", self.ecosystem.name(), self.name)
+    }
+
+    pub fn at(&self, version: &str) -> PackageVersion {
+        PackageVersion { package: self.clone(), version: version.to_string() }
+    }
+
+    /// Whether `name` is this package's full name, or the whole repository's for an action.
+    pub fn is_named(&self, name: &str) -> bool {
+        match self.ecosystem {
+            Ecosystem::Actions => action_advisory_names(&self.name).contains(&normalized_action(name)),
+            _ => name == self.name,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackageVersion {
+    pub package: Package,
+    pub version: String,
+}
+
+impl PackageVersion {
+    pub fn new(ecosystem: Ecosystem, name: &str, version: &str) -> PackageVersion {
+        Package::new(ecosystem, name).at(version)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.package.name
+    }
+
+    pub fn ecosystem(&self) -> Ecosystem {
+        self.package.ecosystem
+    }
+
+    /// `npm|@scope/name|1.0.0`: identifies one version.
+    pub fn key(&self) -> String {
+        format!("{}|{}", self.package.key(), self.version)
+    }
+
+    pub fn label(&self) -> String {
+        format!("{}@{}", self.package.name, self.version)
+    }
+}
+
+/// Each version once, where it first was.
+pub fn distinct_versions(versions: Vec<PackageVersion>) -> Vec<PackageVersion> {
+    let mut seen = BTreeSet::new();
+    versions.into_iter().filter(|version| seen.insert(version.key())).collect()
+}
+
+/// The repository that supplies an action's tags, releases and repository advisories.
+pub fn action_repository(name: &str) -> &str {
+    match name.match_indices('/').nth(1) {
+        Some((second_slash, _)) => &name[..second_slash],
+        None => name,
+    }
+}
+
+/// GitHub repository names ignore case; paths in a repository keep it.
+pub fn normalized_action(name: &str) -> String {
+    let repository = action_repository(name);
+    format!("{}{}", repository.to_lowercase(), &name[repository.len()..])
+}
+
+/// The names an advisory can use for this action: the whole repository and the exact action.
+pub fn action_advisory_names(name: &str) -> Vec<String> {
+    let action = normalized_action(name);
+    let repository = action_repository(&action).to_string();
+    if repository == action { vec![repository] } else { vec![repository, action] }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_actions_by_repository_and_path() {
+        assert_eq!(action_repository("Acme/Tools/setup/java"), "Acme/Tools");
+        assert_eq!(normalized_action("Acme/Tools/Setup"), "acme/tools/Setup");
+        assert_eq!(action_advisory_names("Acme/Tools/Setup"), ["acme/tools", "acme/tools/Setup"]);
+        assert_eq!(action_advisory_names("Acme/Tools"), ["acme/tools"]);
+    }
+
+    #[test]
+    fn matches_an_action_by_its_whole_repository_too() {
+        let action = Package::new(Ecosystem::Actions, "acme/tools/setup");
+        assert!(action.is_named("Acme/tools") && action.is_named("acme/tools/setup"));
+        assert!(!action.is_named("acme/tools/other"));
+        assert!(!Package::new(Ecosystem::Npm, "acme").is_named("Acme"));
+    }
+
+    #[test]
+    fn identifies_versions() {
+        let version = PackageVersion::new(Ecosystem::Npm, "@acme/a", "1.0.0");
+        assert_eq!((version.key().as_str(), version.label().as_str()), ("npm|@acme/a|1.0.0", "@acme/a@1.0.0"));
+        assert_eq!(distinct_versions(vec![version.clone(), version.clone()]), [version]);
+    }
+}

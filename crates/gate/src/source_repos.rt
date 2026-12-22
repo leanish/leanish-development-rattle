@@ -1,0 +1,230 @@
+//! The GitHub repository a package version is built from, so that its published security advisories can be
+//! read even before (or without) them reaching OSV. For npm it's the version manifest's `repository`;
+//! for Maven, the POM's `scm` (or the project's `url`), going up to five parent POMs. Config overrides
+//! win. When nothing names a GitHub repository there's none, which is a reported coverage gap.
+
+use std::collections::BTreeMap;
+
+use data::failure::{fail, Outcome};
+use data::json::{quoted, Json};
+use data::url;
+use data::xml::Element;
+use pattern::Lazy;
+use platform::http::{fetch, Request};
+use platform::machine::Machine;
+use platform::work::map_limited;
+use versions::scheme::Ecosystem;
+
+use crate::npm_lock::NPM_REGISTRY;
+use crate::package::{action_repository, Package, PackageVersion};
+
+pub const MAVEN_CENTRAL: &str = "https://repo1.maven.org/maven2";
+const MAX_PARENT_DEPTH: usize = 5;
+const AT_ONCE: usize = 16;
+
+#[derive(Clone, Copy)]
+pub struct Sources<'a> {
+    pub machine: &'a dyn Machine,
+    /// `Package::key` to `owner/repo`, from the config.
+    pub overrides: &'a BTreeMap<String, String>,
+    /// Where to read POMs from, in order.
+    pub maven_repositories: &'a [String],
+}
+
+impl Sources<'_> {
+    /// Each version's `owner/repo`, in lower case, by its key.
+    pub fn repositories(&self, versions: &[PackageVersion]) -> Outcome<BTreeMap<String, Option<String>>> {
+        let repositories = map_limited(versions, AT_ONCE, |version: &PackageVersion| self.repository(version))?;
+        Ok(versions.iter().map(|version| version.key()).zip(repositories).collect())
+    }
+
+    fn repository(&self, version: &PackageVersion) -> Outcome<Option<String>> {
+        if let Some(repository) = self.overrides.get(&version.package.key()) {
+            return Ok(Some(repository.to_lowercase()));
+        }
+        match version.ecosystem() {
+            Ecosystem::Actions => {
+                let name = action_repository(version.name());
+                let whole = self.overrides.get(&Package::new(Ecosystem::Actions, name).key());
+                Ok(match whole {
+                    Some(repository) => Some(repository.to_lowercase()),
+                    None if name.split('/').any(is_dot_segment) => None,
+                    None => Some(name.to_lowercase()),
+                })
+            }
+            Ecosystem::Npm => self.npm_repository(version),
+            Ecosystem::Maven => self.maven_repository(version, 0),
+        }
+    }
+
+    fn npm_repository(&self, version: &PackageVersion) -> Outcome<Option<String>> {
+        let url = format!("{}/{}", npm_package_url(version.name())?, url_component(&version.version)?);
+        let response = fetch(self.machine, &Request::get(&url).with_header("accept", "application/json"))?;
+        if !response.is_ok() {
+            return fail(format!("registry lookup of {} failed with HTTP {}", version.label(), response.status));
+        }
+        Ok(response.json()?.get("repository").and_then(github_repository))
+    }
+
+    fn maven_repository(&self, version: &PackageVersion, depth: usize) -> Outcome<Option<String>> {
+        let Some(pom) = self.pom(version)? else {
+            return Ok(None);
+        };
+        let found = pom_repository(&pom, version)?;
+        if found.is_some() || depth >= MAX_PARENT_DEPTH {
+            return Ok(found);
+        }
+        match pom_parent(&pom) {
+            Some(parent) => self.maven_repository(&parent, depth + 1),
+            None => Ok(None),
+        }
+    }
+
+    /// The version's POM from the first repository that has it.
+    fn pom(&self, version: &PackageVersion) -> Outcome<Option<String>> {
+        for repository in self.maven_repositories {
+            let response = fetch(self.machine, &Request::get(&pom_url(repository, version)?))?;
+            if response.status == 404 {
+                continue;
+            }
+            if !response.is_ok() {
+                return fail(format!("POM lookup of {}:{} failed with HTTP {}", version.name(), version.version, response.status));
+            }
+            return Ok(Some(response.text()));
+        }
+        Ok(None)
+    }
+}
+
+/// The registry's address of a package, its name one encoded part of the path.
+pub fn npm_package_url(name: &str) -> Outcome<String> {
+    Ok(format!("{}/{}", NPM_REGISTRY, url_component(name)?))
+}
+
+fn url_component(text: &str) -> Outcome<String> {
+    // Encoding leaves dots as they are, and whoever reads the URL would then go up a folder.
+    if text.is_empty() || is_dot_segment(text) {
+        return fail(format!("invalid npm registry URL component: {}", quoted(text)));
+    }
+    Ok(url::encoded(text))
+}
+
+pub fn pom_url(repository: &str, version: &PackageVersion) -> Outcome<String> {
+    let (group, artifact) = maven_coordinates(version.name())?;
+    Ok(format!("{}/{}/{}/{}/{}-{}.pom", repository, group.replace('.', "/"), artifact, version.version, artifact, version.version))
+}
+
+/// The group and the artifact in a Maven package's name.
+pub fn maven_coordinates(name: &str) -> Outcome<(&str, &str)> {
+    match name.split_once(':') {
+        Some((group, artifact)) if !group.is_empty() && !artifact.is_empty() && !artifact.contains(':') => Ok((group, artifact)),
+        _ => fail(format!("not a Maven group:artifact name: {}", name)),
+    }
+}
+
+/// The project's GitHub repository: its `<scm>` URL and connections, then its own `<url>`, with `${...}`
+/// properties expanded. Only `<project>`'s own children count, and not a profile's or a plugin's. A POM
+/// that can't be read names none.
+fn pom_repository(pom: &str, version: &PackageVersion) -> Outcome<Option<String>> {
+    let Some(project) = Element::root(pom, "project") else {
+        return Ok(None);
+    };
+    let properties = pom_properties(&project, version)?;
+    let scm = project.child("scm");
+    let of_scm = |name: &str| scm.and_then(|scm| scm.child(name)).and_then(|element| element.text());
+    let own_url = project.child("url").and_then(|element| element.text());
+    let candidates = [of_scm("url"), of_scm("connection"), of_scm("developerConnection"), own_url];
+    Ok(candidates.into_iter().flatten().find_map(|candidate| named_repository(&expanded(candidate, &properties))))
+}
+
+fn pom_parent(pom: &str) -> Option<PackageVersion> {
+    let project = Element::root(pom, "project")?;
+    let parent = project.child("parent")?;
+    let of_parent = |name: &str| parent.child(name).and_then(|element| element.text());
+    let version = of_parent("version")?;
+    if version.contains("${") {
+        return None;
+    }
+    Some(PackageVersion::new(Ecosystem::Maven, &format!("{}:{}", of_parent("groupId")?, of_parent("artifactId")?), version))
+}
+
+fn pom_properties(project: &Element, version: &PackageVersion) -> Outcome<BTreeMap<String, String>> {
+    let (group, artifact) = maven_coordinates(version.name())?;
+    let mut properties = BTreeMap::new();
+    for (name, value) in [("groupId", group), ("artifactId", artifact), ("version", version.version.as_str())] {
+        properties.insert(name.to_string(), value.to_string());
+        properties.insert(format!("project.{}", name), value.to_string());
+    }
+    if let Some(own) = project.child("properties") {
+        for (name, value) in own.children() {
+            properties.insert(name.clone(), value.text().unwrap_or("").to_string());
+        }
+    }
+    Ok(properties)
+}
+
+static PROPERTY: Lazy = Lazy::new(r"\$\{([^}]+)\}", "");
+
+fn expanded(value: &str, properties: &BTreeMap<String, String>) -> String {
+    PROPERTY.replace_all(value, |found| properties.get(found.group_or_empty(1)).map_or(found.whole(), |value| value.as_str()).to_string())
+}
+
+/// `owner/repo`, in lower case, of what a manifest says its repository is: text, or an object's `url`.
+fn github_repository(value: &Json) -> Option<String> {
+    let text = if value.as_object().is_some() { value.get("url")?.as_text()? } else { value.as_text()? };
+    named_repository(text)
+}
+
+static IN_URL: Lazy = Lazy::new(r"github\.com[/:]([\w.-]+)\/([\w.-]+?)(?:\.git)?(?:[/#?]|$)", "i");
+static SHORTHAND: Lazy = Lazy::new(r"^(?:github:)?([\w.-]+)\/([\w.-]+?)(?:\.git)?$", "i");
+
+/// `owner/repo`, in lower case, of any text that names a GitHub repository: URLs (https, git+https, ssh,
+/// `scm:git:` connections) and npm's `owner/repo` and `github:owner/repo`.
+fn named_repository(text: &str) -> Option<String> {
+    let found = IN_URL.exec(text).or_else(|| SHORTHAND.exec(text))?;
+    let (owner, name) = (found.group_or_empty(1), found.group_or_empty(2));
+    // With `.` or `..` the token would go to another address of GitHub's API.
+    if is_dot_segment(owner) || is_dot_segment(name) {
+        return None;
+    }
+    Some(format!("{}/{}", owner, name).to_lowercase())
+}
+
+pub fn is_dot_segment(segment: &str) -> bool {
+    segment == "." || segment == ".."
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_every_way_to_name_a_repository() {
+        for text in ["https://github.com/Acme/Lib.git", "git+ssh://git@github.com/acme/lib", "scm:git:git@github.com:acme/lib.git", "acme/lib", "github:acme/lib", "https://github.com/acme/lib/tree/main"] {
+            assert_eq!(named_repository(text), Some("acme/lib".to_string()), "{}", text);
+        }
+        for text in ["https://gitlab.com/acme/lib", "https://github.com/../lib", "acme", ""] {
+            assert_eq!(named_repository(text), None, "{}", text);
+        }
+        assert_eq!(github_repository(&Json::parse(r#"{"url":"acme/lib"}"#).unwrap()), Some("acme/lib".to_string()));
+        assert_eq!(github_repository(&Json::parse("[]").unwrap()), None);
+    }
+
+    #[test]
+    fn reads_a_pom() {
+        let version = PackageVersion::new(Ecosystem::Maven, "com.acme:lib", "1.0");
+        let pom = "<project><properties><where>acme/lib</where></properties><scm><url>https://github.com/${where}</url></scm><url>x</url></project>";
+        assert_eq!(pom_repository(pom, &version), Ok(Some("acme/lib".to_string())));
+        let child = "<project><parent><groupId>g</groupId><artifactId>p</artifactId><version>2</version></parent></project>";
+        assert_eq!(pom_repository(child, &version), Ok(None));
+        assert_eq!(pom_parent(child), Some(PackageVersion::new(Ecosystem::Maven, "g:p", "2")));
+        assert_eq!(pom_url("https://m.test", &version), Ok("https://m.test/com/acme/lib/1.0/lib-1.0.pom".to_string()));
+        assert!(maven_coordinates("a:b:c").is_err() && maven_coordinates("a").is_err());
+    }
+
+    #[test]
+    fn an_encoded_name_stays_one_part() {
+        assert_eq!(npm_package_url("@acme/a"), Ok("https://registry.npmjs.org/%40acme%2Fa".to_string()));
+        assert!(npm_package_url("..").is_err());
+    }
+}

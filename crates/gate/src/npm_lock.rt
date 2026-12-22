@@ -1,0 +1,403 @@
+//! npm lockfiles (v2 and v3, with a `packages` map): what's installed, where, from which source, and
+//! which bundles the lockfile doesn't fully record.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::ordered::Ordered;
+use data::url;
+use pattern::{trim, Lazy};
+
+use crate::shape;
+
+pub const NPM_REGISTRY: &str = "https://registry.npmjs.org";
+const MODULES: &str = "node_modules/";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LockedPackage {
+    pub name: String,
+    pub version: String,
+    /// The lockfile's key, such as `node_modules/a/node_modules/b`.
+    pub path: String,
+    pub resolved: Option<String>,
+    /// Shipped inside an ancestor's tarball (`inBundle`): it has no source of its own, and the
+    /// ancestor's is checked.
+    pub is_bundled: bool,
+    /// The locked tarball's subresource integrity, such as `sha512-…`.
+    pub integrity: Option<String>,
+}
+
+impl LockedPackage {
+    pub fn label(&self) -> String {
+        format!("{}@{}", self.name, self.version)
+    }
+}
+
+/// The lockfile's `packages` map, once it's known to be one.
+pub fn packages_of(lock: &Json) -> Outcome<&Object> {
+    let version = lock.get("lockfileVersion").and_then(|version| version.as_number());
+    let packages = lock.get("packages").and_then(|packages| packages.as_object());
+    let (Some(2.0 | 3.0), Some(packages)) = (version, packages) else {
+        return fail("package-lock.json must be lockfileVersion 2 or 3 with a `packages` map".to_string());
+    };
+    if let Some((path, _)) = packages.entries().iter().find(|(_, entry)| entry.as_object().is_none()) {
+        return fail(format!("lockfile entry {} isn't an object", if path.is_empty() { "(root)" } else { path }));
+    }
+    Ok(packages)
+}
+
+fn is_true(entry: &Json, field: &str) -> bool {
+    entry.get(field) == Some(&Json::Bool(true))
+}
+
+fn text_of(entry: &Json, field: &str, path: &str) -> Outcome<Option<String>> {
+    match entry.get(field) {
+        None => Ok(None),
+        Some(Json::Text(text)) => Ok(Some(text.clone())),
+        Some(_) => fail(format!("lockfile entry {} has a {} that isn't a string", path, field)),
+    }
+}
+
+/// The packages of a lockfile. Workspaces, links to them and the root are skipped.
+pub fn locked_packages(lock: &Json) -> Outcome<Vec<LockedPackage>> {
+    let entries = packages_of(lock)?;
+    let mut packages = Vec::new();
+    for (path, entry) in entries.entries() {
+        let Some(marker) = path.rfind(MODULES).filter(|_| !is_true(entry, "link")) else {
+            continue;
+        };
+        let Some(version) = text_of(entry, "version", path)? else {
+            return fail(format!("lockfile entry {} has no version", path));
+        };
+        // An alias (`"x": "npm:y@1"`) is installed under the alias, and its entry names the real package.
+        let name = text_of(entry, "name", path)?.unwrap_or(path[marker + MODULES.len()..].to_string());
+        let is_bundled = is_true(entry, "inBundle");
+        if is_bundled {
+            check_shipped(entries, path)?;
+        }
+        packages.push(LockedPackage {
+            name,
+            version,
+            path: path.clone(),
+            resolved: text_of(entry, "resolved", path)?,
+            is_bundled,
+            integrity: text_of(entry, "integrity", path)?,
+        });
+    }
+    Ok(packages)
+}
+
+/// A bundled entry's nearest ancestor that isn't bundled itself must be a locked package, so that its
+/// source and age are checked. A workspace, a link, the root or a missing one can't vouch for it.
+fn check_shipped(entries: &Object, path: &str) -> Outcome<()> {
+    let mut current = path;
+    loop {
+        let parent = current.rfind("/node_modules/").map(|cut| &current[..cut]).filter(|parent| parent.contains(MODULES));
+        let entry = parent.and_then(|parent| entries.get(parent)).filter(|entry| !is_true(entry, "link"));
+        let (Some(parent), Some(entry)) = (parent, entry) else {
+            return fail(format!("lockfile entry {} is marked inBundle but no locked package ships it", path));
+        };
+        if !is_true(entry, "inBundle") {
+            return Ok(());
+        }
+        current = parent;
+    }
+}
+
+/// Bundles the lockfile doesn't fully record. A package's tarball ships its `bundleDependencies` and all
+/// they depend on, and each must have an `inBundle` entry inside that package. A missing one is code
+/// that ships without being scanned (npm can leave them out when it never unpacks the tarball).
+/// Optional dependencies may be absent.
+pub fn bundle_problems(lock: &Json) -> Outcome<Vec<String>> {
+    let entries = packages_of(lock)?;
+    let mut problems = Ordered::new();
+    for (root, entry) in entries.entries() {
+        if !root.contains(MODULES) || is_true(entry, "link") {
+            continue;
+        }
+        let mut needed: VecDeque<(String, String)> = declared_bundle(root, entry)?.into_iter().map(|name| (root.clone(), name)).collect();
+        let mut reached = BTreeSet::new();
+        while let Some((from, name)) = needed.pop_front() {
+            let Some(found) = bundled_entry(entries, root, &from, &name) else {
+                problems.set(&format!("{} ships {} (needed by {}), but the lockfile has no inBundle entry for it there", root, name, from), ());
+                continue;
+            };
+            if reached.insert(found.clone()) {
+                let dependencies = entries.get(&found).map(dependency_names).unwrap_or_default();
+                needed.extend(dependencies.into_iter().map(|dependency| (found.clone(), dependency)));
+            }
+        }
+    }
+    Ok(problems.into_entries().into_iter().map(|(problem, _)| problem).collect())
+}
+
+fn declared_bundle(path: &str, entry: &Json) -> Outcome<Vec<String>> {
+    let declared = ["bundleDependencies", "bundledDependencies"].iter().filter_map(|field| entry.get(field)).find(|value| !value.is_null());
+    match declared {
+        None | Some(Json::Bool(false)) => Ok(Vec::new()),
+        Some(Json::Bool(true)) => Ok(dependency_names(entry)),
+        Some(value) => match shape::texts(value) {
+            Some(names) => Ok(names),
+            None => fail(format!("lockfile entry {} has a bundle that can't be read", path)),
+        },
+    }
+}
+
+fn dependency_names(entry: &Json) -> Vec<String> {
+    let dependencies = entry.get("dependencies").and_then(|dependencies| dependencies.as_object());
+    dependencies.map(|dependencies| dependencies.entries().iter().map(|(name, _)| name.clone()).collect()).unwrap_or_default()
+}
+
+/// Where Node would find `name` from `from`, looking only inside the bundle under `root`.
+fn bundled_entry(entries: &Object, root: &str, from: &str, name: &str) -> Option<String> {
+    let mut folder = from;
+    loop {
+        let candidate = format!("{}/node_modules/{}", folder, name);
+        if entries.get(&candidate).is_some_and(|entry| is_true(entry, "inBundle")) {
+            return Some(candidate);
+        }
+        if folder == root {
+            return None;
+        }
+        let cut = folder.rfind("/node_modules/").filter(|cut| *cut >= root.len())?;
+        folder = &folder[..cut];
+    }
+}
+
+/// Locked packages that don't come from an allowed registry as themselves: git, tarball URLs, local
+/// files, other registries, or another package's tarball.
+pub fn source_problems(packages: &[LockedPackage], registries: &[String]) -> Vec<String> {
+    let foreign = packages.iter().filter(|package| !package.is_bundled && !is_from_registry(package, registries));
+    foreign
+        .map(|package| {
+            let resolved = package.resolved.as_deref().unwrap_or("no resolved URL");
+            format!("{} ({}) doesn't come from an allowed registry as its own tarball: {}", package.label(), package.path, resolved)
+        })
+        .collect()
+}
+
+/// Whether the locked tarball is the package's own on an allowed registry. npm's registry serves it at
+/// exactly `<registry>/<name>/-/<unscoped name>-<version>.tgz`. Another registry's path must hold the
+/// full name as consecutive parts, followed by that same ending or by the exact version as a part
+/// (GitHub Packages: `download/@scope/name/<version>/<hash>`). Otherwise a lockfile could keep a
+/// package's name and version while fetching another's tarball, and its integrity would vouch for the
+/// wrong archive.
+pub fn is_from_registry(package: &LockedPackage, registries: &[String]) -> bool {
+    // Only a URL in the form npm fetches is judged as it's written.
+    let Some(resolved) = package.resolved.as_deref().filter(|resolved| url::is_plain(resolved)) else {
+        return false;
+    };
+    registries.iter().any(|registry| {
+        let path = resolved.strip_prefix(registry.as_str()).and_then(|rest| rest.strip_prefix('/')).and_then(url::decoded);
+        path.is_some_and(|path| is_own_tarball(package, &path, registry))
+    })
+}
+
+fn is_own_tarball(package: &LockedPackage, path: &str, registry: &str) -> bool {
+    let unscoped = package.name.rsplit('/').next().unwrap_or("");
+    let ending = format!("-/{}-{}.tgz", unscoped, package.version);
+    if registry == NPM_REGISTRY {
+        return path == format!("{}/{}", package.name, ending);
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.iter().any(|part| part.is_empty() || *part == "." || *part == "..") {
+        return false;
+    }
+    let name: Vec<&str> = package.name.split('/').collect();
+    (0..parts.len()).any(|at| {
+        let after = &parts[at..];
+        after.starts_with(&name) && (after[name.len()..].join("/") == ending || after.get(name.len()) == Some(&package.version.as_str()))
+    })
+}
+
+fn by_path(packages: &[LockedPackage]) -> BTreeMap<&str, &LockedPackage> {
+    packages.iter().map(|package| (package.path.as_str(), package)).collect()
+}
+
+/// Packages in `head` that are new or at another version than in `base`.
+pub fn changed_packages(base: &[LockedPackage], head: &[LockedPackage]) -> Vec<LockedPackage> {
+    let before = by_path(base);
+    let is_kept = |package: &LockedPackage| before.get(package.path.as_str()).is_some_and(|old| old.name == package.name && old.version == package.version);
+    head.iter().filter(|package| !is_kept(package)).cloned().collect()
+}
+
+/// Packages in `head` still at their name and version in `base` whose artifact changed: another URL,
+/// other bytes, or bundled where they weren't (or the reverse). Nothing about a version tells a replaced
+/// artifact from the original. An integrity added where `base` had none only pins what the same URL
+/// serves.
+pub fn replaced_artifacts(base: &[LockedPackage], head: &[LockedPackage]) -> Vec<LockedPackage> {
+    let before = by_path(base);
+    let is_replaced = |package: &LockedPackage| {
+        before.get(package.path.as_str()).is_some_and(|old| {
+            let is_same_version = old.name == package.name && old.version == package.version;
+            let is_same_artifact = old.resolved == package.resolved && (old.integrity.is_none() || old.integrity == package.integrity) && old.is_bundled == package.is_bundled;
+            is_same_version && !is_same_artifact
+        })
+    };
+    head.iter().filter(|package| is_replaced(package)).cloned().collect()
+}
+
+/// A dependency the lockfile's root or a workspace declares, with the version installed for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectDependency {
+    /// The registry package's name (an alias's target).
+    pub name: String,
+    /// The key it's declared under: its name, or the alias.
+    pub declared_as: String,
+    /// The range as it's written: `^1.2.0`, `npm:lib@^1`.
+    pub spec: String,
+    /// The workspace that declares it, empty for the root.
+    pub workspace: String,
+    /// The lockfile's key of the copy that workspace uses.
+    pub path: String,
+    pub version: String,
+}
+
+/// `npm:lib` and `npm:@acme/lib` (any version, as npm reads them), or with a range: `npm:lib@^1`.
+static ALIAS: Lazy = Lazy::new(r"^npm:((?:@[^/@]+\/)?[^@]+)(?:@(.+))?$", "");
+
+/// The registry dependencies the root and every workspace declare, each with the copy Node finds for it:
+/// the nearest `node_modules` going up from the workspace. Aliases count under their target's name.
+/// Specs that aren't registry ranges, and optional dependencies that aren't installed, are left out.
+pub fn direct_dependencies(packages: &Object) -> Outcome<Vec<DirectDependency>> {
+    let mut found = Vec::new();
+    for (workspace, entry) in packages.entries() {
+        if workspace.contains(MODULES) || is_true(entry, "link") {
+            continue;
+        }
+        let mut declared = Object::new();
+        for field in ["optionalDependencies", "devDependencies", "dependencies"] {
+            for (name, spec) in entry.get(field).and_then(|specs| specs.as_object()).map(|specs| specs.entries().as_slice()).unwrap_or_default() {
+                declared.set(name, spec.clone());
+            }
+        }
+        for (declared_as, spec) in declared.entries() {
+            let Some(spec) = spec.as_text() else {
+                return fail(format!("lockfile entry {} declares {} without a range", if workspace.is_empty() { "(root)" } else { workspace }, declared_as));
+            };
+            let alias = ALIAS.exec(trim(spec));
+            let range = alias.as_ref().map_or(Some(spec), |alias| alias.group(2));
+            if range.is_some_and(|range| !is_registry_range(range)) {
+                continue;
+            }
+            let Some(path) = installed_for(packages, workspace, declared_as) else {
+                continue;
+            };
+            let installed = packages.get(&path).filter(|installed| !is_true(installed, "link"));
+            let version = installed.and_then(|installed| installed.get("version")).and_then(|version| version.as_text());
+            if let (Some(installed), Some(version)) = (installed, version) {
+                let own_name = installed.get("name").and_then(|name| name.as_text());
+                let name = own_name.or(alias.as_ref().and_then(|alias| alias.group(1))).unwrap_or(declared_as);
+                found.push(DirectDependency {
+                    name: name.to_string(),
+                    declared_as: declared_as.clone(),
+                    spec: spec.to_string(),
+                    workspace: workspace.clone(),
+                    path,
+                    version: version.to_string(),
+                });
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The lockfile's key of `name` as seen from `workspace`: in its own `node_modules`, then in each
+/// ancestor's, then in the root's.
+fn installed_for(packages: &Object, workspace: &str, name: &str) -> Option<String> {
+    let mut folder = workspace;
+    while !folder.is_empty() {
+        let path = format!("{}/node_modules/{}", folder, name);
+        if packages.has(&path) {
+            return Some(path);
+        }
+        folder = folder.rfind('/').map_or("", |cut| &folder[..cut]);
+    }
+    Some(format!("node_modules/{}", name)).filter(|path| packages.has(path))
+}
+
+static RANGE: Lazy = Lazy::new(r"^[\^~<>=\d\s.xX*|-]+$", "");
+static PROTOCOL: Lazy = Lazy::new(r"^[a-z+]+:", "i");
+
+/// A range or tag that the registry resolves: no protocol, URL, path or `owner/repo`.
+fn is_registry_range(spec: &str) -> bool {
+    let spec = trim(spec);
+    // `~1.2` and `^1` are ranges, and `~/dir` and `./dir` paths.
+    RANGE.test(spec) || (!PROTOCOL.test(spec) && !spec.starts_with(['.', '/', '~']) && !spec.contains('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lock(packages: &str) -> Json {
+        Json::parse(&format!("{{\"lockfileVersion\":3,\"packages\":{}}}", packages)).unwrap()
+    }
+
+    fn resolved(name: &str, version: &str, resolved: &str) -> LockedPackage {
+        LockedPackage { name: name.to_string(), version: version.to_string(), path: String::new(), resolved: Some(resolved.to_string()), is_bundled: false, integrity: None }
+    }
+
+    #[test]
+    fn lists_what_is_installed() {
+        let lock = lock(r#"{"":{"name":"me"},"node_modules/a":{"version":"1.0.0"},"node_modules/alias":{"name":"b","version":"2.0.0"},
+            "node_modules/w":{"link":true,"resolved":"w"},"w":{"version":"0.0.0"},"node_modules/a/node_modules/c":{"version":"3.0.0","inBundle":true}}"#);
+        let labels: Vec<String> = locked_packages(&lock).unwrap().iter().map(|package| format!("{} {}", package.label(), package.is_bundled)).collect();
+        assert_eq!(labels, ["a@1.0.0 false", "b@2.0.0 false", "c@3.0.0 true"]);
+    }
+
+    #[test]
+    fn refuses_a_lockfile_it_cant_read() {
+        let message = |lock: &Json| locked_packages(lock).map_err(|failure| failure.message().to_string()).unwrap_err();
+        assert_eq!(message(&Json::parse(r#"{"lockfileVersion":1}"#).unwrap()), "package-lock.json must be lockfileVersion 2 or 3 with a `packages` map");
+        assert_eq!(message(&lock(r#"{"":1}"#)), "lockfile entry (root) isn't an object");
+        assert_eq!(message(&lock(r#"{"node_modules/a":{}}"#)), "lockfile entry node_modules/a has no version");
+        let orphan = lock(r#"{"w":{},"w/node_modules/a":{"version":"1.0.0","inBundle":true}}"#);
+        assert_eq!(message(&orphan), "lockfile entry w/node_modules/a is marked inBundle but no locked package ships it");
+    }
+
+    #[test]
+    fn misses_nothing_a_bundle_ships() {
+        let lock = lock(r#"{"node_modules/a":{"version":"1.0.0","bundleDependencies":["b","d"]},
+            "node_modules/a/node_modules/b":{"version":"1.0.0","inBundle":true,"dependencies":{"c":"1"}},
+            "node_modules/c":{"version":"1.0.0"}}"#);
+        assert_eq!(bundle_problems(&lock).unwrap(), [
+            "node_modules/a ships d (needed by node_modules/a), but the lockfile has no inBundle entry for it there",
+            "node_modules/a ships c (needed by node_modules/a/node_modules/b), but the lockfile has no inBundle entry for it there",
+        ]);
+    }
+
+    #[test]
+    fn knows_a_packages_own_tarball() {
+        let npm = [NPM_REGISTRY.to_string()];
+        assert!(is_from_registry(&resolved("@acme/a", "1.0.0", "https://registry.npmjs.org/@acme/a/-/a-1.0.0.tgz"), &npm));
+        assert!(!is_from_registry(&resolved("a", "1.0.0", "https://registry.npmjs.org/b/-/b-1.0.0.tgz"), &npm));
+        assert!(!is_from_registry(&resolved("a", "1.0.0", "https://registry.npmjs.org/a/-/a-1.0.0.tgz?x"), &npm));
+        assert!(!is_from_registry(&resolved("a", "1.0.0", "https://registry.npmjs.org.evil.test/a/-/a-1.0.0.tgz"), &npm));
+        let github = ["https://npm.pkg.github.com".to_string()];
+        assert!(is_from_registry(&resolved("@acme/a", "1.0.0", "https://npm.pkg.github.com/download/@acme/a/1.0.0/abc"), &github));
+        assert!(!is_from_registry(&resolved("@acme/a", "1.0.0", "https://npm.pkg.github.com/download/@acme/b/1.0.0/abc"), &github));
+    }
+
+    #[test]
+    fn sees_a_replaced_artifact() {
+        let old = LockedPackage { integrity: None, ..resolved("a", "1.0.0", "https://x.test/a") };
+        let pinned = LockedPackage { integrity: Some("sha512-a".to_string()), ..old.clone() };
+        let moved = resolved("a", "1.0.0", "https://y.test/a");
+        assert_eq!(replaced_artifacts(&[old.clone()], &[pinned.clone()]), []);
+        assert_eq!(replaced_artifacts(&[pinned], &[old.clone()]).len(), 1);
+        assert_eq!(replaced_artifacts(&[old.clone()], &[moved.clone()]), [moved.clone()]);
+        assert_eq!(changed_packages(&[old], &[moved]), []);
+    }
+
+    #[test]
+    fn finds_the_copy_each_workspace_uses() {
+        let lock = lock(r#"{"":{"dependencies":{"a":"^1","local":"file:x"},"devDependencies":{"alias":"npm:@acme/b@~2"}},
+            "w/x":{"optionalDependencies":{"a":"2","gone":"1"}},"node_modules/a":{"version":"1.1.0"},
+            "node_modules/alias":{"version":"2.0.0"},"w/node_modules/a":{"version":"2.0.0"},"node_modules/local":{"version":"1.0.0"}}"#);
+        let found = direct_dependencies(packages_of(&lock).unwrap()).unwrap();
+        let shown: Vec<String> = found.iter().map(|found| format!("{} {} {} {} {}", found.name, found.declared_as, found.spec, found.path, found.version)).collect();
+        assert_eq!(shown, ["@acme/b alias npm:@acme/b@~2 node_modules/alias 2.0.0", "a a ^1 node_modules/a 1.1.0", "a a 2 w/node_modules/a 2.0.0"]);
+    }
+}
