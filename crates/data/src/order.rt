@@ -1,3 +1,4 @@
+#![dialect(Rust)]
 //! JavaScript's two orders of text. The original sorts with both, and its output shows it.
 
 use std::cmp::Ordering;

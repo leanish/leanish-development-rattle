@@ -3,7 +3,7 @@
 use std::fmt;
 
 /// Why something couldn't be done. Nothing may read it as "there was nothing to do".
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
 pub struct Failure {
     message: String,
 }

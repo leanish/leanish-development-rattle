@@ -1,3 +1,4 @@
+#![dialect(Rust)]
 //! YAML documents as the original's `yaml` package (2.9) reads them: the same problems, the same
 //! comment beside a value and, in bytes, the same positions, which edits rely on.
 //!

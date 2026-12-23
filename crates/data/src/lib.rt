@@ -1,4 +1,4 @@
-#![dialect(Rust)]
+#![targets("x86_64-linux")]
 //! The data formats the tools read and write, each limited to what they need: anything outside
 //! that is an error, never a guess.
 

@@ -1,3 +1,4 @@
+#![dialect(Rust)]
 //! Points in time to the millisecond, in UTC, written and read as JavaScript's `Date` does.
 
 const SECOND: i64 = 1000;

@@ -1,3 +1,4 @@
+#![dialect(Rust)]
 //! YAML's second step: tokens built into a tree of collections and values, each still with the
 //! spaces, comments and line ends around it. It follows the parser of the original's `yaml`
 //! package (2.9), misplaced tokens included: they stay in the tree, and the next step reports them.

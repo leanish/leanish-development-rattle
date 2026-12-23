@@ -1,3 +1,4 @@
+#![dialect(Rust)]
 //! Maven's XML (POMs, `maven-metadata.xml`) as data, the way the original's `fast-xml-parser` reads
 //! it under fixed budgets: a size cap, a nesting limit, and DOCTYPE entities kept few, small and
 //! rarely expanded (nothing external is read). Entities, numeric character references and CDATA are

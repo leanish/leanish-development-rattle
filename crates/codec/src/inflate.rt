@@ -1,14 +1,15 @@
 //! Deflate's unpacking (RFC 1951). It refuses exactly what zlib refuses, in zlib's words.
 
+use std::marker::Unconditional;
+
 use data::failure::{fail, Outcome};
 
 /// How far back a copy may reach.
 const WINDOW: usize = 32 * 1024;
 /// How much is unpacked before it's passed on.
 const PIECE: usize = 64 * 1024;
-const LONGEST_CODE: usize = 15;
 /// Codes up to this long are looked up at once; longer ones are rare.
-const QUICK: u32 = 10;
+const QUICK: usize = 10;
 
 const LENGTH_BASES: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
@@ -24,12 +25,15 @@ const DISTANCE_EXTRA: [u8; 30] = [
 const LENGTHS_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
 /// The packed bytes, read bit by bit from each byte's low end.
+#[derive(Drop)]
 pub struct Bits<'a> {
     bytes: &'a [u8],
     /// The next byte to load.
     at: usize,
     held: u64,
     count: u32,
+    /// The held bits are the last ones loaded.
+    ghost loaded: { (at ≤ length bytes.now) × (count ≤ 64) × (count / 8 ≤ at) },
 }
 
 impl<'a> Bits<'a> {
@@ -38,14 +42,18 @@ impl<'a> Bits<'a> {
     }
 
     /// Up to 32 bits as a number.
-    pub fn take(&mut self, count: u32) -> Outcome<u32> {
+    pub fn take(&mut self, count: u32) -> Outcome<u32>
+        requires { count ≤ 32 }
+    {
         self.load();
         if self.count < count {
             return fail("unexpected end of file".to_string());
         }
-        let value = self.held & ((1u64 << count) - 1);
+        // For no bits the shift is by 32, which leaves an empty mask.
+        let mask = u32::MAX.checked_shr(32 - count).unwrap_or(0);
+        let value = (self.held % 0x1_0000_0000) as u32 & mask;
         self.skip(count);
-        Ok(value as u32)
+        Ok(value)
     }
 
     /// Drops what is left of the current byte.
@@ -54,12 +62,15 @@ impl<'a> Bits<'a> {
     }
 
     /// Where the next unread byte is. Only for a position between two bytes.
-    pub fn position(&self) -> usize {
+    pub fn position(&self) -> usize
+        ensures { result ≤ length self.now.bytes.now }
+    {
         self.at - (self.count / 8) as usize
     }
 
+    /// The bytes from `start` to `end`, or none if there are no such.
     pub fn between(&self, start: usize, end: usize) -> &'a [u8] {
-        &self.bytes[start..end]
+        self.bytes.get(start..end).unwrap_or(&[])
     }
 
     /// The next byte, which stays unread.
@@ -75,8 +86,11 @@ impl<'a> Bits<'a> {
         }
     }
 
-    fn skip(&mut self, count: u32) {
-        self.held >>= count;
+    fn skip(&mut self, count: u32)
+        requires { count ≤ self.old.count }
+    {
+        // All 64 may go at once, which is no shift.
+        self.held = self.held.checked_shr(count).unwrap_or(0);
         self.count -= count;
     }
 
@@ -94,7 +108,7 @@ impl<'a> Bits<'a> {
 }
 
 /// Unpacks one deflate stream, passing the bytes on in pieces.
-pub fn inflate<F: FnMut(&[u8]) -> Outcome<()>>(bits: &mut Bits<'_>, sink: &mut F) -> Outcome<()> {
+pub fn inflate<F: FnMut(&[u8]) -> Outcome<()> + Unconditional>(bits: &mut Bits<'_>, sink: &mut F) -> Outcome<()> {
     let mut out = Output { bytes: Vec::new(), passed: 0 };
     loop {
         let is_last = bits.take(1)? == 1;
@@ -114,13 +128,15 @@ pub fn inflate<F: FnMut(&[u8]) -> Outcome<()>>(bits: &mut Bits<'_>, sink: &mut F
 }
 
 /// The unpacked bytes that a copy may still need, and those not passed on yet.
+#[derive(Drop)]
 struct Output {
     bytes: Vec<u8>,
     passed: usize,
+    ghost ahead: { passed ≤ length bytes },
 }
 
 impl Output {
-    fn pass_on<F: FnMut(&[u8]) -> Outcome<()>>(&mut self, sink: &mut F) -> Outcome<()> {
+    fn pass_on<F: FnMut(&[u8]) -> Outcome<()> + Unconditional>(&mut self, sink: &mut F) -> Outcome<()> {
         if self.bytes.len() - self.passed < PIECE {
             return Ok(());
         }
@@ -136,16 +152,17 @@ impl Output {
             return fail("invalid distance too far back".to_string());
         }
         let start = self.bytes.len() - distance;
-        // A copy may reach into what it is itself writing.
-        for i in start..start + length {
-            let byte = self.bytes[i];
-            self.bytes.push(byte);
+        // A copy may reach into what it is itself writing, so each byte is there by the time it's read.
+        for i in 0..length {
+            if let Some(byte) = self.bytes.get(start.saturating_add(i)).copied() {
+                self.bytes.push(byte);
+            }
         }
         Ok(())
     }
 }
 
-fn stored<F: FnMut(&[u8]) -> Outcome<()>>(bits: &mut Bits<'_>, out: &mut Output, sink: &mut F) -> Outcome<()> {
+fn stored<F: FnMut(&[u8]) -> Outcome<()> + Unconditional>(bits: &mut Bits<'_>, out: &mut Output, sink: &mut F) -> Outcome<()> {
     bits.align();
     let lengths = bits.take(32)?;
     let length = lengths & 0xffff;
@@ -156,7 +173,7 @@ fn stored<F: FnMut(&[u8]) -> Outcome<()>>(bits: &mut Bits<'_>, out: &mut Output,
     out.pass_on(sink)
 }
 
-fn compressed<F: FnMut(&[u8]) -> Outcome<()>>(
+fn compressed<F: FnMut(&[u8]) -> Outcome<()> + Unconditional>(
     bits: &mut Bits<'_>,
     literals: &Codes,
     distances: &Codes,
@@ -174,12 +191,12 @@ fn compressed<F: FnMut(&[u8]) -> Outcome<()>>(
             return out.pass_on(sink);
         } else {
             let length = match LENGTH_BASES.get(symbol - 257) {
-                Some(base) => *base as usize + bits.take(LENGTH_EXTRA[symbol - 257] as u32)? as usize,
+                Some(base) => *base as usize + bits.take(extra(&LENGTH_EXTRA, symbol - 257))? as usize,
                 None => return fail("invalid literal/length code".to_string()),
             };
             let code = distances.next(bits)?.map_or(DISTANCE_BASES.len(), |code| code as usize);
             let distance = match DISTANCE_BASES.get(code) {
-                Some(base) => *base as usize + bits.take(DISTANCE_EXTRA[code] as u32)? as usize,
+                Some(base) => *base as usize + bits.take(extra(&DISTANCE_EXTRA, code))? as usize,
                 None => return fail("invalid distance code".to_string()),
             };
             out.copy(distance, length)?;
@@ -188,10 +205,23 @@ fn compressed<F: FnMut(&[u8]) -> Outcome<()>>(
     }
 }
 
+/// How many more bits a length or a distance has. No entry is over 13.
+fn extra(table: &[u8], index: usize) -> u32
+    ensures { result < 16 }
+{
+    (table.get(index).copied().unwrap_or(0) % 16) as u32
+}
+
 fn fixed_literals() -> Outcome<Codes> {
-    let mut lengths = vec![8u8; 288];
-    lengths[144..256].fill(9);
-    lengths[256..280].fill(7);
+    let mut lengths = Vec::new();
+    for symbol in 0..288 {
+        lengths.push(match symbol {
+            0..=143 => 8u8,
+            144..=255 => 9,
+            256..=279 => 7,
+            _ => 8,
+        });
+    }
     Codes::of(&lengths, "invalid literal/lengths set")
 }
 
@@ -208,17 +238,22 @@ fn codes(bits: &mut Bits<'_>) -> Outcome<(Codes, Codes)> {
         return fail("too many length or distance symbols".to_string());
     }
     let mut code_lengths = [0u8; 19];
-    for place in &LENGTHS_ORDER[..given] {
-        code_lengths[*place] = bits.take(3)? as u8;
+    for place in LENGTHS_ORDER.iter().take(given) {
+        let length = low_byte(bits.take(3)?);
+        if let Some(own) = code_lengths.get_mut(*place) {
+            *own = length;
+        }
     }
     let lengths = lengths(bits, &code_lengths, literals + distances)?;
-    if lengths[256] == 0 {
+    if lengths.get(256).copied().unwrap_or(0) == 0 {
         return fail("invalid code -- missing end-of-block".to_string());
     }
-    Ok((
-        Codes::of(&lengths[..literals], "invalid literal/lengths set")?,
-        Codes::of(&lengths[literals..], "invalid distances set")?,
-    ))
+    let (literals, distances) = lengths.split_at_checked(literals).unwrap_or((&lengths, &[]));
+    Ok((Codes::of(literals, "invalid literal/lengths set")?, Codes::of(distances, "invalid distances set")?))
+}
+
+fn low_byte(number: u32) -> u8 {
+    number.to_le_bytes()[0]
 }
 
 fn lengths(bits: &mut Bits<'_>, code_lengths: &[u8], total: usize) -> Outcome<Vec<u8>> {
@@ -235,20 +270,20 @@ fn lengths(bits: &mut Bits<'_>, code_lengths: &[u8], total: usize) -> Outcome<Ve
     }
     let mut lengths: Vec<u8> = Vec::new();
     while lengths.len() < total {
-        let symbol = codes.next(bits)?.unwrap_or(0) as u8;
+        let symbol = low_byte(codes.next(bits)?.unwrap_or(0) as u32);
         let (length, times) = match symbol {
-            16 => match lengths.last() {
-                Some(last) => (*last, 3 + bits.take(2)?),
+            16 => match lengths.last().copied() {
+                Some(last) => (last, bits.take(2)?.saturating_add(3)),
                 None => {
                     bits.take(2)?;
                     return fail("invalid bit length repeat".to_string());
                 }
             },
-            17 => (0, 3 + bits.take(3)?),
-            18 => (0, 11 + bits.take(7)?),
+            17 => (0, bits.take(3)?.saturating_add(3)),
+            18 => (0, bits.take(7)?.saturating_add(11)),
             _ => (symbol, 1),
         };
-        if lengths.len() + times as usize > total {
+        if times as usize > total - lengths.len() {
             return fail("invalid bit length repeat".to_string());
         }
         for _ in 0..times {
@@ -259,47 +294,44 @@ fn lengths(bits: &mut Bits<'_>, code_lengths: &[u8], total: usize) -> Outcome<Ve
 }
 
 /// A canonical Huffman code.
+#[derive(Drop)]
 struct Codes {
-    /// For the next `QUICK` bits, a code's symbol and length as `symbol << 4 | length`, or 0.
-    quick: Vec<u16>,
+    /// For the next `QUICK` bits, a code's symbol and length as `symbol * 16 + length`, or 0.
+    quick: [u16; 1024],
     /// How many codes have each length.
-    counts: [u16; LONGEST_CODE + 1],
+    counts: [usize; 16],
     /// The symbols in their codes' order.
     symbols: Vec<u16>,
     is_incomplete: bool,
 }
 
 impl Codes {
-    /// The code in which each symbol has its given length, 0 for none.
+    /// The code in which each symbol has its given length, 0 for none and at most 15.
     fn of(lengths: &[u8], problem: &str) -> Outcome<Codes> {
-        let mut counts = [0u16; LONGEST_CODE + 1];
-        for length in lengths {
-            counts[*length as usize] += 1;
-        }
-        counts[0] = 0;
-        let mut left: i32 = 1;
-        for count in &counts[1..] {
-            left = left * 2 - *count as i32;
-            if left < 0 {
-                return fail(problem.to_string());
+        let mut counts = [0usize; 16];
+        let mut symbols = Vec::new();
+        let mut room: usize = 1;
+        for length in 1..16 {
+            let mut count: usize = 0;
+            let mut symbol: u16 = 0;
+            // There are at most 288 symbols, so nothing here wraps.
+            for own in lengths {
+                if *own as usize == length {
+                    symbols.push(symbol);
+                    count = count.wrapping_add(1);
+                }
+                symbol = symbol.wrapping_add(1);
             }
+            counts[length] = count;
+            room = match room.wrapping_mul(2).checked_sub(count) {
+                Some(room) => room,
+                None => return fail(problem.to_string()),
+            };
         }
         // zlib accepts an incomplete code only if it has a single code of one bit, or none.
-        let is_incomplete = left > 0;
-        if is_incomplete && counts[2..].iter().any(|count| *count > 0) {
+        let is_incomplete = room > 0;
+        if is_incomplete && symbols.len() != counts[1] {
             return fail(problem.to_string());
-        }
-
-        let mut starts = [0usize; LONGEST_CODE + 2];
-        for length in 1..=LONGEST_CODE {
-            starts[length + 1] = starts[length] + counts[length] as usize;
-        }
-        let mut symbols = vec![0u16; starts[LONGEST_CODE + 1]];
-        for (symbol, length) in lengths.iter().enumerate() {
-            if *length > 0 {
-                symbols[starts[*length as usize]] = symbol as u16;
-                starts[*length as usize] += 1;
-            }
         }
         Ok(Codes { quick: quick(&counts, &symbols), counts, symbols, is_incomplete })
     }
@@ -307,47 +339,51 @@ impl Codes {
     /// The next symbol, or `None` if no code starts with these bits.
     fn next(&self, bits: &mut Bits<'_>) -> Outcome<Option<u16>> {
         bits.load();
-        let entry = self.quick[(bits.held & ((1 << QUICK) - 1)) as usize];
-        let length = (entry & 15) as u32;
+        let entry = self.quick[(bits.held % 1024) as usize];
+        let length = (entry % 16) as u32;
         if length > 0 && length <= bits.count {
             bits.skip(length);
-            return Ok(Some(entry >> 4));
+            return Ok(Some(entry / 16));
         }
-        let (mut code, mut first, mut index) = (0usize, 0usize, 0usize);
-        for length in 1..=LONGEST_CODE {
-            code |= bits.take(1)? as usize;
-            let count = self.counts[length] as usize;
-            if code < first + count {
-                return Ok(Some(self.symbols[index + code - first]));
+        // How far the bits so far are past the first code of their length, and where its symbol is. Both are below
+        // 2^16, so nothing here wraps.
+        let (mut past, mut index) = (0usize, 0usize);
+        for length in 1..16 {
+            past = past.wrapping_mul(2) | bits.take(1)? as usize;
+            let count = self.counts[length];
+            if past < count {
+                return Ok(self.symbols.get(index.wrapping_add(past)).copied());
             }
             // Only a single code of one bit, or none, leaves bits that no code starts with.
             if self.is_incomplete {
                 return Ok(None);
             }
-            index += count;
-            first = (first + count) * 2;
-            code *= 2;
+            past -= count;
+            index = index.wrapping_add(count);
         }
         Ok(None)
     }
 }
 
 /// The table for `Codes::quick`.
-fn quick(counts: &[u16; LONGEST_CODE + 1], symbols: &[u16]) -> Vec<u16> {
-    let mut table = vec![0u16; 1 << QUICK];
+fn quick(counts: &[usize; 16], symbols: &[u16]) -> [u16; 1024] {
+    let mut table = [0u16; 1024];
     let mut code: u32 = 0;
-    let mut index = 0;
-    for length in 1..=QUICK {
-        for _ in 0..counts[length as usize] {
-            let mut place = (code.reverse_bits() >> (32 - length)) as usize;
-            while place < table.len() {
-                table[place] = symbols[index] << 4 | length as u16;
-                place += 1 << length;
+    let mut index: usize = 0;
+    for length in 1..QUICK + 1 {
+        let step = 1usize << length;
+        for _ in 0..counts[length] {
+            let symbol = symbols.get(index).copied().unwrap_or(0);
+            // The stream has a code's first bit lowest, so its bits are reversed.
+            let mut place = (code.reverse_bits() >> (32 - length as u32)) as usize;
+            while place < 1024 {
+                table[place] = symbol.wrapping_mul(16) | length as u16;
+                place = place.saturating_add(step);
             }
-            code += 1;
-            index += 1;
+            code = code.wrapping_add(1);
+            index = index.wrapping_add(1);
         }
-        code *= 2;
+        code = code.wrapping_mul(2);
     }
     table
 }

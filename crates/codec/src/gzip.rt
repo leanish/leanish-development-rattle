@@ -1,12 +1,14 @@
 //! Reading gzip (RFC 1952) as Node's `createGunzip` does: its error messages are zlib's.
 
+use std::marker::Unconditional;
+
 use data::failure::{fail, Outcome};
 
 use crate::inflate::{inflate, Bits};
 
 /// Unpacks every member of `packed` in order, passing the bytes on in pieces as they come, so an
 /// archive needn't fit in memory twice. It stops at the first `Err` that `sink` gives.
-pub fn gunzip<F: FnMut(&[u8]) -> Outcome<()>>(packed: &[u8], sink: &mut F) -> Outcome<()> {
+pub fn gunzip<F: FnMut(&[u8]) -> Outcome<()> + Unconditional>(packed: &[u8], sink: &mut F) -> Outcome<()> {
     let crc = CrcTable::new();
     let mut bits = Bits::new(packed);
     loop {
@@ -15,7 +17,7 @@ pub fn gunzip<F: FnMut(&[u8]) -> Outcome<()>>(packed: &[u8], sink: &mut F) -> Ou
         let mut length: u32 = 0;
         inflate(&mut bits, &mut |piece: &[u8]| {
             check = crc.update(check, piece);
-            length = length.wrapping_add(piece.len() as u32);
+            length = length.wrapping_add((piece.len() % 0x1_0000_0000) as u32);
             sink(piece)
         })?;
         bits.align();
@@ -73,26 +75,28 @@ fn header(bits: &mut Bits<'_>, crc: &CrcTable) -> Outcome<()> {
     Ok(())
 }
 
+#[derive(Drop)]
 struct CrcTable {
-    entries: Vec<u32>,
+    entries: [u32; 256],
 }
 
 impl CrcTable {
     fn new() -> CrcTable {
-        let entry = |byte: u32| {
-            let mut value = byte;
+        let mut entries = [0u32; 256];
+        for byte in 0..256 {
+            let mut value = byte as u32;
             for _ in 0..8 {
-                value = if value & 1 == 1 { (value >> 1) ^ 0xedb8_8320 } else { value >> 1 };
+                value = if value % 2 == 1 { (value >> 1) ^ 0xedb8_8320 } else { value >> 1 };
             }
-            value
-        };
-        CrcTable { entries: (0..256).map(entry).collect() }
+            entries[byte] = value;
+        }
+        CrcTable { entries }
     }
 
     fn update(&self, check: u32, bytes: &[u8]) -> u32 {
         let mut check = check;
-        for byte in bytes {
-            check = (check >> 8) ^ self.entries[((check ^ *byte as u32) & 0xff) as usize];
+        for &byte in bytes {
+            check = (check >> 8) ^ self.entries[((check ^ byte as u32) % 256) as usize];
         }
         check
     }

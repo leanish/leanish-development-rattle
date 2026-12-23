@@ -1,3 +1,4 @@
+#![dialect(Rust)]
 //! JSON as JavaScript reads and writes it: `JSON.parse`, `JSON.stringify` and the order of an
 //! object's keys, so files and hidden blocks come out byte for byte like the original's.
 

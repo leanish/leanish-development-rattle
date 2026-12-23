@@ -1,3 +1,4 @@
+#![dialect(Rust)]
 //! YAML's first step: a text cut into tokens. It follows the lexer of the original's `yaml` package
 //! (2.9) state by state, because what counts as a value, a comment or an error decides which
 //! dependencies get checked. Every position is in bytes.

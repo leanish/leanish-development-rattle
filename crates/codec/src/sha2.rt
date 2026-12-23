@@ -2,87 +2,111 @@
 
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     // SHA-256's constants are the high halves of SHA-512's.
-    let mut state = STARTS.map(|start| (start >> 32) as u32);
-    let (blocks, tail) = padded(bytes, 64);
-    for block in bytes[..blocks].chunks(64) {
+    let mut state = [0u32; 8];
+    for i in 0..8 {
+        state[i] = high(STARTS[i]);
+    }
+    let (blocks, rest) = bytes.as_chunks::<64>();
+    for block in blocks {
         mix256(&mut state, block);
     }
-    for block in tail.chunks(64) {
+    let tail = padded(rest, 64, 56, &bits_in(bytes).to_be_bytes());
+    for block in tail.as_chunks::<64>().0 {
         mix256(&mut state, block);
     }
     let mut digest = [0u8; 32];
-    for (i, word) in state.iter().enumerate() {
-        digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    for i in 0..32 {
+        digest[i] = state[i / 4].to_be_bytes()[i % 4];
     }
     digest
 }
 
 pub fn sha512(bytes: &[u8]) -> [u8; 64] {
     let mut state = STARTS;
-    let (blocks, tail) = padded(bytes, 128);
-    for block in bytes[..blocks].chunks(128) {
+    let (blocks, rest) = bytes.as_chunks::<128>();
+    for block in blocks {
         mix512(&mut state, block);
     }
-    for block in tail.chunks(128) {
+    let tail = padded(rest, 128, 112, &(bits_in(bytes) as u128).to_be_bytes());
+    for block in tail.as_chunks::<128>().0 {
         mix512(&mut state, block);
     }
     let mut digest = [0u8; 64];
-    for (i, word) in state.iter().enumerate() {
-        digest[i * 8..i * 8 + 8].copy_from_slice(&word.to_be_bytes());
+    for i in 0..64 {
+        digest[i] = state[i / 8].to_be_bytes()[i % 8];
     }
     digest
 }
 
 pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut block = [0u8; 64];
     if key.len() > 64 {
-        block[..32].copy_from_slice(&sha256(key));
-    } else {
-        block[..key.len()].copy_from_slice(key);
+        return keyed(&sha256(key), message);
     }
-    let mut inner = block.map(|byte| byte ^ 0x36).to_vec();
-    inner.extend_from_slice(message);
-    let mut outer = block.map(|byte| byte ^ 0x5c).to_vec();
-    outer.extend_from_slice(&sha256(&inner));
-    sha256(&outer)
+    keyed(key, message)
+}
+
+/// HMAC with a key that fits in a block.
+fn keyed(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let inner = sha256(&masked(key, 0x36, message));
+    sha256(&masked(key, 0x5c, &inner))
+}
+
+/// A block of the key, with zeros after it, combined with `mask`, and then the message.
+fn masked(key: &[u8], mask: u8, message: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for i in 0..64 {
+        bytes.push(key.get(i).copied().unwrap_or(0) ^ mask);
+    }
+    bytes.extend_from_slice(message);
+    bytes
 }
 
 /// Lower-case hexadecimal.
 pub fn hex(bytes: &[u8]) -> String {
     let mut text = String::new();
-    for byte in bytes {
-        text.push(HEX[(byte >> 4) as usize] as char);
-        text.push(HEX[(byte & 15) as usize] as char);
+    for &byte in bytes {
+        text.push(HEX[(byte / 16) as usize] as char);
+        text.push(HEX[(byte % 16) as usize] as char);
     }
     text
 }
 
-const HEX: &[u8] = b"0123456789abcdef";
+const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// How many bytes are in whole blocks, and the rest with its padding, which is one block or two.
-fn padded(bytes: &[u8], block: usize) -> (usize, Vec<u8>) {
-    let whole = bytes.len() - bytes.len() % block;
-    let mut tail = bytes[whole..].to_vec();
-    tail.push(0x80);
-    // The length in bits ends the last block, in a field of an eighth of it.
-    while tail.len() % block != block - block / 8 {
-        tail.push(0);
-    }
-    let length = (bytes.len() as u128 * 8).to_be_bytes();
-    tail.extend_from_slice(&length[16 - block / 8..]);
-    (whole, tail)
+/// The length in bits. It can't wrap in practice, since memory holds far fewer than 2^61 bytes.
+fn bits_in(bytes: &[u8]) -> u64 {
+    (bytes.len() as u64).wrapping_mul(8)
 }
 
-fn mix256(state: &mut [u32; 8], block: &[u8]) {
+/// The last bytes with their padding: a one bit, zeros up to `place` in the last block, and there the length.
+fn padded(rest: &[u8], block: usize, place: usize, length: &[u8]) -> Vec<u8>
+    requires { 0 < block }
+{
+    let mut tail = rest.to_vec();
+    tail.push(0x80);
+    while tail.len() % block != place {
+        tail.push(0);
+    }
+    tail.extend_from_slice(length);
+    tail
+}
+
+/// The high half of a word.
+fn high(word: u64) -> u32 {
+    let [first, second, third, fourth, _, _, _, _] = word.to_be_bytes();
+    u32::from_be_bytes([first, second, third, fourth])
+}
+
+fn mix256(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut words = [0u32; 64];
     for i in 0..16 {
         words[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
     }
-    for i in 16..64 {
-        let (early, late) = (words[i - 15], words[i - 2]);
-        words[i] = words[i - 16]
+    for i in 0..48 {
+        let (early, late) = (words[i + 1], words[i + 14]);
+        words[i + 16] = words[i]
             .wrapping_add(early.rotate_right(7) ^ early.rotate_right(18) ^ (early >> 3))
-            .wrapping_add(words[i - 7])
+            .wrapping_add(words[i + 9])
             .wrapping_add(late.rotate_right(17) ^ late.rotate_right(19) ^ (late >> 10));
     }
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
@@ -90,7 +114,7 @@ fn mix256(state: &mut [u32; 8], block: &[u8]) {
         let first = h
             .wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
             .wrapping_add((e & f) ^ (!e & g))
-            .wrapping_add((ROUNDS[i] >> 32) as u32)
+            .wrapping_add(high(ROUNDS[i]))
             .wrapping_add(words[i]);
         let second = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22))
             .wrapping_add((a & b) ^ (a & c) ^ (b & c));
@@ -109,20 +133,19 @@ fn mix256(state: &mut [u32; 8], block: &[u8]) {
     }
 }
 
-fn mix512(state: &mut [u64; 8], block: &[u8]) {
+fn mix512(state: &mut [u64; 8], block: &[u8; 128]) {
     let mut words = [0u64; 80];
     for i in 0..16 {
-        let mut word = 0u64;
-        for byte in &block[i * 8..i * 8 + 8] {
-            word = word << 8 | *byte as u64;
-        }
-        words[i] = word;
+        words[i] = u64::from_be_bytes([
+            block[i * 8], block[i * 8 + 1], block[i * 8 + 2], block[i * 8 + 3],
+            block[i * 8 + 4], block[i * 8 + 5], block[i * 8 + 6], block[i * 8 + 7],
+        ]);
     }
-    for i in 16..80 {
-        let (early, late) = (words[i - 15], words[i - 2]);
-        words[i] = words[i - 16]
+    for i in 0..64 {
+        let (early, late) = (words[i + 1], words[i + 14]);
+        words[i + 16] = words[i]
             .wrapping_add(early.rotate_right(1) ^ early.rotate_right(8) ^ (early >> 7))
-            .wrapping_add(words[i - 7])
+            .wrapping_add(words[i + 9])
             .wrapping_add(late.rotate_right(19) ^ late.rotate_right(61) ^ (late >> 6));
     }
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;

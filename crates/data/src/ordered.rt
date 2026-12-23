@@ -1,3 +1,4 @@
+#![dialect(Rust)]
 //! JavaScript's `Map` and `Set` with text keys: they keep the order in which keys were first added,
 //! and the original's output shows it.
 

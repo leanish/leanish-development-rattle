@@ -1,7 +1,7 @@
 //! Base64, in the two alphabets the tools write, and read as leniently as Node does.
 
-const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const URL_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const URL_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 pub fn encode(bytes: &[u8]) -> String {
     let mut text = digits(bytes, ALPHABET);
@@ -20,8 +20,10 @@ pub fn encode_url(bytes: &[u8]) -> String {
 /// the first `=` and never fails, so whoever needs strict input checks the text first.
 pub fn decode(text: &str) -> Vec<u8> {
     let mut bytes = Vec::new();
+    // The last digits, the newest in the low bits.
     let mut held: u32 = 0;
-    let mut count = 0;
+    // The next digit's place in its group of four, which gives three bytes.
+    let mut place: u32 = 0;
     for byte in text.bytes() {
         if byte == b'=' {
             break;
@@ -29,28 +31,47 @@ pub fn decode(text: &str) -> Vec<u8> {
         let Some(digit) = value(byte) else {
             continue;
         };
-        held = (held << 6 | digit) & 0xffff;
-        count += 6;
-        if count >= 8 {
-            count -= 8;
-            bytes.push((held >> count) as u8);
+        held = held.wrapping_mul(64) | digit;
+        match place {
+            0 => {}
+            1 => bytes.push(low_byte(held >> 4)),
+            2 => bytes.push(low_byte(held >> 2)),
+            _ => bytes.push(low_byte(held)),
         }
+        place = (place + 1) % 4;
     }
     bytes
 }
 
-fn digits(bytes: &[u8], alphabet: &[u8]) -> String {
+fn low_byte(number: u32) -> u8 {
+    number.to_le_bytes()[0]
+}
+
+fn digits(bytes: &[u8], alphabet: &[u8; 64]) -> String {
     let mut text = String::new();
-    for group in bytes.chunks(3) {
-        let mut held: u32 = 0;
-        for i in 0..3 {
-            held = held << 8 | group.get(i).copied().unwrap_or(0) as u32;
+    let (groups, rest) = bytes.as_chunks::<3>();
+    for &[first, second, third] in groups {
+        for digit in group(first, second, third) {
+            text.push(alphabet[digit % 64] as char);
         }
-        for i in 0..group.len() + 1 {
-            text.push(alphabet[(held >> (18 - 6 * i) & 63) as usize] as char);
+    }
+    let last = match rest {
+        &[first] => Some((group(first, 0, 0), 2)),
+        &[first, second] => Some((group(first, second, 0), 3)),
+        _ => None,
+    };
+    if let Some((digits, count)) = last {
+        for digit in digits.iter().take(count) {
+            text.push(alphabet[*digit % 64] as char);
         }
     }
     text
+}
+
+/// Three bytes as four digits, each in the low six bits of a number.
+fn group(first: u8, second: u8, third: u8) -> [usize; 4] {
+    let held = u32::from_be_bytes([0, first, second, third]) as usize;
+    [held >> 18, held >> 12, held >> 6, held]
 }
 
 fn value(digit: u8) -> Option<u32> {

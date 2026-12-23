@@ -1,3 +1,4 @@
+#![dialect(Rust)]
 //! What the tools need to know about URLs as text.
 
 /// Whether `text` is an HTTP or HTTPS URL with nothing but a host, a port and a path, written just as
