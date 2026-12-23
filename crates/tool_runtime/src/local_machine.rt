@@ -1,0 +1,242 @@
+//! A person's machine, as the tools use it: it runs only the OSV-Scanner that was checked, and doesn't ask GitHub twice
+//! for the same repository's advisories within an hour. What both need is kept where no sandboxed command can write.
+
+use std::time::Duration;
+
+use codec::sha2::{hex, sha256};
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::moment::Moment;
+use gate::scanner_install::{ScannerPin, ScannerProgram};
+use pattern::pattern;
+use platform::files::{self, Entry, Kind};
+use platform::http::{Request, Response, Unanswered};
+use platform::machine::{Machine, Running};
+use platform::paths;
+use platform::process::{Command, Environment, Finished};
+use platform::time;
+
+use crate::trusted_places::trusted_path;
+
+const KEPT_FOR_MILLISECONDS: i64 = 60 * 60 * 1000;
+
+pattern!(ADVISORIES, r"^https:\/\/api\.github\.com\/repos\/[^\/?]+\/[^\/?]+\/security-advisories\?", "");
+
+#[derive(Drop)]
+pub struct LocalMachine<'a> {
+    machine: &'a dyn Machine,
+    program: ScannerProgram,
+    /// The scanner's real path.
+    scanner: String,
+    /// The folder with the advisories.
+    advisories: String,
+}
+
+impl<'a> LocalMachine<'a> {
+    /// Installs the scanner under `state`, unless it's there and right. `writable` are the folders that sandboxed commands
+    /// can write to.
+    #[unconfined]
+    pub fn new(machine: &'a dyn Machine, pin: ScannerPin, state: &str, writable: &[String]) -> Outcome<LocalMachine<'a>> {
+        let program = pin.for_machine(machine)?;
+        let tools = trusted_path(&paths::join(&[state, "tools", &format!("osv-scanner-{}", program.version)]), writable, "OSV-Scanner")?;
+        let advisories = trusted_path(&paths::join(&[state, "repository-advisories-v1"]), writable, "the repository-advisory cache")?;
+        let scanner = paths::join(&[&tools, "osv-scanner"]);
+        if !program.is_at(&scanner)? {
+            program.install(machine, &tools)?;
+        }
+        Ok(LocalMachine { machine, program, scanner, advisories })
+    }
+
+    /// What the gate has to be given as OSV-Scanner's program.
+    pub fn scanner(&self) -> &str {
+        &self.scanner
+    }
+
+    /// Where a request's answer is kept, if it's one for advisories. A private repository's are only for who could read
+    /// them, so the name depends on the token too.
+    fn place(&self, request: &Request) -> Option<String> {
+        if request.method != "GET" || !ADVISORIES.test(&request.url) {
+            return None;
+        }
+        let token = request.headers.iter().find(|(name, _)| name == "authorization").map(|(_, value)| value.as_str()).unwrap_or("");
+        let key = format!("{}:{}", hex(&sha256(token.as_bytes())), request.url.to_lowercase());
+        Some(paths::join(&[&self.advisories, &format!("{}.json", hex(&sha256(key.as_bytes())))]))
+    }
+
+    #[unconfined]
+    fn kept(&self, place: &str) -> Option<Json> {
+        // Something that isn't a file could lead elsewhere.
+        if !matches!(files::link_entry(place), Ok(Some(Entry { kind: Kind::File, .. }))) {
+            return None;
+        }
+        let entry = Json::parse(&files::read_text(place).ok()?).ok()?;
+        let fetched = Moment::read(entry.dig(&["fetchedAt"])?.as_text()?)?;
+        let age = self.machine.now().milliseconds.saturating_sub(fetched.milliseconds);
+        let advisories = entry.dig(&["advisories"]).filter(|advisories| advisories.as_list().is_some())?;
+        if (0..KEPT_FOR_MILLISECONDS).contains(&age) { Some(advisories.clone()) } else { None }
+    }
+
+    /// Without this it's only slower, so a failure isn't told.
+    #[unconfined]
+    fn keep(&self, place: &str, advisories: Json) -> Outcome<()> {
+        let entry = Json::Object(Object::of(vec![("fetchedAt", Json::text(&self.machine.now().iso())), ("advisories", advisories)]));
+        files::make_folders(&self.advisories)?;
+        let fresh = format!("{}.{}.tmp", place, time::uuid()?);
+        let written = files::write_new_private(&fresh, entry.compact().as_bytes()).and_then(|_| files::rename(&fresh, place));
+        files::remove(&fresh)?;
+        written
+    }
+}
+
+impl Machine for LocalMachine<'_> {
+    fn environment(&self) -> &Environment {
+        self.machine.environment()
+    }
+
+    #[unconfined]
+    fn run(&self, command: &Command) -> Outcome<Finished> {
+        if command.program == self.scanner && !self.program.is_at(&self.scanner)? {
+            return fail(format!("{} no longer matches OSV-Scanner {}'s pinned sha256; not running it", self.scanner, self.program.version));
+        }
+        self.machine.run(command)
+    }
+
+    fn start(&self, command: &Command) -> Outcome<Box<dyn Running>> {
+        self.machine.start(command)
+    }
+
+    #[unconfined]
+    fn request(&self, request: &Request) -> Result<Response, Unanswered> {
+        let Some(place) = self.place(request) else {
+            return self.machine.request(request);
+        };
+        if let Some(kept) = self.kept(&place) {
+            return Ok(Response { status: 200, headers: Vec::new(), body: kept.compact().into_bytes() });
+        }
+        let response = self.machine.request(request)?;
+        // One with a `link` is a page of several, which are only worth keeping together.
+        if response.status == 200 && response.header("link").is_none() {
+            if let Ok(advisories @ Json::List(_)) = response.json() {
+                let _ = self.keep(&place, advisories);
+            }
+        }
+        Ok(response)
+    }
+
+    fn now(&self) -> Moment {
+        self.machine.now()
+    }
+
+    fn pause(&self, duration: Duration) {
+        self.machine.pause(duration);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use platform::files::TemporaryFolder;
+
+    use super::*;
+    use crate::fake::{done, texts};
+
+    /// Answers with how many requests it got, and downloads `abc`.
+    #[derive(Drop)]
+    struct Counting {
+        environment: Environment,
+        requests: Mutex<u64>,
+        now: Mutex<&'static str>,
+        link: bool,
+    }
+
+    impl Machine for Counting {
+        fn environment(&self) -> &Environment {
+            &self.environment
+        }
+        fn run(&self, command: &Command) -> Outcome<Finished> {
+            if command.program == "curl" {
+                files::write(&command.arguments[4], b"abc")?;
+            }
+            Ok(Finished { code: 0, output: b"Linux x86_64".to_vec(), errors: Vec::new() })
+        }
+        fn request(&self, _request: &Request) -> Result<Response, Unanswered> {
+            let mut requests = self.requests.lock();
+            *requests += 1;
+            let headers = if self.link { vec![("link".to_string(), "<x>; rel=\"prev\"".to_string())] } else { Vec::new() };
+            Ok(Response { status: 200, headers, body: format!("[{}]", *requests).into_bytes() })
+        }
+        fn now(&self) -> Moment {
+            Moment::read(*self.now.lock()).unwrap()
+        }
+        fn pause(&self, _duration: Duration) {}
+    }
+
+    const PIN: ScannerPin = ScannerPin { version: "1.2.3", linux_amd64: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", darwin_arm64: "" };
+    const URL: &str = "https://api.github.com/repos/Acme/lib/security-advisories?per_page=100";
+
+    fn counting(link: bool) -> Counting {
+        Counting { environment: Environment::new(), requests: Mutex::new(0), now: Mutex::new("2026-01-31T00:00:00Z"), link }
+    }
+
+    fn asked(local: &LocalMachine, url: &str, token: &str) -> String {
+        match local.request(&Request::get(url).with_header("authorization", token)) {
+            Ok(response) => response.text(),
+            Err(_) => panic!("no answer"),
+        }
+    }
+
+    #[test]
+    fn runs_only_the_pinned_scanner() {
+        let folder = done(TemporaryFolder::new("local-"));
+        let machine = counting(false);
+        let local = done(LocalMachine::new(&machine, PIN, folder.path(), &[]));
+        assert_eq!(local.scanner(), folder.file("tools/osv-scanner-1.2.3/osv-scanner"));
+        let command = Command::new(local.scanner(), &[]);
+        assert!(local.run(&command).is_ok());
+        done(files::write(local.scanner(), b"changed"));
+        assert_eq!(local.run(&command).unwrap_err().message(), format!("{} no longer matches OSV-Scanner 1.2.3's pinned sha256; not running it", local.scanner()));
+        assert!(local.run(&Command::new("other", &[])).is_ok());
+        // The next run puts it right.
+        assert!(done(LocalMachine::new(&machine, PIN, folder.path(), &[])).run(&command).is_ok());
+        let writable = texts(&[folder.path()]);
+        assert!(LocalMachine::new(&machine, PIN, &folder.file("state"), &writable).unwrap_err().message().starts_with("OSV-Scanner would live in "));
+    }
+
+    #[test]
+    fn keeps_advisories_for_an_hour() {
+        let folder = done(TemporaryFolder::new("local-"));
+        let machine = counting(false);
+        let local = done(LocalMachine::new(&machine, PIN, folder.path(), &[]));
+        assert_eq!(asked(&local, URL, "one"), "[1]");
+        assert_eq!(asked(&local, &URL.replace("Acme", "acme"), "one"), "[1]");
+        *machine.now.lock() = "2026-01-31T00:59:59Z";
+        assert_eq!(asked(&local, URL, "one"), "[1]");
+        // Another token's are its own, and so is what isn't about advisories.
+        assert_eq!(asked(&local, URL, "two"), "[2]");
+        assert_eq!(asked(&local, "https://api.github.com/repos/acme/lib", "one"), "[3]");
+        assert_eq!(asked(&local, "https://api.github.com/repos/acme/lib", "one"), "[4]");
+        *machine.now.lock() = "2026-01-31T01:00:00Z";
+        assert_eq!(asked(&local, URL, "one"), "[5]");
+        // Nothing from before now, if the clock went back.
+        *machine.now.lock() = "2026-01-30T00:00:00Z";
+        assert_eq!(asked(&local, URL, "one"), "[6]");
+        // Nor through a link.
+        let names = done(files::names(&folder.file("repository-advisories-v1")));
+        for name in &names {
+            let path = folder.file(&format!("repository-advisories-v1/{}", name));
+            done(files::rename(&path, &folder.file(name)));
+            done(files::link(&folder.file(name), &path));
+        }
+        assert_eq!(names.len(), 2);
+        assert_eq!(asked(&local, URL, "one"), "[7]");
+    }
+
+    #[test]
+    fn keeps_no_single_pages() {
+        let folder = done(TemporaryFolder::new("local-"));
+        let machine = counting(true);
+        let local = done(LocalMachine::new(&machine, PIN, folder.path(), &[]));
+        assert_eq!((asked(&local, URL, "one"), asked(&local, URL, "one")), ("[1]".to_string(), "[2]".to_string()));
+    }
+}

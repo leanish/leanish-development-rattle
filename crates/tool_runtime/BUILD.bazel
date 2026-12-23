@@ -16,6 +16,7 @@ tested_library(
     foreign = True,
     test_modules = [
         "action_pins-tests",
+        "branches-tests",
         "ci_state-tests",
         "config-tests",
         "edit_checks-tests",
@@ -24,7 +25,10 @@ tested_library(
         "git_copies-tests",
         "github_requests-tests",
         "gradle_reference-tests",
+        "inventories-tests",
+        "keychain-tests",
         "local_files-tests",
+        "local_machine-tests",
         "manifests-tests",
         "npm_exact-tests",
         "npm_files-tests",
@@ -37,6 +41,9 @@ tested_library(
         "publication-tests",
         "publication_text-tests",
         "record_signature-tests",
+        "review-tests",
+        "trusted_places-tests",
         "undecided_moves-tests",
+        "world",
     ],
 )

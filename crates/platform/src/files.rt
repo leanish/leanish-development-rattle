@@ -169,6 +169,12 @@ pub fn write_new_private(path: &str, bytes: &[u8]) -> Outcome<()> {
     file.and_then(|mut file| file.write_all(bytes)).map_err(|error| failure(&error, "open", path))
 }
 
+/// Gives a file another name, at once: whoever opens `to` finds all of the old one or all of the new.
+#[unconfined]
+pub fn rename(from: &str, to: &str) -> Outcome<()> {
+    fs::rename(from, to).map_err(|error| failure(&error, "rename", from))
+}
+
 /// Removes a file, or a folder and all it holds, if it's there.
 #[unconfined]
 pub fn remove(path: &str) -> Outcome<()> {
@@ -182,7 +188,7 @@ pub fn remove(path: &str) -> Outcome<()> {
 
 /// The folder for temporary files, with links followed.
 #[unconfined]
-fn temporary_root() -> Outcome<String> {
+pub fn temporary_root() -> Outcome<String> {
     real_path(&std::env::var("TMPDIR").unwrap_or("/tmp".to_string()))
 }
 
@@ -208,6 +214,7 @@ impl TemporaryFolder {
     }
 
     /// Leaves it there for good.
+    #[unconfined]
     pub fn keep(mut self) {
         self.is_kept = true;
     }

@@ -1,0 +1,510 @@
+//! What both tools do between their runs that make pull requests: look at every open one of theirs, without letting what
+//! goes wrong with one stop the others. In this order:
+//!
+//! 1. If someone else pushed to it, or took its state out of its body, it's left alone.
+//! 2. If the default branch moved, the tool makes its plan again there, before anything else.
+//! 3. If CI hasn't finished, it waits; if it passed, the pull request is marked as ready.
+//! 4. If CI failed, the agent adapts the change, up to `MOST_ADAPTATIONS` times. After that it's closed.
+//!
+//! A tool may hold one as a draft. If a person marks it as ready, it's theirs, and it's left alone. One that only the gate's
+//! cooldown holds waits too, since nothing that the agent does makes a version older. Only 2 and 4 may need a model.
+
+use agent::github::{PullRequest, RequiredChecks};
+use agent::log::Level;
+use agent::workspace::{Prepared, Start};
+use data::failure::Outcome;
+use data::json::Json;
+
+use crate::ci_state::{ci_of, failing, is_only_held, unreported, Ci, Unreported};
+use crate::own_pr::{Ownership, State};
+use crate::publication::{own_open, Publication};
+use crate::record_signature::RecordTrust;
+
+/// How many times the agent may adapt a pull request before the tool gives it up.
+pub const MOST_ADAPTATIONS: u64 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reviewed {
+    LeftAlone,
+    Rebased,
+    Retired,
+    Pending,
+    MarkedReady,
+    AlreadyReady,
+    NoChecks,
+    ReadyMissingRequired,
+    Adapted,
+    AdaptationUnchanged,
+    Closed,
+    Held,
+    Graduated,
+    Deferred,
+    Error,
+}
+
+impl Reviewed {
+    pub fn name(self) -> &'static str {
+        match self {
+            Reviewed::LeftAlone => "left-alone",
+            Reviewed::Rebased => "rebased",
+            Reviewed::Retired => "retired",
+            Reviewed::Pending => "pending",
+            Reviewed::MarkedReady => "marked-ready",
+            Reviewed::AlreadyReady => "already-ready",
+            Reviewed::NoChecks => "no-checks",
+            Reviewed::ReadyMissingRequired => "ready-missing-required",
+            Reviewed::Adapted => "adapted",
+            Reviewed::AdaptationUnchanged => "adaptation-unchanged",
+            Reviewed::Closed => "closed",
+            Reviewed::Held => "held",
+            Reviewed::Graduated => "graduated",
+            Reviewed::Deferred => "deferred",
+            Reviewed::Error => "error",
+        }
+    }
+}
+
+/// What happened to a pull request.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Entry {
+    pub number: u64,
+    pub url: String,
+    pub outcome: Reviewed,
+    pub detail: Option<String>,
+}
+
+/// Whether the review may act on a pull request.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum Disposition {
+    Proceed,
+    /// Go on, but keep it as a draft until this time, which is only shown.
+    Hold(String),
+    /// Leave it, for this reason.
+    Leave(String),
+    /// The tool retired it already, for this reason.
+    Graduated(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rebase {
+    /// The default branch has it all by now, and the tool closed it.
+    Retired,
+    Rebased,
+    Deferred,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Adaptation {
+    Published,
+    Unchanged,
+    /// Nothing could run now, so it doesn't count as an attempt.
+    Deferred,
+}
+
+/// What each tool does its own way.
+pub trait Steps {
+    /// Asked before anything is done to a pull request that's the tool's.
+    fn disposition(&self, _own: &PullRequest) -> Outcome<Disposition> {
+        Ok(Disposition::Proceed)
+    }
+
+    /// The default branch moved. Makes the plan again there, and either closes the pull request or publishes the change on
+    /// `prepared`: its branch with the default one merged in, or being merged when it has conflicts.
+    fn rebase(&self, own: &PullRequest, prepared: &Prepared, publication: &Publication) -> Outcome<Rebase>;
+
+    /// CI failed, in what `failing` names. The agent adapts the change; `attempt` counts from 1.
+    fn adapt(&self, own: &PullRequest, prepared: &Prepared, publication: &Publication, attempt: u64, failing: &[String]) -> Outcome<Adaptation>;
+
+    /// A pull request was given up and closed.
+    fn closed(&self, _own: &PullRequest) -> Outcome<()> {
+        Ok(())
+    }
+}
+
+/// Reviews every open pull request of the tool.
+#[unconfined]
+pub fn review_open(publication: &Publication, steps: &dyn Steps) -> Outcome<Vec<Entry>> {
+    let (own, _) = own_open(publication.github, &publication.records)?;
+    Ok(own.iter().map(|own| {
+        let (outcome, detail) = match review(publication, steps, own) {
+            Ok(result) => result,
+            Err(failure) => {
+                warn(publication, own.number, "reviewing a PR failed", failure.message());
+                (Reviewed::Error, Some(failure.message().to_string()))
+            }
+        };
+        Entry { number: own.number, url: own.url.clone(), outcome, detail }
+    }).collect())
+}
+
+fn warn(publication: &Publication, number: u64, what: &str, error: &str) {
+    let fields = vec![("repo", Json::text(&publication.records.repo)), ("number", Json::whole(number)), ("error", Json::text(error))];
+    publication.log.write(Level::Warn, &format!("{}: {}", publication.records.tool.name(), what), fields);
+}
+
+fn short(commit: &str) -> String {
+    commit.chars().take(12).collect()
+}
+
+type Result = (Reviewed, Option<String>);
+
+#[unconfined]
+fn review(publication: &Publication, steps: &dyn Steps, own: &PullRequest) -> Outcome<Result> {
+    let because = |outcome: Reviewed, detail: String| Ok((outcome, Some(detail)));
+    let state = match publication.records.ownership(own)? {
+        Ownership::Ours(state) => state,
+        Ownership::Untracked => {
+            let why = match &publication.records.trust {
+                RecordTrust::Signed(_) => "its body has no state the tool signed for this PR: someone made or edited it, or the key changed",
+                RecordTrust::TrustedEditors => "its body has no state line: someone made or rewrote it",
+            };
+            return because(Reviewed::LeftAlone, why.to_string());
+        }
+        Ownership::PushedBySomeoneElse(recorded) => {
+            return because(Reviewed::LeftAlone, format!("someone else pushed ({}, the tool published {}), or the tool stopped right after pushing; in that case close it, and a later run recomputes it", short(&own.head_sha), short(&recorded)));
+        }
+    };
+    let held_until = match steps.disposition(own)? {
+        Disposition::Leave(why) => return because(Reviewed::LeftAlone, why.clone()),
+        Disposition::Graduated(why) => return because(Reviewed::Graduated, why.clone()),
+        Disposition::Hold(_) if !own.is_draft => return because(Reviewed::LeftAlone, "a person marked the held PR ready".to_string()),
+        Disposition::Hold(until) => Some(until.clone()),
+        Disposition::Proceed => None,
+    };
+
+    // The branch has the default one's head that the state names, so this merges nothing unless that one moved.
+    let prepared = publication.workspace.prepare(&publication.copy, &own.head_ref, Start::Merging)?;
+    if prepared.remote_head.as_ref() != Some(&own.head_sha) {
+        return because(Reviewed::LeftAlone, format!("the branch moved while the tick read it ({})", prepared.remote_head.as_deref().unwrap_or("gone")));
+    }
+    if prepared.base != state.base {
+        let outcome = match steps.rebase(own, &prepared, publication)? {
+            Rebase::Retired => Reviewed::Retired,
+            Rebase::Rebased => Reviewed::Rebased,
+            Rebase::Deferred => Reviewed::Deferred,
+        };
+        return because(outcome, format!("base moved from {} to {}", short(&state.base), short(&prepared.base)));
+    }
+
+    let checks = publication.github.head_checks(&publication.records.repo, &own.head_sha)?;
+    let ci = ci_of(&checks);
+    match ci {
+        Ci::Pending => return Ok((Reviewed::Pending, None)),
+        Ci::Nothing => return because(Reviewed::NoChecks, "no check has passed or failed on the head yet".to_string()),
+        Ci::Success | Ci::Failure => {}
+    }
+    let is_only_held = is_only_held(&checks);
+    if let Some(until) = held_until.filter(|_| ci == Ci::Success || is_only_held) {
+        return because(Reviewed::Held, format!("until {}", until));
+    }
+    // It has nothing young of its own: the default branch asks for a longer wait now.
+    if is_only_held {
+        return because(Reviewed::Held, "by the gate's cooldown under the base's current wait".to_string());
+    }
+    if ci == Ci::Failure {
+        return adapt(publication, steps, own, &prepared, &state, &failing(&checks));
+    }
+    if !own.is_draft {
+        return Ok((Reviewed::AlreadyReady, None));
+    }
+    // One that's required and didn't start doesn't stop it: a workflow may start only when the pull request is ready, and
+    // waiting for it would never end. GitHub doesn't let it be merged until then, and the outcome says it.
+    let (Unreported { missing, unobservable }, unknown) = match required_checks(publication, own.number) {
+        RequiredChecks::Known(required) => (unreported(&checks, &required), None),
+        RequiredChecks::Unknown(why) => (Unreported { missing: Vec::new(), unobservable: Vec::new() }, Some(why)),
+    };
+    let unseen = match unknown {
+        Some(why) => Some(format!("required checks unknown ({}); readiness used the reported checks", why)),
+        None if unobservable.is_empty() => None,
+        None => Some(format!("{} required but not reported, maybe by an app this token can't read", unobservable.join(", "))),
+    };
+    publication.mark_ready(own.number, &own.head_sha)?;
+    if missing.is_empty() {
+        return Ok((Reviewed::MarkedReady, unseen));
+    }
+    let missing = format!("{} required on {} but not reported on the head yet", missing.join(", "), publication.records.base);
+    because(Reviewed::ReadyMissingRequired, unseen.map_or(missing.clone(), |unseen| format!("{}; {}", missing, unseen)))
+}
+
+/// What the default branch requires. When GitHub fails to say, that's only noted.
+#[unconfined]
+fn required_checks(publication: &Publication, number: u64) -> RequiredChecks {
+    match publication.github.required_checks(&publication.records.repo, &publication.records.base) {
+        Ok(required) => required,
+        Err(failure) => {
+            warn(publication, number, "reading the base's required checks failed; marking ready on the reported checks", &failure.message());
+            RequiredChecks::Unknown(failure.message())
+        }
+    }
+}
+
+#[unconfined]
+fn adapt(publication: &Publication, steps: &dyn Steps, own: &PullRequest, prepared: &Prepared, state: &State, failing: &[String]) -> Outcome<Result> {
+    let done = state.adaptations;
+    if done >= MOST_ADAPTATIONS {
+        let comment = format!("CI still fails after {} adaptation(s); {} is giving this one up. The next run starts over from the current default branch.", done, publication.records.tool.name());
+        publication.close_and_delete(own.number, &own.head_sha, &comment, false)?;
+        steps.closed(own)?;
+        return Ok((Reviewed::Closed, Some(format!("CI failed after {} adaptation(s)", done))));
+    }
+    // Counted before the agent starts, so that one that fails is counted too.
+    let attempt = done.saturating_add(1);
+    publication.record_state(own.number, &own.head_sha, &State { adaptations: attempt, ..state.clone() })?;
+    let of_most = format!("attempt {} of {}", attempt, MOST_ADAPTATIONS);
+    Ok(match steps.adapt(own, prepared, publication, attempt, failing)? {
+        Adaptation::Published => (Reviewed::Adapted, Some(of_most)),
+        Adaptation::Unchanged => (Reviewed::AdaptationUnchanged, Some(of_most)),
+        Adaptation::Deferred => {
+            publication.record_state(own.number, &own.head_sha, state)?;
+            (Reviewed::Deferred, Some(format!("{} can't execute now", of_most)))
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use agent::github::{CheckRun, CheckStep, CommitStatus, HeadChecks, RequiredCheck};
+    use data::failure::fail;
+
+    use super::*;
+    use crate::ci_state::{EVALUATE_STEP, HOLD_STEP};
+    use crate::fake::{done, texts};
+    use crate::publication_text::Content;
+    use crate::world::{run_of, sha, World};
+
+    #[derive(Drop)]
+    struct Recorded {
+        calls: Mutex<Vec<String>>,
+        disposition: Disposition,
+        rebase: Rebase,
+        /// It fails without one.
+        adaptation: Option<Adaptation>,
+    }
+
+    fn recorded() -> Recorded {
+        Recorded { calls: Mutex::new(Vec::new()), disposition: Disposition::Proceed, rebase: Rebase::Rebased, adaptation: Some(Adaptation::Published) }
+    }
+
+    impl Recorded {
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().clone()
+        }
+    }
+
+    fn content(own: &PullRequest) -> Content {
+        Content { title: own.title.clone(), body: "again".to_string(), commit_message: "again".to_string() }
+    }
+
+    impl Steps for Recorded {
+        fn disposition(&self, _own: &PullRequest) -> Outcome<Disposition> {
+            Ok(self.disposition.clone())
+        }
+        fn rebase(&self, own: &PullRequest, prepared: &Prepared, publication: &Publication) -> Outcome<Rebase> {
+            self.calls.lock().push(format!("rebase #{} [{}]", own.number, prepared.conflicted.join(",")));
+            if self.rebase == Rebase::Rebased {
+                publication.publish_update(prepared, own.number, &content(own), None)?;
+            }
+            Ok(self.rebase)
+        }
+        fn adapt(&self, own: &PullRequest, prepared: &Prepared, publication: &Publication, attempt: u64, failing: &[String]) -> Outcome<Adaptation> {
+            self.calls.lock().push(format!("adapt #{} attempt {} [{}]", own.number, attempt, failing.join(",")));
+            let Some(adaptation) = self.adaptation else {
+                return fail("the agent's answer failed its schema".to_string());
+            };
+            if adaptation == Adaptation::Published {
+                publication.publish_update(prepared, own.number, &content(own), Some(attempt))?;
+            }
+            Ok(adaptation)
+        }
+        fn closed(&self, own: &PullRequest) -> Outcome<()> {
+            self.calls.lock().push(format!("closed #{}", own.number));
+            Ok(())
+        }
+    }
+
+    /// One pull request, at that many adaptations.
+    fn world(adaptations: u64) -> World {
+        let world = World { is_crowded: false, ..World::new() };
+        world.own.lock().body = world.body("old", "a", adaptations);
+        world
+    }
+
+    fn reviewed(world: &World, steps: &Recorded) -> (Reviewed, String) {
+        let entries = done(review_open(&world.publication(), steps));
+        assert_eq!(entries.len(), 1);
+        (entries[0].outcome, entries[0].detail.clone().unwrap_or_default())
+    }
+
+    fn checks(runs: Vec<CheckRun>) -> HeadChecks {
+        HeadChecks { are_jobs: true, runs, statuses: Vec::new() }
+    }
+
+    fn required(context: &str, integration: Option<u64>) -> RequiredCheck {
+        RequiredCheck { context: context.to_string(), integration }
+    }
+
+    fn adaptations(world: &World) -> u64 {
+        done(world.records().verified_state(&world.now())).unwrap().adaptations
+    }
+
+    /// Red, only because the gate's cooldown holds a version.
+    fn holding() -> HeadChecks {
+        let step = |name: &str, conclusion: &str| CheckStep { name: name.to_string(), status: "completed".to_string(), conclusion: Some(conclusion.to_string()) };
+        let mut cooldown = run_of("supply-chain / cooldown", "failure");
+        cooldown.steps = Some(vec![step(EVALUATE_STEP, "success"), step(HOLD_STEP, "failure")]);
+        checks(vec![run_of("supply-chain / supply-chain", "success"), cooldown])
+    }
+
+    #[test]
+    fn marks_a_green_draft_ready_once() {
+        let (world, steps) = (world(0), recorded());
+        assert_eq!(reviewed(&world, &steps), (Reviewed::MarkedReady, String::new()));
+        assert!(!world.now().is_draft);
+        world.noted();
+        assert_eq!(reviewed(&world, &steps), (Reviewed::AlreadyReady, String::new()));
+        assert!(!world.noted().contains(&"required".to_string()));
+        assert!(steps.calls().is_empty());
+    }
+
+    #[test]
+    fn waits_for_ci() {
+        let (world, steps) = (world(0), recorded());
+        *world.checks.lock() = checks(vec![CheckRun { status: "in_progress".to_string(), conclusion: None, ..run_of("check", "") }]);
+        assert_eq!(reviewed(&world, &steps).0, Reviewed::Pending);
+        *world.checks.lock() = checks(Vec::new());
+        assert_eq!(reviewed(&world, &steps).0, Reviewed::NoChecks);
+        assert!(world.now().is_draft && steps.calls().is_empty());
+    }
+
+    #[test]
+    fn says_which_required_checks_are_missing() {
+        let after = |asked: RequiredChecks| {
+            let world = world(0);
+            *world.required.lock() = asked;
+            let result = reviewed(&world, &recorded());
+            assert!(!world.now().is_draft);
+            result
+        };
+        let missing = "gate / cooldown required on main but not reported on the head yet";
+        let unseen = "CodeQL required but not reported, maybe by an app this token can't read";
+        assert_eq!(after(RequiredChecks::Known(vec![required("gate / cooldown", Some(15_368)), required("check", None)])), (Reviewed::ReadyMissingRequired, missing.to_string()));
+        assert_eq!(after(RequiredChecks::Known(vec![required("CodeQL", Some(57_789))])), (Reviewed::MarkedReady, unseen.to_string()));
+        assert_eq!(after(RequiredChecks::Known(vec![required("CodeQL", None), required("gate / cooldown", Some(15_368))])), (Reviewed::ReadyMissingRequired, format!("{}; {}", missing, unseen)));
+        assert_eq!(after(RequiredChecks::Unknown("rules unreadable (HTTP 403)".to_string())), (Reviewed::MarkedReady, "required checks unknown (rules unreadable (HTTP 403)); readiness used the reported checks".to_string()));
+        // Neither does a failure to read them.
+        let world = world(0);
+        world.fail("required", 1);
+        let (outcome, detail) = reviewed(&world, &recorded());
+        assert!(outcome == Reviewed::MarkedReady && detail.starts_with("required checks unknown (") && detail.contains("down"));
+    }
+
+    #[test]
+    fn leaves_what_isnt_the_tools() {
+        let steps = recorded();
+        let pushed = world(0);
+        pushed.own.lock().head_sha = sha("9");
+        assert!(reviewed(&pushed, &steps).1.starts_with("someone else pushed (999999999999, the tool published aaaaaaaaaaaa)"));
+        let rewritten = world(0);
+        rewritten.own.lock().body = "Rewritten.".to_string();
+        assert_eq!(reviewed(&rewritten, &steps), (Reviewed::LeftAlone, "its body has no state the tool signed for this PR: someone made or edited it, or the key changed".to_string()));
+        assert!(pushed.noted().is_empty() && rewritten.noted().is_empty());
+        // Someone pushes while it's read.
+        let moved = world(0);
+        moved.prepared.lock().remote_head = Some(sha("9"));
+        moved.prepared.lock().base = sha("f");
+        assert_eq!(reviewed(&moved, &steps), (Reviewed::LeftAlone, format!("the branch moved while the tick read it ({})", sha("9"))));
+        assert!(steps.calls().is_empty());
+    }
+
+    #[test]
+    fn does_what_the_tool_says() {
+        let world = world(0);
+        let leaving = Recorded { disposition: Disposition::Leave("withdrawn".to_string()), ..recorded() };
+        assert_eq!(reviewed(&world, &leaving), (Reviewed::LeftAlone, "withdrawn".to_string()));
+        let graduated = Recorded { disposition: Disposition::Graduated("it aged".to_string()), ..recorded() };
+        assert_eq!(reviewed(&world, &graduated), (Reviewed::Graduated, "it aged".to_string()));
+        assert!(world.noted().is_empty());
+    }
+
+    #[test]
+    fn plans_again_when_the_default_branch_moved() {
+        let (world, steps) = (world(1), recorded());
+        *world.checks.lock() = checks(vec![run_of("check", "failure")]);
+        world.prepared.lock().base = sha("f");
+        assert_eq!(reviewed(&world, &steps), (Reviewed::Rebased, "base moved from bbbbbbbbbbbb to ffffffffffff".to_string()));
+        assert_eq!(done(world.records().verified_state(&world.now())).unwrap(), State { head: sha("c"), base: sha("f"), adaptations: 1 });
+        assert!(!world.noted().contains(&"checks".to_string()));
+
+        let conflicting = self::world(0);
+        conflicting.prepared.lock().base = sha("f");
+        conflicting.prepared.lock().conflicted = texts(&["a.lock"]);
+        let retiring = Recorded { rebase: Rebase::Retired, ..recorded() };
+        assert_eq!(reviewed(&conflicting, &retiring).0, Reviewed::Retired);
+        assert_eq!(retiring.calls(), texts(&["rebase #7 [a.lock]"]));
+    }
+
+    #[test]
+    fn adapts_twice_and_then_gives_up() {
+        let (world, steps) = (world(0), recorded());
+        let mut red = checks(vec![run_of("check", "failure"), run_of("other", "success")]);
+        red.statuses = vec![CommitStatus { context: "legacy".to_string(), state: "failure".to_string() }];
+        *world.checks.lock() = red;
+        assert_eq!(reviewed(&world, &steps), (Reviewed::Adapted, "attempt 1 of 2".to_string()));
+        assert_eq!((world.now().head_sha, adaptations(&world)), (sha("c"), 1));
+
+        let exhausted = self::world(2);
+        *exhausted.checks.lock() = world.checks.lock().clone();
+        assert_eq!(reviewed(&exhausted, &steps), (Reviewed::Closed, "CI failed after 2 adaptation(s)".to_string()));
+        assert!(exhausted.noted().contains(&"close".to_string()));
+        assert_eq!(steps.calls(), texts(&["adapt #7 attempt 1 [check,legacy]", "closed #7"]));
+    }
+
+    #[test]
+    fn counts_failed_attempts_but_not_deferred_ones() {
+        let world = world(0);
+        *world.checks.lock() = checks(vec![run_of("check", "failure")]);
+        let deferring = Recorded { adaptation: Some(Adaptation::Deferred), ..recorded() };
+        for _ in 0..3 {
+            assert_eq!(reviewed(&world, &deferring), (Reviewed::Deferred, "attempt 1 of 2 can't execute now".to_string()));
+            assert_eq!(adaptations(&world), 0);
+        }
+        let failing = Recorded { adaptation: None, ..recorded() };
+        assert_eq!(reviewed(&world, &failing), (Reviewed::Error, "the agent's answer failed its schema".to_string()));
+        assert_eq!(reviewed(&world, &failing).0, Reviewed::Error);
+        assert_eq!(reviewed(&world, &failing).0, Reviewed::Closed);
+        assert_eq!(failing.calls().len(), 3);
+    }
+
+    #[test]
+    fn goes_on_after_a_failure() {
+        let world = World::new();
+        world.fail("checks", 1);
+        let entries = done(review_open(&world.publication(), &recorded()));
+        assert_eq!(entries.iter().map(|entry| (entry.number, entry.outcome)).collect::<Vec<(u64, Reviewed)>>(), vec![(7, Reviewed::Error), (9, Reviewed::MarkedReady)]);
+        assert!(world.noted().contains(&"secure-it: reviewing a PR failed".to_string()));
+    }
+
+    #[test]
+    fn keeps_a_held_one_as_a_draft() {
+        let steps = Recorded { disposition: Disposition::Hold("2026-10-13".to_string()), ..recorded() };
+        for state in [crate::world::green(), holding()] {
+            let world = world(0);
+            *world.checks.lock() = state;
+            assert_eq!(reviewed(&world, &steps), (Reviewed::Held, "until 2026-10-13".to_string()));
+            assert!(world.now().is_draft);
+        }
+        let ready = world(0);
+        ready.own.lock().is_draft = false;
+        assert_eq!(reviewed(&ready, &steps), (Reviewed::LeftAlone, "a person marked the held PR ready".to_string()));
+        // Without a hold of the tool's own.
+        let world = world(0);
+        *world.checks.lock() = holding();
+        assert_eq!(reviewed(&world, &recorded()), (Reviewed::Held, "by the gate's cooldown under the base's current wait".to_string()));
+        assert!(steps.calls().is_empty());
+        // One that fails in another way is adapted as usual.
+        world.checks.lock().runs.push(run_of("check", "failure"));
+        assert_eq!(reviewed(&world, &steps).0, Reviewed::Adapted);
+    }
+}

@@ -1,0 +1,233 @@
+//! Gradle's inventories. Making one runs the repository's build, so it's done under the agent's sandbox.
+
+use agent::isolation::IsolationPolicy;
+use agent::sandbox::Sandboxed;
+use agent::workspace::WorkingCopy;
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use gate::gate::lenient_sources;
+use gate::gradle::{self, Additions, GradleInventory};
+use gate::tree::Tree;
+use platform::files::{self, TemporaryFolder};
+use platform::machine::Machine;
+use platform::paths;
+
+use crate::git_copies::GitCopy;
+use crate::gradle_reference::GradleTransform;
+use crate::local_files::check_local;
+
+/// A file to put over a commit's: one of the wrapper that a plan generates, say.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct OverlayFile {
+    pub path: String,
+    pub bytes: Vec<u8>,
+    pub is_executable: bool,
+}
+
+/// What makes inventories. A tree without Gradle builds has none.
+pub trait Inventories {
+    /// That of the commit that `tree` is, whatever is checked out, with `overlay` over its files and `transform` applied.
+    fn of_commit(&self, tree: &dyn Tree, transform: Option<&GradleTransform>, overlay: &[OverlayFile]) -> Outcome<Option<GradleInventory>>;
+    /// That of the working copy's files, which is what `tree` reads.
+    fn of_working_tree(&self, tree: &dyn Tree) -> Outcome<Option<GradleInventory>>;
+}
+
+#[derive(Clone, Copy)]
+pub struct SandboxedInventories<'a> {
+    pub machine: &'a dyn Machine,
+    pub policy: &'a IsolationPolicy,
+    pub copy: &'a WorkingCopy,
+}
+
+impl Inventories for SandboxedInventories<'_> {
+    #[unconfined]
+    fn of_commit(&self, tree: &dyn Tree, transform: Option<&GradleTransform>, overlay: &[OverlayFile]) -> Outcome<Option<GradleInventory>> {
+        let builds = lenient_sources(tree)?.gradle_builds;
+        if builds.is_empty() {
+            return Ok(None);
+        }
+        let exported = GitCopy { machine: self.machine, copy: self.copy }.export(tree.id())?;
+        let root = exported.file("tree");
+        for file in overlay {
+            put(&root, file)?;
+        }
+        Ok(Some(self.inventory(&root, &builds, tree.id(), tree.id(), transform)?))
+    }
+
+    #[unconfined]
+    fn of_working_tree(&self, tree: &dyn Tree) -> Outcome<Option<GradleInventory>> {
+        let builds = lenient_sources(tree)?.gradle_builds;
+        if builds.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.inventory(&self.copy.path, &builds, tree.id(), "the working tree", None)?))
+    }
+}
+
+#[unconfined]
+fn put(root: &str, file: &OverlayFile) -> Outcome<()> {
+    let path = paths::join(&[root, &file.path]);
+    files::make_folders(&paths::parent(&path))?;
+    check_local(root, &file.path)?;
+    // A new file isn't executable, whatever the old one was.
+    files::remove(&path)?;
+    files::write(&path, &file.bytes)?;
+    if file.is_executable { files::make_executable(&path) } else { Ok(()) }
+}
+
+impl SandboxedInventories<'_> {
+    #[unconfined]
+    fn inventory(&self, root: &str, builds: &[String], id: &str, label: &str, transform: Option<&GradleTransform>) -> Outcome<GradleInventory> {
+        let folder = TemporaryFolder::new("remediation-gradle-")?;
+        let input = folder.file("transform.json");
+        let mut additions = Additions::default();
+        let mut content = Vec::new();
+        if let Some(transform) = transform {
+            let script = folder.file("transform.init.gradle");
+            files::write(&script, transform.script.as_bytes())?;
+            let mut fields = vec![("repositoryRoot", Json::text(root))];
+            fields.extend(transform.content.iter().cloned());
+            content = Json::Object(Object::of(fields)).compact().into_bytes();
+            files::write_new_private(&input, &content)?;
+            additions = Additions { init_scripts: vec![script], system_properties: vec![(transform.property.to_string(), input.clone())] };
+        }
+        let sandboxed = Sandboxed { machine: self.machine, policy: self.policy, copy: self.copy };
+        let inventory = match gradle::run(&sandboxed, root, builds, id, &additions) {
+            Ok(inventory) => inventory,
+            Err(failure) => return fail(format!("the sandboxed Gradle inventory of {} failed: {}", label, failure.message())),
+        };
+        // The build ran the repository's code, which could have written another plan for itself.
+        if transform.is_some() && files::read_if_there(&input)?.as_ref() != Some(&content) {
+            return fail(format!("the Gradle transform's input changed while the sandboxed inventory of {} ran", label));
+        }
+        Ok(inventory)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use agent::isolation::IsolationPolicy;
+    use data::moment::Moment;
+    use gate::tree::{Commit, WorkingTree};
+    use platform::http::{Request, Response, Unanswered};
+    use platform::process::{self, Command, Environment, Finished};
+
+    use super::*;
+    use crate::fake::done;
+
+    /// This machine, with a `codex` that only runs what it's given.
+    #[derive(Drop)]
+    struct Here(Environment);
+
+    impl Machine for Here {
+        fn environment(&self) -> &Environment {
+            &self.0
+        }
+        fn run(&self, command: &Command) -> Outcome<Finished> {
+            process::run(command)
+        }
+        fn request(&self, _request: &Request) -> Result<Response, Unanswered> {
+            panic!()
+        }
+        fn now(&self) -> Moment {
+            panic!()
+        }
+        fn pause(&self, _duration: Duration) {}
+    }
+
+    const CODEX: &str = "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n";
+    /// It writes an inventory with the plan and the overlay that it finds, and `$BREAK` of the working copy is run.
+    const GRADLE: &str = r#"#!/bin/sh
+for a in "$@"; do case "$a" in -DsupplyChain.out=*) out="${a#*=}";; -Dplan=*) plan="${a#*=}";; esac; done
+found="$(cat wrapper.txt)$([ -x wrapper.txt ] && echo +x)$([ -z "$plan" ] || tr -d '"{}' < "$plan" | sed 's/.*repositoryRoot:[^,]*,//')"
+[ ! -f break ] || . ./break
+printf '{"schemaVersion":3,"build":".","project":"settings","configurations":[]}' > "$out/s.json"
+printf '{"schemaVersion":3,"build":".","project":":","configurations":[{"id":":run","kind":"project","resolved":[{"group":"g","name":"n","version":"%s"}],"unresolved":[],"declared":[],"edges":[]}]}' "$found" > "$out/p.json"
+printf '{"schemaVersion":3,"build":".","project":"manifest","manifest":{"projects":[":"],"nestedBuilds":[]}}' > "$out/m.json"
+"#;
+
+    #[derive(Drop)]
+    struct Place {
+        folder: TemporaryFolder,
+        machine: Here,
+        copy: WorkingCopy,
+        policy: IsolationPolicy,
+    }
+
+    impl Place {
+        fn new(breaking: Option<&str>) -> Place {
+            let folder = done(TemporaryFolder::new("inventories-"));
+            done(files::make_folders(&folder.file("bin")));
+            done(files::make_folders(&folder.file("work/.github")));
+            for (name, text) in [("bin/codex", CODEX), ("work/gradlew", GRADLE)] {
+                done(files::write(&folder.file(name), text.as_bytes()));
+                done(files::make_executable(&folder.file(name)));
+            }
+            done(files::write(&folder.file("work/wrapper.txt"), b"old"));
+            done(files::write(&folder.file("work/.github/supply-chain.json"), br#"{"gradle":{"builds":["."]}}"#));
+            if let Some(breaking) = breaking {
+                done(files::write(&folder.file("work/break"), breaking.as_bytes()));
+            }
+            let environment = Environment::from([("PATH".to_string(), format!("{}:/usr/bin:/bin", folder.file("bin"))), ("HOME".to_string(), folder.file("home"))]);
+            let copy = WorkingCopy { url: String::new(), path: folder.file("work"), branch: "main".to_string(), head: String::new(), metadata: folder.file("meta") };
+            let policy = IsolationPolicy { read_denied: Vec::new(), environment: Environment::new(), build_cache: folder.file("cache"), login_home: folder.file("home") };
+            let place = Place { machine: Here(environment), copy, policy, folder };
+            let git = GitCopy { machine: &place.machine, copy: &place.copy };
+            for arguments in [vec!["init", "--quiet"], vec!["add", "-A"], vec!["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", "first"]] {
+                done(git.run(&arguments));
+            }
+            place
+        }
+
+        fn inventories(&self) -> SandboxedInventories<'_> {
+            SandboxedInventories { machine: &self.machine, policy: &self.policy, copy: &self.copy }
+        }
+
+        /// The committed files' inventory: the version of its only module.
+        fn of_commit(&self, transform: Option<&GradleTransform>, overlay: &[OverlayFile]) -> Outcome<String> {
+            let repository = done(self.copy.repository(&self.machine));
+            let commit = done(Commit::new(&repository, "HEAD"));
+            let inventory = self.inventories().of_commit(&commit, transform, overlay)?.unwrap();
+            assert_eq!(inventory.tree, commit.id());
+            Ok(inventory.builds[0].configurations[0].resolved[0].version.clone())
+        }
+    }
+
+    fn plan() -> GradleTransform {
+        GradleTransform { script: "// changes the build", property: "plan", content: vec![("moves", Json::List(Vec::new()))] }
+    }
+
+    #[test]
+    fn reads_a_commit_or_the_files() {
+        let place = Place::new(None);
+        done(files::write(&place.folder.file("work/wrapper.txt"), b"new"));
+        assert_eq!(done(place.of_commit(None, &[])), "old");
+        let tree = WorkingTree::new(&place.copy.path);
+        let inventory = done(place.inventories().of_working_tree(&tree)).unwrap();
+        assert_eq!((inventory.tree.as_str(), inventory.builds[0].configurations[0].resolved[0].version.as_str()), ("worktree", "new"));
+        done(files::remove(&place.folder.file("work/.github/supply-chain.json")));
+        assert!(done(place.inventories().of_working_tree(&tree)).is_none());
+    }
+
+    #[test]
+    fn applies_a_plan_and_an_overlay() {
+        let place = Place::new(None);
+        let file = |is_executable: bool| OverlayFile { path: "wrapper.txt".to_string(), bytes: b"over".to_vec(), is_executable };
+        assert_eq!(done(place.of_commit(Some(&plan()), &[file(true)])), "over+xmoves:[]");
+        assert_eq!(done(place.of_commit(None, &[file(false)])), "over");
+        assert!(place.of_commit(None, &[OverlayFile { path: "../x".to_string(), ..file(false) }]).is_err());
+    }
+
+    #[test]
+    fn refuses_a_changed_plan_and_explains_failures() {
+        let changing = Place::new(Some("[ -z \"$plan\" ] || echo > \"$plan\""));
+        let failure = changing.of_commit(Some(&plan()), &[]).unwrap_err();
+        assert!(failure.message().starts_with("the Gradle transform's input changed while the sandboxed inventory of "));
+        assert!(changing.of_commit(None, &[]).is_ok());
+        let failing = Place::new(Some("echo 'Caused by: a problem' >&2; exit 4"));
+        let failure = failing.inventories().of_working_tree(&WorkingTree::new(&failing.copy.path)).unwrap_err();
+        assert_eq!(failure.message(), "the sandboxed Gradle inventory of the working tree failed: Gradle inventory of build . failed with exit code 4: Caused by: a problem");
+    }
+}

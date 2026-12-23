@@ -19,6 +19,7 @@ pub mod redaction;
 pub mod report;
 pub mod rollouts;
 pub mod run_skill;
+pub mod sandbox;
 pub mod schema;
 pub mod skill;
 pub mod usage;

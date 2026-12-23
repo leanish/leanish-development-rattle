@@ -58,3 +58,60 @@ pub fn prepare_unit_branch(publication: &Publication, unit: &UnitBranch, taken: 
     check_base(&fresh)?;
     Ok(fresh)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, texts};
+    use crate::world::{sha, World, BRANCH};
+
+    const DAY: &str = "2026-01-31T00:00:00Z";
+
+    fn unit<'a>(reserved: Option<&'a str>, reusable: Option<&'a PullRequest>, base: &'a str) -> UnitBranch<'a> {
+        UnitBranch { topic: "lib", reserved, reusable, base, now: Moment::read(DAY).unwrap() }
+    }
+
+    #[test]
+    fn uses_the_branch_of_an_open_one_again() {
+        let (world, base) = (World::new(), sha("b"));
+        let (own, mut taken) = (world.now(), Vec::new());
+        world.prepared.lock().conflicted = texts(&["a.lock"]);
+        let prepared = done(prepare_unit_branch(&world.publication(), &unit(None, Some(&own), &base), &mut taken));
+        assert_eq!((prepared.remote_head.clone(), prepared.conflicted.clone()), (Some(sha("a")), texts(&["a.lock"])));
+        assert_eq!(world.noted(), texts(&[&format!("prepare {}", BRANCH), "revert"]));
+        assert!(taken.is_empty());
+        // The default branch moved, and then the pull request did too.
+        world.prepared.lock().base = sha("f");
+        let refusal = |world: &World| prepare_unit_branch(&world.publication(), &unit(None, Some(&own), &base), &mut Vec::new()).unwrap_err().message().to_string();
+        assert_eq!(refusal(&world), "the default branch moved while secure-it ran (bbbbbbbbbbbb → ffffffffffff); the next run starts over");
+        world.prepared.lock().remote_head = Some(sha("9"));
+        assert_eq!(refusal(&world), "url moved while secure-it prepared it");
+        assert!(!world.noted().contains(&"revert".to_string()));
+    }
+
+    #[test]
+    fn a_new_branch_takes_a_free_name() {
+        let (world, base) = (World::new(), sha("b"));
+        let mut taken = texts(&[BRANCH]);
+        let prepared = done(prepare_unit_branch(&world.publication(), &unit(None, None, &base), &mut taken));
+        assert!(prepared.branch != BRANCH && prepared.branch.starts_with(BRANCH) && prepared.remote_head.is_none());
+        assert_eq!(taken, texts(&[BRANCH, &prepared.branch]));
+        // What was left there goes first.
+        let noted = world.noted();
+        assert_eq!(noted.last().unwrap(), &format!("prepare new {}", prepared.branch));
+        assert!(noted.contains(&format!("delete {}", prepared.branch)));
+        // One that fails stays taken.
+        world.fail("prepare new", 1);
+        assert!(prepare_unit_branch(&world.publication(), &unit(None, None, &base), &mut taken).is_err());
+        assert_eq!(taken.len(), 3);
+    }
+
+    #[test]
+    fn a_reserved_name_has_to_be_free() {
+        let (world, base) = (World::new(), sha("b"));
+        let mut taken = Vec::new();
+        assert_eq!(done(prepare_unit_branch(&world.publication(), &unit(Some("kept"), None, &base), &mut taken)).branch, "kept");
+        let refused = prepare_unit_branch(&world.publication(), &unit(Some("kept"), None, &base), &mut taken).unwrap_err();
+        assert_eq!(refused.message(), "kept was reserved for this unit, but another PR or unit has it");
+    }
+}

@@ -11,7 +11,10 @@ pub mod edit_checks;
 pub mod exception_cleanup;
 pub mod github_requests;
 pub mod gradle_reference;
+pub mod inventories;
+pub mod keychain;
 pub mod local_files;
+pub mod local_machine;
 pub mod manifests;
 pub mod npm_exact;
 pub mod npm_files;
@@ -24,7 +27,11 @@ pub mod pr_text;
 pub mod publication;
 pub mod publication_text;
 pub mod record_signature;
+pub mod review;
+pub mod trusted_places;
 pub mod undecided_moves;
 
 #[cfg(test)]
 mod fake;
+#[cfg(test)]
+mod world;

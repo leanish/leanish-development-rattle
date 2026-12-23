@@ -30,6 +30,7 @@ tested_library(
         "report-tests",
         "rollouts-tests",
         "run_skill-tests",
+        "sandbox-tests",
         "schema-tests",
         "skill-tests",
         "usage-tests",

@@ -1,0 +1,155 @@
+//! Installs the OSV-Scanner that the gate is meant to run with, for CI and for the tools on a person's machine.
+
+use codec::sha2::{hex, sha256};
+use data::failure::{fail, Outcome};
+use pattern::trim;
+use platform::files;
+use platform::machine::Machine;
+use platform::paths;
+use platform::process::Command;
+use platform::time;
+
+/// A release, and its program's SHA-256 on each platform.
+#[derive(Clone, Copy, Debug)]
+pub struct ScannerPin {
+    pub version: &'static str,
+    pub linux_amd64: &'static str,
+    pub darwin_arm64: &'static str,
+}
+
+pub const PINNED: ScannerPin = ScannerPin {
+    version: "2.6.0",
+    linux_amd64: "ca69b3d3cd08f889a49dc0a383122f71cc528b83803671df5fd874d97485b108",
+    darwin_arm64: "98c460dcd37de25819babd757d04542045b6243113e209edcd4d89fedb0256b4",
+};
+
+/// The program that a machine needs.
+#[derive(Clone, Copy, Debug)]
+pub struct ScannerProgram {
+    pub version: &'static str,
+    platform: &'static str,
+    sha256: &'static str,
+}
+
+impl ScannerPin {
+    /// The machine is asked what it is, since its commands may not run where this program does.
+    #[unconfined]
+    pub fn for_machine(self, machine: &dyn Machine) -> Outcome<ScannerProgram> {
+        let system = machine.run(&Command::new("uname", &["-sm"]))?.output_text();
+        let (platform, sha256) = match trim(&system) {
+            "Linux x86_64" => ("linux_amd64", self.linux_amd64),
+            "Darwin arm64" => ("darwin_arm64", self.darwin_arm64),
+            other => return fail(format!("no OSV-Scanner is pinned for {}", other)),
+        };
+        Ok(ScannerProgram { version: self.version, platform, sha256 })
+    }
+}
+
+impl ScannerProgram {
+    /// Whether the file is there and is this program.
+    #[unconfined]
+    pub fn is_at(&self, path: &str) -> Outcome<bool> {
+        Ok(files::read_if_there(path)?.is_some_and(|bytes| hex(&sha256(&bytes)) == self.sha256))
+    }
+
+    /// Downloads it into `folder` as `osv-scanner`, which is only written once it's known to be the pinned one. Returns its
+    /// path.
+    #[unconfined]
+    pub fn install(&self, machine: &dyn Machine, folder: &str) -> Outcome<String> {
+        files::make_folders(folder)?;
+        let path = paths::join(&[folder, "osv-scanner"]);
+        // Two runs may install it at the same time.
+        let download = format!("{}.download.{}", path, time::uuid()?);
+        let installed = self.download(machine, &download).and_then(|_| files::rename(&download, &path));
+        files::remove(&download)?;
+        installed?;
+        Ok(path)
+    }
+
+    #[unconfined]
+    fn download(&self, machine: &dyn Machine, path: &str) -> Outcome<()> {
+        let address = format!("https://github.com/google/osv-scanner/releases/download/v{}/osv-scanner_{}", self.version, self.platform);
+        let finished = machine.run(&Command::new("curl", &["-fsSL", "--retry", "3", "-o", path, &address]))?;
+        if finished.code != 0 {
+            let errors = finished.errors_text();
+            return fail(format!("installing OSV-Scanner {} failed: {}", self.version, trim(&errors).rsplit('\n').next().unwrap_or("")));
+        }
+        if !self.is_at(path)? {
+            return fail(format!("the downloaded OSV-Scanner {} ({}) doesn't match its pinned sha256", self.version, self.platform));
+        }
+        files::make_executable(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use data::moment::Moment;
+    use platform::files::TemporaryFolder;
+    use platform::http::{Request, Response, Unanswered};
+    use platform::process::{Environment, Finished};
+
+    use super::*;
+
+    /// Downloads this text, or nothing.
+    #[derive(Drop)]
+    struct Downloads {
+        environment: Environment,
+        system: &'static str,
+        text: Option<&'static str>,
+    }
+
+    impl Machine for Downloads {
+        fn environment(&self) -> &Environment {
+            &self.environment
+        }
+        fn run(&self, command: &Command) -> Outcome<Finished> {
+            if command.program == "uname" {
+                return Ok(Finished { code: 0, output: self.system.as_bytes().to_vec(), errors: Vec::new() });
+            }
+            assert_eq!(command.arguments.last().unwrap(), "https://github.com/google/osv-scanner/releases/download/v1.2.3/osv-scanner_linux_amd64");
+            let Some(text) = self.text else {
+                return Ok(Finished { code: 22, output: Vec::new(), errors: b"first\ncurl: (22) 404\n".to_vec() });
+            };
+            files::write(&command.arguments[4], text.as_bytes())?;
+            Ok(Finished { code: 0, output: Vec::new(), errors: Vec::new() })
+        }
+        fn request(&self, _request: &Request) -> Result<Response, Unanswered> {
+            panic!()
+        }
+        fn now(&self) -> Moment {
+            panic!()
+        }
+        fn pause(&self, _duration: Duration) {}
+    }
+
+    /// Of `abc`.
+    const PIN: ScannerPin = ScannerPin { version: "1.2.3", linux_amd64: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", darwin_arm64: "" };
+
+    fn machine(text: Option<&'static str>) -> Downloads {
+        Downloads { environment: Environment::new(), system: "Linux x86_64\n", text }
+    }
+
+    #[test]
+    fn installs_only_the_pinned_program() {
+        let folder = TemporaryFolder::new("scanner-").unwrap();
+        let place = folder.file("tools");
+        let program = PIN.for_machine(&machine(None)).unwrap();
+        let refused = |text: Option<&'static str>| program.install(&machine(text), &place).unwrap_err().message().to_string();
+        assert_eq!(refused(None), "installing OSV-Scanner 1.2.3 failed: curl: (22) 404");
+        assert_eq!(refused(Some("other")), "the downloaded OSV-Scanner 1.2.3 (linux_amd64) doesn't match its pinned sha256");
+        assert!(files::names(&place).unwrap().is_empty());
+        let path = program.install(&machine(Some("abc")), &place).unwrap();
+        assert_eq!(files::names(&place).unwrap(), vec!["osv-scanner".to_string()]);
+        assert!(program.is_at(&path).unwrap() && !program.is_at(&folder.file("none")).unwrap());
+    }
+
+    #[test]
+    fn knows_the_platforms() {
+        let mac = Downloads { system: "Darwin arm64\n", ..machine(None) };
+        assert_eq!(PINNED.for_machine(&mac).unwrap().sha256, PINNED.darwin_arm64);
+        let other = Downloads { system: "Linux aarch64\n", ..machine(None) };
+        assert_eq!(PINNED.for_machine(&other).unwrap_err().message(), "no OSV-Scanner is pinned for Linux aarch64");
+    }
+}
