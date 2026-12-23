@@ -140,7 +140,7 @@ impl Vulnerability {
 
 /// The advisories `owner/repo` publishes and hasn't withdrawn; nothing when it isn't there.
 #[unconfined]
-fn published(repository: &str, github: &GitHub) -> Outcome<Option<Vec<RepositoryAdvisory>>> {
+pub fn published(repository: &str, github: &GitHub) -> Outcome<Option<Vec<RepositoryAdvisory>>> {
     let Some(entries) = entries(repository, "state=published&per_page=100", github)? else {
         return Ok(None);
     };

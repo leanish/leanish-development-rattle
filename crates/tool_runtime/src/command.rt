@@ -39,6 +39,7 @@ use crate::keychain::password;
 use crate::local_machine::LocalMachine;
 use crate::own_pr::{RecordContext, Tool};
 use crate::publication::Publication;
+use crate::publication_text::machine_roots;
 use crate::record_signature::{signing_key, RecordTrust};
 use crate::trusted_places::trusted_path;
 
@@ -86,10 +87,13 @@ pub struct ToolRun<'a> {
     pub agent: &'a dyn Asked,
     /// Every folder that the agent, or a command under the sandbox, can write to.
     pub writable: Vec<String>,
+    /// The user's home folder.
+    pub home: String,
 }
 
 impl ToolRun<'_> {
     /// What publishes the tool's changes.
+    #[unconfined]
     pub fn publication(&self) -> Publication<'_> {
         Publication {
             records: self.records.clone(),
@@ -97,7 +101,7 @@ impl ToolRun<'_> {
             workspace: self.workspace,
             log: self.log,
             copy: self.copy.clone(),
-            local_roots: vec![self.config.state_folder.clone(), self.config.cache_folder.clone()],
+            local_roots: machine_roots(&self.config.state_folder, &self.config.cache_folder, &self.home),
         }
     }
 
@@ -285,6 +289,7 @@ impl<'a> ToolProcess<'a> {
             policy: &policy,
             agent: &agent,
             writable,
+            home: home.to_string(),
         };
         if request.is_review { handlers.review(&context) } else { handlers.run(&context) }
     }

@@ -1,0 +1,442 @@
+//! Where the root's Gradle wrapper can go: stable releases that have waited and add no advisory of Gradle's own, with the
+//! checksums that Gradle publishes for their files.
+
+use std::sync::Arc;
+
+use data::failure::{fail, Outcome};
+use data::json::Json;
+use data::moment::Moment;
+use gate::age::has_aged;
+use gate::github::GitHub;
+use gate::repository_advisories::{published, RepositoryAdvisory};
+use gate::snapshot::is_malware;
+use gate::tree::Tree;
+use pattern::{pattern, trim};
+use platform::http::{fetch, Request};
+use platform::work::Memo;
+use versions::maven;
+
+use crate::gradle_advisories::affects;
+use crate::units::{DirectMove, Source, WrapperMoves, WrapperTarget};
+use crate::wrapper_properties::read_properties;
+
+pub const PROPERTIES: &str = "gradle/wrapper/gradle-wrapper.properties";
+pub const JAR: &str = "gradle/wrapper/gradle-wrapper.jar";
+pub const WRAPPER_FILES: [&str; 4] = [PROPERTIES, JAR, "gradlew", "gradlew.bat"];
+pub const WRAPPER_NAME: &str = "gradle/gradle";
+const SERVICES: &str = "https://services.gradle.org";
+
+pattern!(OFFICIAL, r"^https:\/\/(?:services|downloads)\.gradle\.org\/distributions\/gradle-(\d+(?:\.\d+){1,2})-(bin|all)\.zip$", "");
+pattern!(STABLE, r"^\d+(?:\.\d+){1,2}$", "");
+pattern!(BUILD_TIME, r"^(\d{4})(\d{2})(\d{2})([01]\d|2[0-3])([0-5]\d)([0-5]\d)([+-](?:[01]\d|2[0-3]))([0-5]\d)$", "");
+pattern!(CHECKSUM, r"^[a-f0-9]{64}$", "i");
+
+#[derive(Clone, Drop)]
+struct Release {
+    version: String,
+    built: Moment,
+    metadata: Json,
+}
+
+/// What Gradle publishes.
+#[derive(Drop)]
+struct Catalog {
+    /// From the newest.
+    releases: Vec<Release>,
+    notes: Vec<String>,
+    advisories: Vec<RepositoryAdvisory>,
+}
+
+#[derive(Drop)]
+struct Current {
+    version: String,
+    /// `bin`, or `all` with the sources.
+    distribution: String,
+}
+
+/// It reads what Gradle publishes once, for the whole run.
+#[derive(Drop)]
+pub struct WrapperPlanner<'a> {
+    github: GitHub<'a>,
+    release_age_days: u64,
+    catalog: Memo<Arc<Catalog>>,
+    targets: Memo<WrapperTarget>,
+}
+
+impl<'a> WrapperPlanner<'a> {
+    pub fn new(github: GitHub<'a>, release_age_days: u64) -> WrapperPlanner<'a> {
+        WrapperPlanner { github, release_age_days, catalog: Memo::new(), targets: Memo::new() }
+    }
+
+    /// The highest release in the current major, and the highest of all in a newer one. When it can't be told, the
+    /// wrapper is left out with a note.
+    #[unconfined]
+    pub fn candidates(&self, tree: &dyn Tree) -> WrapperMoves {
+        match self.moves(tree) {
+            Ok(moves) => moves,
+            Err(failure) => WrapperMoves { is_unavailable: true, notes: vec![format!("Gradle wrapper left out: {}", failure.message())], ..WrapperMoves::default() },
+        }
+    }
+
+    #[unconfined]
+    fn moves(&self, tree: &dyn Tree) -> Outcome<WrapperMoves> {
+        let Some(current) = current_wrapper(tree)? else {
+            return Ok(WrapperMoves::default());
+        };
+        let catalog = self.catalog()?;
+        let mut notes = catalog.notes.clone();
+        let infected = catalog.malware(&current.version)?;
+        if !infected.is_empty() {
+            notes.push(format!("Gradle {} is covered by malware advisory {}", current.version, infected.join(", ")));
+        }
+        let inherited = catalog.affecting(&current.version)?;
+        let mut moves = WrapperMoves { notes, ..WrapperMoves::default() };
+        for release in catalog.releases.iter().filter(|release| maven::compare(&release.version, &current.version).is_gt() && self.has_waited(release)) {
+            // Malware is never taken as already there, even when it also affects the current version.
+            if catalog.affecting(&release.version)?.iter().any(|id| !inherited.contains(id)) || !catalog.malware(&release.version)?.is_empty() {
+                continue;
+            }
+            let is_major = is_other_major(&release.version, &current.version);
+            let place = if is_major { &mut moves.major } else { &mut moves.routine };
+            if place.is_none() {
+                *place = Some(DirectMove {
+                    source: Source::GradleWrapper,
+                    name: WRAPPER_NAME.to_string(),
+                    from: current.version.clone(),
+                    to: release.version.clone(),
+                    locations: vec![PROPERTIES.to_string()],
+                    is_major,
+                    declarations: Vec::new(),
+                    wrapper: Some(self.target(release, &current.distribution)?),
+                });
+            }
+        }
+        Ok(moves)
+    }
+
+    /// What's wrong with how `head` made the wrapper's move among `moves`, from what Gradle publishes and never from what
+    /// the plan says. `jar_sha256` is of the jar in `head`.
+    #[unconfined]
+    pub fn problems(&self, moves: &[&DirectMove], base: &dyn Tree, head: &dyn Tree, jar_sha256: Option<&str>) -> Outcome<Vec<String>> {
+        let one = |problem: &str| Ok(vec![problem.to_string()]);
+        let selected: Vec<&&DirectMove> = moves.iter().filter(|own| own.source == Source::GradleWrapper).collect();
+        let planned = match selected.as_slice() {
+            [] => return Ok(Vec::new()),
+            [planned] => *planned,
+            _ => return one("exactly one root Gradle wrapper move is required"),
+        };
+        let Some(current) = current_wrapper(base)?.filter(|current| current.version == planned.from) else {
+            return one("the base wrapper does not match the planned source version");
+        };
+        let catalog = self.catalog()?;
+        let release = catalog.releases.iter().find(|release| release.version == planned.to && self.has_waited(release));
+        let Some(release) = release.filter(|_| maven::compare(&planned.to, &planned.from).is_gt()) else {
+            return one("the planned Gradle wrapper target is not a newer stable, non-broken, aged release");
+        };
+        if is_other_major(&planned.to, &planned.from) != planned.is_major {
+            return one("the wrapper move's major flag does not match its version");
+        }
+        let inherited = catalog.affecting(&current.version)?;
+        let added: Vec<String> = catalog.affecting(&planned.to)?.into_iter().filter(|id| !inherited.contains(id)).collect();
+        if !added.is_empty() {
+            return one(&format!("Gradle {} adds {}", planned.to, added.join(", ")));
+        }
+        let infected = catalog.malware(&planned.to)?;
+        if !infected.is_empty() {
+            return one(&format!("Gradle {} is covered by malware advisory {}", planned.to, infected.join(", ")));
+        }
+        let expected = self.target(release, &current.distribution)?;
+        let properties = read_properties(&head.read(PROPERTIES)?.unwrap_or_default())?;
+        let mut problems = Vec::new();
+        if planned.wrapper.as_ref() != Some(&expected) {
+            problems.push("the wrapper plan does not match services.gradle.org's target metadata".to_string());
+        }
+        if properties.get("distributionUrl") != Some(&expected.distribution_url) {
+            problems.push(format!("{}: distributionUrl must equal {}", PROPERTIES, expected.distribution_url));
+        }
+        if properties.get("distributionSha256Sum") != Some(&expected.distribution_sha256) {
+            problems.push(format!("{}: distributionSha256Sum must equal the official checksum", PROPERTIES));
+        }
+        if jar_sha256 != Some(expected.jar_sha256.as_str()) {
+            problems.push(format!("{} must match the official wrapper checksum", JAR));
+        }
+        Ok(problems)
+    }
+
+    fn has_waited(&self, release: &Release) -> bool {
+        has_aged(release.built, self.release_age_days, self.github.machine.now())
+    }
+
+    #[unconfined]
+    fn catalog(&self) -> Outcome<Arc<Catalog>> {
+        self.catalog.get("", || -> Outcome<Arc<Catalog>> {
+            let (releases, notes) = self.releases()?;
+            match published(WRAPPER_NAME, &self.github)? {
+                Some(advisories) => Ok(Arc::new(Catalog { releases, notes, advisories })),
+                None => fail("gradle/gradle's published advisories could not be read".to_string()),
+            }
+        })
+    }
+
+    /// The stable ones, with a note for each whose time can't be read.
+    #[unconfined]
+    fn releases(&self) -> Outcome<(Vec<Release>, Vec<String>)> {
+        let response = fetch(self.github.machine, &Request::get(&format!("{}/versions/all", SERVICES)))?;
+        if !response.is_ok() {
+            return fail(format!("Gradle releases failed with HTTP {}", response.status));
+        }
+        let Json::List(entries) = response.json()? else {
+            return fail("Gradle releases are not a list".to_string());
+        };
+        let (mut releases, mut notes) = (Vec::new(), Vec::new());
+        for entry in entries {
+            let Some(version) = entry.get("version").and_then(|version| version.as_text()).map(|version| version.to_string()) else {
+                return fail("Gradle release has no version".to_string());
+            };
+            let is = |field: &str, value: bool| entry.get(field).and_then(|found| found.as_bool()) == Some(value);
+            let is_empty = |field: &str| entry.get(field).is_none_or(|found| matches!(found, Json::Null | Json::Bool(false)) || found.as_text() == Some(""));
+            let is_nightly = is("nightly", true) || is("releaseNightly", true);
+            if !STABLE.test(&version) || !is("snapshot", false) || !is("broken", false) || is_nightly || !is_empty("rcFor") || !is_empty("milestoneFor") {
+                continue;
+            }
+            match built_at(entry.get("buildTime")) {
+                Ok(built) => releases.push(Release { version, built, metadata: entry }),
+                Err(failure) => notes.push(format!("Gradle release {} skipped: {}", version, failure.message())),
+            }
+        }
+        releases.sort_by(|left, right| maven::compare(&right.version, &left.version));
+        Ok((releases, notes))
+    }
+
+    #[unconfined]
+    fn target(&self, release: &Release, distribution: &str) -> Outcome<WrapperTarget> {
+        self.targets.get(&format!("{}-{}", release.version, distribution), || -> Outcome<WrapperTarget> {
+            let address = |name: &str| format!("{}/distributions/gradle-{}-{}", SERVICES, release.version, name);
+            if release.metadata.get("downloadUrl").and_then(|url| url.as_text()) != Some(address("bin.zip").as_str()) {
+                return fail(format!("Gradle {}: unexpected official downloadUrl", release.version));
+            }
+            let distribution_url = address(&format!("{}.zip", distribution));
+            // The list has the checksum of `bin` only.
+            let listed = if distribution == "all" { None } else { release.metadata.get("checksum") };
+            Ok(WrapperTarget {
+                distribution_sha256: self.checksum(release, "checksum", listed, &format!("{}.sha256", distribution_url))?,
+                jar_sha256: self.checksum(release, "wrapperChecksum", release.metadata.get("wrapperChecksum"), &address("wrapper.jar.sha256"))?,
+                distribution_url,
+            })
+        })
+    }
+
+    /// The listed one, or else the one at `url`.
+    #[unconfined]
+    fn checksum(&self, release: &Release, field: &str, listed: Option<&Json>, url: &str) -> Outcome<String> {
+        let value = match listed {
+            Some(listed) if listed.as_text() != Some("") => listed.as_text().unwrap_or_default().to_string(),
+            _ => {
+                let response = fetch(self.github.machine, &Request::get(url))?;
+                if !response.is_ok() {
+                    return fail(format!("Gradle checksum {} failed with HTTP {}", url, response.status));
+                }
+                trim(&response.text()).to_string()
+            }
+        };
+        if !CHECKSUM.test(&value) {
+            return fail(format!("invalid Gradle {} for {}", field, release.version));
+        }
+        Ok(value.to_ascii_lowercase())
+    }
+}
+
+impl Catalog {
+    fn advisories_of(&self, version: &str) -> Outcome<Vec<&RepositoryAdvisory>> {
+        let mut found = Vec::new();
+        for advisory in &self.advisories {
+            if affects(advisory, version)? {
+                found.push(advisory);
+            }
+        }
+        Ok(found)
+    }
+
+    fn affecting(&self, version: &str) -> Outcome<Vec<String>> {
+        Ok(self.advisories_of(version)?.iter().map(|advisory| advisory.ghsa_id.clone()).collect())
+    }
+
+    fn malware(&self, version: &str) -> Outcome<Vec<String>> {
+        let found = self.advisories_of(version)?;
+        Ok(found.iter().filter(|advisory| is_malware(&advisory.ids(), &advisory.cwe_ids)).map(|advisory| advisory.ghsa_id.clone()).collect())
+    }
+}
+
+/// Nothing when the repository has no wrapper at its root.
+fn current_wrapper(tree: &dyn Tree) -> Outcome<Option<Current>> {
+    let Some(text) = tree.read(PROPERTIES)? else {
+        return Ok(None);
+    };
+    let properties = read_properties(&text)?;
+    let url = properties.get("distributionUrl");
+    match url.and_then(|url| OFFICIAL.exec(url)) {
+        Some(found) => Ok(Some(Current { version: found.group_or_empty(1).to_string(), distribution: found.group_or_empty(2).to_string() })),
+        None => fail(format!("{}: expected an official stable Gradle distributionUrl, got {}", PROPERTIES, url.map_or("none", |url| url.as_str()))),
+    }
+}
+
+/// A newer major, since releases are only compared with older ones.
+fn is_other_major(version: &str, than: &str) -> bool {
+    maven::compare(version.split('.').next().unwrap_or_default(), than.split('.').next().unwrap_or_default()).is_ne()
+}
+
+/// `20260930021500+0200`.
+fn built_at(time: Option<&Json>) -> Outcome<Moment> {
+    let text = time.and_then(|time| time.as_text());
+    let read = text.and_then(|text| BUILD_TIME.exec(text)).and_then(|found| {
+        let part = |number: usize| found.group_or_empty(number);
+        // It takes 30 February for 2 March.
+        let day = format!("{}-{}-{}", part(1), part(2), part(3));
+        Moment::read(&day).filter(|read| read.day() == day)?;
+        Moment::read(&format!("{}T{}:{}:{}{}:{}", day, part(4), part(5), part(6), part(7), part(8)))
+    });
+    match read {
+        Some(moment) => Ok(moment),
+        None => fail(format!("invalid Gradle buildTime: {}", text.map_or_else(|| time.map_or("none".to_string(), |time| time.compact()), |text| text.to_string()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, texts, FakeMachine, Files};
+
+    fn sum(letter: &str) -> String {
+        letter.repeat(64)
+    }
+
+    fn tree(version: &str, distribution: &str, checksum: &str) -> Files {
+        Files::of(&[(PROPERTIES, &format!("distributionUrl=https\\://services.gradle.org/distributions/gradle-{}-{}.zip\ndistributionSha256Sum={}\n", version, distribution, checksum))])
+    }
+
+    fn at(version: &str) -> Files {
+        tree(version, "bin", &sum("a"))
+    }
+
+    fn release(version: &str, time: &str, extra: &str) -> String {
+        format!(r#"{{"version":"{v}","buildTime":"{t}","snapshot":false,"broken":false,"rcFor":"","milestoneFor":"","downloadUrl":"https://services.gradle.org/distributions/gradle-{v}-bin.zip","checksum":"{a}","wrapperChecksum":"{b}"{e}}}"#, v = version, t = time, a = sum("a"), b = sum("b"), e = extra)
+    }
+
+    fn old(version: &str) -> String {
+        release(version, "20250901000000+0000", "")
+    }
+
+    fn advisory(id: &str, range: &str, extra: &str) -> String {
+        format!(r#"{{"ghsa_id":"{}","state":"published","vulnerabilities":[{{"package":{{"ecosystem":"other","name":"Gradle"}},"vulnerable_version_range":"{}"}}]{}}}"#, id, range, extra)
+    }
+
+    /// It's 2026-01-31, and the checksums that aren't in the list are `c`s.
+    fn machine(releases: &[String], advisories: &[String]) -> FakeMachine {
+        let list = |items: &[String]| format!("[{}]", items.join(","));
+        FakeMachine::new().with_page("/versions/all", &list(releases)).with_page("security-advisories", &list(advisories)).with_page(".sha256", &format!("{}\n", sum("c")))
+    }
+
+    fn planner(machine: &FakeMachine) -> WrapperPlanner<'_> {
+        WrapperPlanner::new(GitHub { machine, token: None }, 7)
+    }
+
+    /// `routine major`.
+    fn found(moves: &WrapperMoves) -> String {
+        let to = |own: &Option<DirectMove>| own.as_ref().map_or("-".to_string(), |own| own.to.clone());
+        format!("{} {}", to(&moves.routine), to(&moves.major))
+    }
+
+    #[test]
+    fn chooses_the_highest_of_each() {
+        let machine = machine(&["8.2", "10.0", "8.10", "9.9", "8.1"].map(old), &[]);
+        let planner = planner(&machine);
+        let moves = planner.candidates(&at("8.0"));
+        assert_eq!(found(&moves), "8.10 10.0");
+        assert_eq!(moves.major.clone().unwrap().wrapper.unwrap(), WrapperTarget { distribution_url: "https://services.gradle.org/distributions/gradle-10.0-bin.zip".to_string(), distribution_sha256: sum("a"), jar_sha256: sum("b") });
+        assert_eq!(found(&planner.candidates(&at("10.0"))), "- -");
+        assert_eq!(done(planner.problems(&[&moves.routine.clone().unwrap()], &at("8.0"), &at("8.10"), Some(&sum("b")))), Vec::<String>::new());
+        assert_eq!(machine.asked().len(), 2);
+        assert_eq!(planner.candidates(&Files::of(&[])), WrapperMoves::default());
+    }
+
+    #[test]
+    fn leaves_out_what_isnt_stable_or_is_young() {
+        let machine = machine(&[
+            release("8.1", "20260124000000+0000", ""), release("8.2", "20260124000001+0000", ""), release("8.3", "20260124020001+0200", ""),
+            release("8.4", "20250901000000+0000", r#","nightly":true"#), old("8.6-rc-1"),
+            old("8.7").replace(r#""milestoneFor":"""#, r#""milestoneFor":"8.7""#), old("8.8").replace(r#""rcFor":"""#, r#""rcFor":"8.8""#),
+            old("8.9").replace(r#""broken":false"#, r#""broken":true"#), old("8.10").replace(r#""snapshot":false"#, r#""snapshot":true"#),
+        ], &[]);
+        assert_eq!(found(&planner(&machine).candidates(&at("8.0"))), "8.1 -");
+    }
+
+    #[test]
+    fn a_time_it_cant_read_only_costs_its_release() {
+        for time in ["20260230000000+0200", "20250930240000+0000", "20250930000000+2400", "20250930000000-0060", "20250930000000Z"] {
+            let machine = machine(&[old("8.1"), release("8.2", time, ""), old("9.0")], &[]);
+            let moves = planner(&machine).candidates(&at("8.0"));
+            assert_eq!((found(&moves), moves.notes.clone()), ("8.1 9.0".to_string(), vec![format!("Gradle release 8.2 skipped: invalid Gradle buildTime: {}", time)]));
+        }
+        assert_eq!(done(built_at(Some(&Json::text("20120612025621+0200")))).iso(), "2012-06-12T00:56:21.000Z");
+    }
+
+    #[test]
+    fn adds_no_advisory_and_never_malware() {
+        let releases = ["8.1", "8.2", "9.0", "10.0"].map(old);
+        let known = [
+            advisory("GHSA-old", ">=8.0, <10.0", ""), advisory("GHSA-new", ">=8.2, <9.0 || >=10.0", ""),
+            advisory("GHSA-gone", ">=8.0", r#","withdrawn_at":"2026-01-01T00:00:00Z""#),
+        ];
+        assert_eq!(found(&planner(&machine(&releases, &known)).candidates(&at("8.0"))), "8.1 9.0");
+
+        let machine = machine(&["8.1", "9.0"].map(old), &[advisory("GHSA-bad", ">=8.0, <9.0", r#","cwe_ids":["CWE-506"]"#)]);
+        let planner = planner(&machine);
+        let moves = planner.candidates(&at("8.0"));
+        assert_eq!((found(&moves), moves.notes.clone()), ("- 9.0".to_string(), texts(&["Gradle 8.0 is covered by malware advisory GHSA-bad"])));
+        let planned = DirectMove { to: "8.1".to_string(), is_major: false, ..moves.major.clone().unwrap() };
+        assert_eq!(done(planner.problems(&[&planned], &at("8.0"), &at("8.1"), None)), texts(&["Gradle 8.1 is covered by malware advisory GHSA-bad"]));
+    }
+
+    #[test]
+    fn asks_for_the_checksums_that_arent_listed() {
+        let machine = machine(&[old("8.1").replace(&format!(r#""wrapperChecksum":"{}""#, sum("b")), r#""wrapperChecksum":"""#)], &[]);
+        let target = planner(&machine).candidates(&tree("8.0", "all", "x")).routine.clone().unwrap().wrapper.unwrap();
+        assert_eq!(target, WrapperTarget { distribution_url: "https://services.gradle.org/distributions/gradle-8.1-all.zip".to_string(), distribution_sha256: sum("c"), jar_sha256: sum("c") });
+        let asked = machine.asked();
+        assert_eq!(asked[2..].to_vec(), texts(&["https://services.gradle.org/distributions/gradle-8.1-all.zip.sha256", "https://services.gradle.org/distributions/gradle-8.1-wrapper.jar.sha256"]));
+    }
+
+    #[test]
+    fn says_why_its_left_out() {
+        for (releases, advisories, problem) in [
+            (vec![old("8.1")], vec![advisory("GHSA-x", "nonsense", "")], "GHSA-x: unreadable Gradle advisory range"),
+            (vec![old("8.1").replace(&sum("a"), "wrong")], Vec::new(), "invalid Gradle checksum for 8.1"),
+            (vec![old("8.1").replace("services.gradle.org", "other.invalid")], Vec::new(), "Gradle 8.1: unexpected official downloadUrl"),
+        ] {
+            let moves = planner(&machine(&releases, &advisories)).candidates(&at("8.0"));
+            assert_eq!((moves.is_unavailable, moves.notes.clone()), (true, vec![format!("Gradle wrapper left out: {}", problem)]));
+        }
+        let other = Files::of(&[(PROPERTIES, "distributionUrl=https://mirror.invalid/gradle-8.0-bin.zip")]);
+        assert_eq!(planner(&machine(&[], &[])).candidates(&other).notes, texts(&["Gradle wrapper left out: gradle/wrapper/gradle-wrapper.properties: expected an official stable Gradle distributionUrl, got https://mirror.invalid/gradle-8.0-bin.zip"]));
+        assert!(planner(&FakeMachine::new()).candidates(&at("8.0")).is_unavailable);
+    }
+
+    #[test]
+    fn checks_the_move_against_what_gradle_publishes() {
+        let releases = [old("8.1"), release("9.0", "20260130000000+0000", ""), old("10.0")];
+        let machine = machine(&releases, &[advisory("GHSA-new", ">=10.0", "")]);
+        let planner = planner(&machine);
+        let planned = planner.candidates(&at("8.0")).routine.clone().unwrap();
+        let to = |version: &str, is_major: bool| DirectMove { to: version.to_string(), is_major, ..planned.clone() };
+        let problems = |own: &DirectMove, base: &Files, head: &Files| done(planner.problems(&[own], base, head, Some(&sum("b"))));
+        assert_eq!(problems(&planned, &at("8.0"), &tree("8.1", "bin", "x")), texts(&["gradle/wrapper/gradle-wrapper.properties: distributionSha256Sum must equal the official checksum"]));
+        assert_eq!(problems(&planned, &at("8.0"), &at("8.2")), texts(&["gradle/wrapper/gradle-wrapper.properties: distributionUrl must equal https://services.gradle.org/distributions/gradle-8.1-bin.zip"]));
+        assert_eq!(done(planner.problems(&[&planned], &at("8.0"), &at("8.1"), None)), texts(&["gradle/wrapper/gradle-wrapper.jar must match the official wrapper checksum"]));
+        assert_eq!(problems(&DirectMove { wrapper: None, ..planned.clone() }, &at("8.0"), &at("8.1")), texts(&["the wrapper plan does not match services.gradle.org's target metadata"]));
+        assert_eq!(problems(&planned, &at("8.2"), &at("8.1")), texts(&["the base wrapper does not match the planned source version"]));
+        assert_eq!(done(planner.problems(&[&planned, &planned], &at("8.0"), &at("8.1"), None)), texts(&["exactly one root Gradle wrapper move is required"]));
+        assert_eq!(problems(&to("9.0", true), &at("8.0"), &at("9.0")), texts(&["the planned Gradle wrapper target is not a newer stable, non-broken, aged release"]));
+        assert_eq!(problems(&to("10.0", true), &at("8.0"), &at("10.0")), texts(&["Gradle 10.0 adds GHSA-new"]));
+        assert_eq!(problems(&to("8.1", true), &at("8.0"), &at("8.1")), texts(&["the wrapper move's major flag does not match its version"]));
+    }
+}

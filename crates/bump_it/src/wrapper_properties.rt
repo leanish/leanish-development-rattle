@@ -1,0 +1,103 @@
+//! Reading `gradle-wrapper.properties` as Java does, so that an escape or a key written twice can't show one address here
+//! and another to Gradle.
+
+use data::failure::{fail, Outcome};
+use data::ordered::Ordered;
+use pattern::{pattern, trim_start, Parts};
+
+pattern!(KEY, r"^(?:\\.|[^\\=:\s])*", "");
+pattern!(SEPARATOR, r"^\s*(?:[=:]\s*)?", "");
+pattern!(ESCAPE, r"\\(u[0-9a-fA-F]{4}|.)", "");
+
+pub fn read_properties(text: &str) -> Outcome<Ordered<String>> {
+    let mut properties = Ordered::new();
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = text.split('\n');
+    while let Some(line) = lines.next() {
+        let mut line = trim_start(line).to_string();
+        if line.is_empty() || line.starts_with(['#', '!']) {
+            continue;
+        }
+        while is_continued(&line) {
+            let Some(next) = lines.next() else {
+                return fail("unfinished wrapper property continuation".to_string());
+            };
+            line.pop();
+            line.push_str(trim_start(next));
+        }
+        let end = KEY.exec(&line).map_or(0, |found| found.end());
+        let key = unescaped(line.part(0, end))?;
+        if properties.has(&key) {
+            return fail(format!("duplicate wrapper property {}", key));
+        }
+        let rest = line.rest(end);
+        let start = SEPARATOR.exec(rest).map_or(0, |found| found.end());
+        properties.set(&key, unescaped(rest.rest(start))?);
+    }
+    Ok(properties)
+}
+
+/// It ends with a backslash that no other escapes.
+fn is_continued(line: &str) -> bool {
+    line.bytes().rev().take_while(|byte| *byte == b'\\').count() % 2 == 1
+}
+
+fn unescaped(value: &str) -> Outcome<String> {
+    let mut text = String::new();
+    let mut end = 0;
+    for found in ESCAPE.all(value) {
+        text.push_str(value.part(end, found.start()));
+        end = found.end();
+        match found.group_or_empty(1) {
+            "t" => text.push('\t'),
+            "n" => text.push('\n'),
+            "r" => text.push('\r'),
+            "f" => text.push('\u{c}'),
+            escaped => match escaped.strip_prefix('u') {
+                None => text.push_str(escaped),
+                Some(digits) => match u32::from_str_radix(digits, 16).ok().and_then(char::from_u32) {
+                    Some(letter) => text.push(letter),
+                    None => return fail("invalid wrapper property unicode escape".to_string()),
+                },
+            },
+        }
+    }
+    text.push_str(value.rest(end));
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::done;
+
+    #[test]
+    fn reads_what_java_would() {
+        let text = "# comment\r\ndistribution\\u0055rl : https\\://services.gradle.org/\\\r\n  distributions/gradle-8.1-bin.zip\r\ndistributionSha256Sum abc";
+        let properties = done(read_properties(text));
+        assert_eq!(properties.get("distributionUrl").unwrap(), "https://services.gradle.org/distributions/gradle-8.1-bin.zip");
+        assert_eq!(properties.get("distributionSha256Sum").unwrap(), "abc");
+    }
+
+    #[test]
+    fn splits_keys_and_values() {
+        let text = "a=1\nb = 2\nc:3\nd 4\ne\nf\\=g=5\nh  =  :6\ni\\ j=7\n\\u0041=8\nk=\nl\t=\t9 \nm==10\nn: =11\np\\\\=12\nq=13\\\\\nr=14\n!s=1";
+        let expected = [("a", "1"), ("b", "2"), ("c", "3"), ("d", "4"), ("e", ""), ("f=g", "5"), ("h", ":6"), ("i j", "7"), ("A", "8"), ("k", ""), ("l", "9 "), ("m", "=10"), ("n", "=11"), ("p\\", "12"), ("q", "13\\"), ("r", "14")];
+        let properties = done(read_properties(text));
+        assert_eq!(properties.len(), expected.len());
+        for (key, value) in expected {
+            assert_eq!(properties.get(key).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn refuses_what_it_cant_read() {
+        for (text, problem) in [
+            ("distributionUrl=x\ndistributionUrl=y", "duplicate wrapper property distributionUrl"),
+            ("key=value\\", "unfinished wrapper property continuation"),
+            ("key=\\u12", "invalid wrapper property unicode escape"),
+        ] {
+            assert_eq!(read_properties(text).unwrap_err().message(), problem);
+        }
+    }
+}

@@ -1,0 +1,30 @@
+load("//crates:defs.bzl", "tested_library")
+
+tested_library(
+    name = "bump_it",
+    const_eval = True,
+    deps = [
+        "//crates/agent",
+        "//crates/codec",
+        "//crates/data",
+        "//crates/gate",
+        "//crates/pattern",
+        "//crates/platform",
+        "//crates/tool_runtime",
+        "//crates/versions",
+        "@rattle//library/std",
+    ],
+    foreign = True,
+    test_modules = [
+        "change_rows-tests",
+        "constraints-tests",
+        "fake",
+        "gradle_advisories-tests",
+        "gradle_wrapper-tests",
+        "peers-tests",
+        "plan-tests",
+        "rehoists-tests",
+        "units-tests",
+        "wrapper_properties-tests",
+    ],
+)

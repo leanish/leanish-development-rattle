@@ -1,0 +1,118 @@
+//! The table of what changed in the lockfiles: a row for each copy, or for each version when a package's copies only moved.
+
+use std::collections::BTreeSet;
+
+use data::order::sorted;
+use data::ordered::Ordered;
+use tool_runtime::pr_text::literal_in_table;
+
+/// What a path of a lockfile had and has. Either may be nothing, but not both.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct CopyChange {
+    pub lockfile: String,
+    pub path: String,
+    pub name: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+/// A package of a lockfile.
+pub fn package_in(lockfile: &str, name: &str) -> String {
+    format!("{}\0{}", lockfile, name)
+}
+
+/// The cells are ready to be shown.
+pub fn row(name: &str, from: &str, to: &str, locations: &str) -> String {
+    format!("| {} | {} | {} | {} |", name, from, to, locations)
+}
+
+/// `rehoisted` are the packages, as `package_in` names them, whose copies only moved. One's versions are shown as moving
+/// only if that isn't more rows or longer. That needs all the changes, so it isn't done unless `is_complete`.
+pub fn change_rows(changes: &[CopyChange], is_complete: bool, rehoisted: &BTreeSet<String>) -> Vec<String> {
+    let mut packages: Ordered<Vec<&CopyChange>> = Ordered::new();
+    for change in changes {
+        packages.get_or_add(&package_in(&change.lockfile, &change.name), || Vec::new()).push(change);
+    }
+    let mut moved: Ordered<Vec<String>> = Ordered::new();
+    if is_complete {
+        for (package, group) in packages.entries().iter().filter(|(package, _)| rehoisted.contains(package)) {
+            let rows = moved_rows(group);
+            let plain: Vec<String> = group.iter().map(|change| copy_row(change)).collect();
+            if !rows.is_empty() && rows.len() <= plain.len() && rows.join("\n").len() <= plain.join("\n").len() {
+                moved.set(package, rows);
+            }
+        }
+    }
+    let mut placed = BTreeSet::new();
+    let mut rows = Vec::new();
+    for change in changes {
+        let package = package_in(&change.lockfile, &change.name);
+        match moved.get(&package) {
+            None => rows.push(copy_row(change)),
+            // They stand for all of its changes, where the first one is.
+            Some(own) => {
+                if placed.insert(package) {
+                    rows.extend(own.iter().cloned());
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn copy_row(change: &CopyChange) -> String {
+    let version = |version: &Option<String>, otherwise: &str| version.as_ref().map_or(otherwise.to_string(), |version| literal_in_table(version));
+    row(&literal_in_table(&change.name), &version(&change.from, "new"), &version(&change.to, "removed"), &literal_in_table(&format!("{}:{}", change.lockfile, change.path)))
+}
+
+fn moved_rows(changes: &[&CopyChange]) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut versions = sorted(changes.iter().filter_map(|change| change.from.clone()).collect());
+    versions.dedup();
+    let Some(first) = changes.first() else {
+        return rows;
+    };
+    let name = literal_in_table(&first.name);
+    for version in versions {
+        let cell = literal_in_table(&version);
+        let paths = |side: fn(&CopyChange) -> &Option<String>| changes.iter().filter(|change| side(change).as_ref() == Some(&version)).map(|change| literal_in_table(&change.path)).collect::<Vec<String>>();
+        let (from, to) = (paths(|change| &change.from), paths(|change| &change.to));
+        rows.push(row(&name, &cell, "moved", &format!("{}: {} → {}", literal_in_table(&first.lockfile), from.join(", "), to.join(", "))));
+        let copies = |count: usize| format!("{} {}", count, if count == 1 { "copy" } else { "copies" });
+        if to.len() > from.len() {
+            rows.push(row(&name, "new", &cell, &format!("{} more than before", copies(to.len().saturating_sub(from.len())))));
+        } else if from.len() > to.len() {
+            rows.push(row(&name, &cell, "removed", &format!("{} fewer than before", copies(from.len().saturating_sub(to.len())))));
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::texts;
+
+    fn change(path: &str, name: &str, from: &str, to: &str) -> CopyChange {
+        let version = |version: &str| if version.is_empty() { None } else { Some(version.to_string()) };
+        CopyChange { lockfile: "l".to_string(), path: path.to_string(), name: name.to_string(), from: version(from), to: version(to) }
+    }
+
+    #[test]
+    fn shows_moves_as_such_when_shorter() {
+        let changes = [change("x", "x", "1", "2"), change("y", "y", "", "3"), change("b/x", "x", "2", ""), change("a/x", "x", "", "1")];
+        let rehoisted = BTreeSet::from([package_in("l", "x")]);
+        let plain = texts(&["| `x` | `1` | `2` | `l:x` |", "| `y` | new | `3` | `l:y` |", "| `x` | `2` | removed | `l:b/x` |", "| `x` | new | `1` | `l:a/x` |"]);
+        assert_eq!(change_rows(&changes, true, &BTreeSet::new()), plain);
+        assert_eq!(change_rows(&changes, false, &rehoisted), plain);
+        assert_eq!(change_rows(&changes, true, &rehoisted), texts(&["| `x` | `1` | moved | `l`: `x` → `a/x` |", "| `x` | `2` | moved | `l`: `b/x` → `x` |", "| `y` | new | `3` | `l:y` |"]));
+    }
+
+    #[test]
+    fn counts_the_copies_that_differ() {
+        let more = [change("a", "x", "1", ""), change("b", "x", "", "1"), change("c", "x", "", "1")];
+        assert_eq!(moved_rows(&more.iter().collect::<Vec<&CopyChange>>())[1], "| `x` | new | `1` | 1 copy more than before |");
+        let fewer = [change("a", "x", "1", ""), change("b", "x", "1", ""), change("d", "x", "1", ""), change("c", "x", "", "1")];
+        assert_eq!(moved_rows(&fewer.iter().collect::<Vec<&CopyChange>>())[1], "| `x` | `1` | removed | 2 copies fewer than before |");
+    }
+}

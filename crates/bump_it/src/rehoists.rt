@@ -1,0 +1,112 @@
+//! Which of a lockfile's changes are only npm moving copies from one folder to another. It's for what the pull request
+//! shows: no plan or check reads it.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use data::ordered::Ordered;
+use tool_runtime::npm_graph::{Copy, NpmGraph};
+
+type Versions = BTreeSet<String>;
+
+/// The names whose changed copies only moved, so that nothing that uses them got another version. For that:
+///
+/// - No folder changed its package, and the copies that went away had exactly the versions of those that came.
+/// - Something asks for each changed copy. One that nothing asks for says nothing.
+/// - All that ask get the same versions as before. An installed package is known by its name and version, since it may
+///   have moved too, so if there are two copies of one it isn't known which asks.
+pub fn rehoisted(base: &NpmGraph, head: &NpmGraph) -> Vec<String> {
+    let by_path = |graph: &NpmGraph| graph.copies().into_iter().map(|copy| (copy.path.clone(), copy)).collect::<BTreeMap<String, Copy>>();
+    let (before, after) = (by_path(base), by_path(head));
+    let mut only_moved: Ordered<bool> = Ordered::new();
+    let mut gone: BTreeMap<String, Versions> = BTreeMap::new();
+    let mut come: BTreeMap<String, Versions> = BTreeMap::new();
+    for path in before.keys().chain(after.keys().filter(|path| !before.contains_key(*path))) {
+        let (was, is) = (before.get(path), after.get(path));
+        let has_changed = match (was, is) {
+            (Some(was), Some(is)) => was.name != is.name || was.version != is.version,
+            _ => true,
+        };
+        if !has_changed {
+            continue;
+        }
+        let is_same_package = match (was, is) {
+            (Some(was), Some(is)) => was.name == is.name,
+            _ => true,
+        };
+        let is_wanted = was.is_none_or(|was| !base.edges_to(&was.path).is_empty()) && is.is_none_or(|is| !head.edges_to(&is.path).is_empty());
+        for copy in was.iter().chain(is.iter()) {
+            let so_far = only_moved.get_or_add(&copy.name, || true);
+            *so_far = *so_far && is_same_package && is_wanted;
+        }
+        for (copy, versions) in was.map(|was| (was, &mut gone)).into_iter().chain(is.map(|is| (is, &mut come))) {
+            versions.entry(copy.name.clone()).or_default().insert(copy.version.clone());
+        }
+    }
+    let has_same_users = |name: &str| users(base, name).is_some_and(|before| users(head, name) == Some(before));
+    let moved = only_moved.into_entries().into_iter().filter(|(name, moved)| *moved && gone.contains_key(name) && gone.get(name) == come.get(name) && has_same_users(name));
+    moved.map(|(name, _)| name).collect()
+}
+
+/// What asks for `name`, under which key, and the versions that it gets. Nothing if it isn't known which copy asks.
+fn users(graph: &NpmGraph, name: &str) -> Option<BTreeMap<(String, String), Versions>> {
+    let copies = graph.copies();
+    let mut users: BTreeMap<(String, String), Versions> = BTreeMap::new();
+    for copy in copies.iter().filter(|copy| copy.name == name) {
+        for edge in graph.edges_to(&copy.path) {
+            let user = identity(&edge.from, &copies);
+            if copies.iter().filter(|other| identity(&other.path, &copies) == user).count() > 1 {
+                return None;
+            }
+            users.entry((user, edge.key.clone())).or_default().insert(copy.version.clone());
+        }
+    }
+    Some(users)
+}
+
+/// A workspace is its folder, and an installed package its name and version.
+fn identity(from: &str, copies: &[Copy]) -> String {
+    if !from.contains("node_modules/") {
+        return format!("workspace:{}", from);
+    }
+    match copies.iter().find(|copy| copy.path == from) {
+        Some(copy) => format!("{}@{}", copy.name, copy.version),
+        None => format!("path:{}", from),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use data::json::Json;
+
+    use super::*;
+    use crate::fake::{done, texts};
+
+    fn graph(packages: &str) -> NpmGraph {
+        done(NpmGraph::new(&Json::parse(&format!("{{\"packages\":{{{}}}}}", packages)).unwrap()))
+    }
+
+    const ROOT: &str = r#""":{"dependencies":{"a":"1","b":"1"}},"node_modules/a":{"version":"1.0.0","dependencies":{"x":"1"}},"node_modules/b":{"version":"1.0.0","dependencies":{"x":"2"}}"#;
+
+    #[test]
+    fn copies_that_only_change_places() {
+        let base = graph(&format!(r#"{},"node_modules/x":{{"version":"1.0.0"}},"node_modules/b/node_modules/x":{{"version":"2.0.0"}}"#, ROOT));
+        let swapped = graph(&format!(r#"{},"node_modules/x":{{"version":"2.0.0"}},"node_modules/a/node_modules/x":{{"version":"1.0.0"}}"#, ROOT));
+        assert_eq!(rehoisted(&base, &swapped), texts(&["x"]));
+        assert!(rehoisted(&base, &base).is_empty());
+        // One gets another version.
+        let moved = graph(&format!(r#"{},"node_modules/x":{{"version":"2.0.0"}},"node_modules/a/node_modules/x":{{"version":"1.0.1"}}"#, ROOT));
+        assert!(rehoisted(&base, &moved).is_empty());
+        // The same versions, but the other way around.
+        let crossed = graph(&format!(r#"{},"node_modules/x":{{"version":"2.0.0"}},"node_modules/b/node_modules/x":{{"version":"1.0.0"}}"#, ROOT));
+        assert!(rehoisted(&base, &crossed).is_empty());
+        // Nothing asks for one of them.
+        let extra = graph(&format!(r#"{},"node_modules/x":{{"version":"2.0.0"}},"node_modules/a/node_modules/x":{{"version":"1.0.0"}},"other/node_modules/x":{{"version":"1.0.0"}}"#, ROOT));
+        assert!(rehoisted(&base, &extra).is_empty());
+    }
+
+    #[test]
+    fn two_copies_of_a_user_arent_told_apart() {
+        let packages = |shared: &str| format!(r#""":{{"dependencies":{{"a":"1","c":"1"}}}},"node_modules/a":{{"version":"1.0.0","dependencies":{{"x":"1"}}}},"c/node_modules/a":{{"version":"1.0.0"}},"{}":{{"version":"1.0.0"}}"#, shared);
+        assert!(rehoisted(&graph(&packages("node_modules/x")), &graph(&packages("node_modules/a/node_modules/x"))).is_empty());
+    }
+}

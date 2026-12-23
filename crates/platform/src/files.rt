@@ -73,6 +73,16 @@ pub fn link(target: &str, path: &str) -> Outcome<()> {
     std::os::unix::fs::symlink(target, path).map_err(|error| failure(&error, "symlink", path))
 }
 
+/// Where a symbolic link points to, as it's written.
+#[unconfined]
+pub fn link_target(path: &str) -> Outcome<String> {
+    let target = fs::read_link(path).map_err(|error| failure(&error, "readlink", path))?;
+    match target.to_str() {
+        Some(target) => Ok(target.to_string()),
+        None => fail(format!("{} points to a path that isn't UTF-8", path)),
+    }
+}
+
 #[unconfined]
 pub fn make_executable(path: &str) -> Outcome<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|error| failure(&error, "chmod", path))

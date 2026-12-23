@@ -1,0 +1,148 @@
+//! What several tests build.
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use data::failure::{fail, Outcome};
+use data::moment::Moment;
+use gate::bump_candidates::NpmDeclaration;
+use gate::tree::Tree;
+use platform::http::{Request, Response, Unanswered};
+use platform::machine::Machine;
+use platform::process::{Command, Environment, Finished};
+use versions::scheme::Ecosystem;
+
+use crate::units::{DirectMove, Source, Unit};
+
+/// What `outcome` holds; the test fails with the message otherwise.
+pub fn done<T: Drop>(outcome: Outcome<T>) -> T {
+    match outcome {
+        Ok(value) => value,
+        Err(failure) => {
+            // The test runner doesn't show a panic's own formatted text.
+            eprintln!("{}", failure.message());
+            panic!("it failed")
+        }
+    }
+}
+
+/// What a list of texts is compared with.
+pub fn texts(texts: &[&str]) -> Vec<String> {
+    texts.iter().map(|text| text.to_string()).collect()
+}
+
+/// Declared by the root of `package-lock.json`, as `^from`.
+pub fn npm_move(name: &str, from: &str, to: &str) -> DirectMove {
+    DirectMove {
+        source: Source::Packages(Ecosystem::Npm),
+        name: name.to_string(),
+        from: from.to_string(),
+        to: to.to_string(),
+        locations: texts(&["package-lock.json#."]),
+        is_major: false,
+        declarations: vec![declaration("package-lock.json", ".", name, &format!("^{}", from))],
+        wrapper: None,
+    }
+}
+
+pub fn declaration(lockfile: &str, workspace: &str, declared_as: &str, spec: &str) -> NpmDeclaration {
+    NpmDeclaration { lockfile: lockfile.to_string(), workspace: workspace.to_string(), declared_as: declared_as.to_string(), spec: spec.to_string() }
+}
+
+pub fn routine(moves: Vec<DirectMove>) -> Unit {
+    Unit { topic: "routine".to_string(), package: None, moves }
+}
+
+/// A tree of the files it's given.
+#[derive(Drop)]
+pub struct Files(Vec<(String, String)>);
+
+impl Files {
+    pub fn of(files: &[(&str, &str)]) -> Files {
+        Files(files.iter().map(|(path, text)| (path.to_string(), text.to_string())).collect())
+    }
+}
+
+impl Tree for Files {
+    fn id(&self) -> &str {
+        "files"
+    }
+
+    fn read(&self, path: &str) -> Outcome<Option<String>> {
+        Ok(self.0.iter().find(|(name, _)| name == path).map(|(_, text)| text.clone()))
+    }
+
+    fn list(&self, folder: &str, _with_links: bool) -> Outcome<Vec<String>> {
+        Ok(self.0.iter().map(|(name, _)| name.clone()).filter(|name| folder.is_empty() || name.starts_with(&format!("{}/", folder))).collect())
+    }
+}
+
+/// A program's exit code and output.
+type Program = fn(&Command) -> (i32, Vec<u8>);
+
+/// It's 2026-01-31, and it has only the pages and the programs that it's given.
+#[derive(Drop)]
+pub struct FakeMachine {
+    environment: Environment,
+    /// By a part of their address.
+    pages: Vec<(String, String)>,
+    programs: Vec<(&'static str, Program)>,
+    asked: Mutex<Vec<String>>,
+    ran: Mutex<Vec<Command>>,
+}
+
+impl FakeMachine {
+    pub fn new() -> FakeMachine {
+        FakeMachine { environment: Environment::new(), pages: Vec::new(), programs: Vec::new(), asked: Mutex::new(Vec::new()), ran: Mutex::new(Vec::new()) }
+    }
+
+    pub fn with_page(mut self, part: &str, body: &str) -> FakeMachine {
+        self.pages.push((part.to_string(), body.to_string()));
+        self
+    }
+
+    pub fn with_program(mut self, name: &'static str, program: Program) -> FakeMachine {
+        self.programs.push((name, program));
+        self
+    }
+
+    /// The addresses, in order.
+    pub fn asked(&self) -> Vec<String> {
+        self.asked.lock().clone()
+    }
+
+    pub fn ran(&self) -> Vec<Command> {
+        self.ran.lock().clone()
+    }
+}
+
+impl Machine for FakeMachine {
+    fn environment(&self) -> &Environment {
+        &self.environment
+    }
+
+    fn run(&self, command: &Command) -> Outcome<Finished> {
+        self.ran.lock().push(command.clone());
+        match self.programs.iter().find(|(name, _)| *name == command.program) {
+            Some((_, program)) => {
+                let (code, output) = program(command);
+                Ok(Finished { code, output, errors: Vec::new() })
+            }
+            None => fail(format!("{} isn't here", command.program)),
+        }
+    }
+
+    fn request(&self, request: &Request) -> Result<Response, Unanswered> {
+        self.asked.lock().push(request.url.clone());
+        match self.pages.iter().find(|(part, _)| request.url.contains(part.as_str())) {
+            Some((_, body)) => Ok(Response { status: 200, headers: Vec::new(), body: body.as_bytes().to_vec() }),
+            None => Err(Unanswered { reason: format!("{} isn't here", request.url), is_transient: false }),
+        }
+    }
+
+    fn now(&self) -> Moment {
+        Moment::read("2026-01-31T00:00:00Z").unwrap()
+    }
+
+    fn pause(&self, _duration: Duration) {}
+}

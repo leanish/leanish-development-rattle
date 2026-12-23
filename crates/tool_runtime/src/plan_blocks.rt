@@ -57,26 +57,53 @@ pub struct PlanSection {
     pub name: String,
 }
 
+/// The whole section, or the compressed block that it doesn't fit with.
+#[derive(Drop)]
+enum Fitted {
+    Whole(String),
+    Cut(String),
+}
+
 impl PlanSection {
     /// The section's text. Its plan is compressed only when it wouldn't fit otherwise.
     #[unconfined]
     pub fn text(&self, machine: &dyn Machine) -> Result<String, PlanFailure> {
+        match self.fitted(machine)? {
+            Fitted::Whole(text) => Ok(text),
+            Fitted::Cut(block) => self.cut(&block),
+        }
+    }
+
+    /// The same, but nothing when its lines don't all fit.
+    #[unconfined]
+    pub fn whole_text(&self, machine: &dyn Machine) -> Result<Option<String>, PlanFailure> {
+        match self.fitted(machine)? {
+            Fitted::Whole(text) => Ok(Some(text)),
+            Fitted::Cut(_) => Ok(None),
+        }
+    }
+
+    #[unconfined]
+    fn fitted(&self, machine: &dyn Machine) -> Result<Fitted, PlanFailure> {
         let json = self.plan.compact();
         if json.len() > PLAN_LIMIT {
             return Err(PlanFailure::TooLarge(format!("{} is too large for a PR body: {} bytes of JSON, over {}", self.name, json.len(), PLAN_LIMIT)));
         }
-        // These can quote names and errors from elsewhere, and a block in them would be read first.
         let people = defused(&self.people);
         let plain = self.with(&people, &format!("{} {} -->", PLAN, base64::encode(json.as_bytes())));
         if units(&plain) <= SECTION_LIMIT {
-            return Ok(plain);
+            return Ok(Fitted::Whole(plain));
         }
         let block = format!("{}:br {} -->", PLAN, base64::encode(&compressed(json.as_bytes(), machine)?));
         let whole = self.with(&people, &block);
-        if units(&whole) <= SECTION_LIMIT {
-            return Ok(whole);
-        }
-        let none = self.with(&not_shown(&people), &block);
+        Ok(if units(&whole) <= SECTION_LIMIT { Fitted::Whole(whole) } else { Fitted::Cut(block) })
+    }
+
+    /// As many of its first lines as fit with `block`.
+    fn cut(&self, block: &str) -> Result<String, PlanFailure> {
+        // These can quote names and errors from elsewhere, and a block in them would be read first.
+        let people = defused(&self.people);
+        let none = self.with(&not_shown(&people), block);
         if units(&none) > SECTION_LIMIT {
             return Err(PlanFailure::TooLarge(format!(
                 "{} is too large for a PR body: without its table it still takes {} characters of the section's {}, {} of them its compressed block",
@@ -89,7 +116,7 @@ impl PlanSection {
         for line in people.split_inclusive('\n') {
             end = end.saturating_add(line.len());
             let (shown, hidden) = people.split_at_checked(end).unwrap_or((&people, ""));
-            let cut = self.with(trim_start(&format!("{}\n\n{}", trim_end(shown), not_shown(hidden))), &block);
+            let cut = self.with(trim_start(&format!("{}\n\n{}", trim_end(shown), not_shown(hidden))), block);
             if hidden.is_empty() || units(&cut) > SECTION_LIMIT {
                 break;
             }

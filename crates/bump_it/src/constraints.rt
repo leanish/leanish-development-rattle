@@ -1,0 +1,96 @@
+//! What the repository's own npm overrides, and its Node version, keep a declaration from moving to. The other moves go on.
+
+use data::failure::Outcome;
+use data::json::Json;
+use data::ordered::Ordered;
+use gate::node_runtime::{node_runtime, node_type_problem, node_type_versions, Declaration};
+use gate::tree::Tree;
+use platform::paths;
+use tool_runtime::npm_graph::range_of;
+use tool_runtime::npm_overrides::RepositoryOverrides;
+use versions::npm;
+
+use crate::units::{npm_locations, DirectMove, Unit};
+
+const NODE_TYPES: &str = "@types/node";
+
+/// The unit without those declarations, and why each stays.
+pub fn constrained(unit: &Unit, base: &dyn Tree) -> Outcome<(Unit, Vec<String>)> {
+    let mut roots: Ordered<RepositoryOverrides> = Ordered::new();
+    let mut notes = Vec::new();
+    let mut moves: Vec<DirectMove> = Vec::new();
+    for own in &unit.moves {
+        if !own.source.is_npm() {
+            moves.push(own.clone());
+            continue;
+        }
+        if own.name == NODE_TYPES {
+            let places: Vec<Declaration> = own.declarations.iter().map(|declaration| Declaration { lockfile: declaration.lockfile.clone(), workspace: declaration.workspace.clone() }).collect();
+            let runtime = node_runtime(base, &places)?;
+            if node_type_versions(&own.from, std::slice::from_ref(&own.to), &runtime).is_empty() {
+                notes.push(node_type_problem(&runtime));
+                continue;
+            }
+        }
+        let mut declarations = Vec::new();
+        for declaration in &own.declarations {
+            let root = paths::join(&[&paths::parent(&declaration.lockfile), "package.json"]);
+            if !roots.has(&root) {
+                let manifest = Json::parse(base.read(&root)?.as_deref().unwrap_or("{}"))?;
+                roots.set(&root, RepositoryOverrides::read(&manifest));
+            }
+            let overrides = roots.get(&root).expect("it was just read");
+            let range = overrides.range_for(&declaration.declared_as).or_else(|| overrides.range_for(&own.name));
+            let is_complex = overrides.is_complex(&declaration.declared_as) || overrides.is_complex(&own.name);
+            let fits = |range: &str| range_of(range).is_some_and(|range| npm::satisfies(&own.to, &range));
+            let why = match range {
+                _ if is_complex => " (scoped rule unresolved)".to_string(),
+                Some(range) if !fits(range) => format!(" ({})", range),
+                _ => {
+                    declarations.push(declaration.clone());
+                    continue;
+                }
+            };
+            notes.push(format!("{}: {} stays at base under an existing override{}", root, declaration.declared_as, why));
+        }
+        if !declarations.is_empty() {
+            moves.push(DirectMove { locations: npm_locations(&declarations), declarations, ..own.clone() });
+        }
+    }
+    Ok((unit.with_moves(moves), notes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{declaration, done, npm_move, routine, texts, Files};
+
+    #[test]
+    fn overrides_keep_their_declarations() {
+        let tree = Files::of(&[
+            ("package.json", r#"{"overrides":{"held":"1.0.0","fine":"^1.0.0","deep":{".":"1.0.0"}}}"#),
+            ("web/package.json", "{}"),
+        ]);
+        let mut held = npm_move("held", "1.0.0", "1.1.0");
+        held.declarations.push(declaration("web/package-lock.json", "w", "held", "^1.0.0"));
+        let mut alias = npm_move("other", "1.0.0", "1.1.0");
+        alias.declarations[0].declared_as = "held".to_string();
+        let unit = routine(vec![held, alias, npm_move("fine", "1.0.0", "1.1.0"), npm_move("deep", "1.0.0", "1.1.0")]);
+        let (kept, notes) = done(constrained(&unit, &tree));
+        assert_eq!(kept.moves.iter().map(|own| format!("{} {}", own.name, own.locations.join(","))).collect::<Vec<String>>(), texts(&["held web/package-lock.json#w", "fine package-lock.json#."]));
+        assert_eq!(notes, texts(&[
+            "package.json: held stays at base under an existing override (1.0.0)",
+            "package.json: held stays at base under an existing override (1.0.0)",
+            "package.json: deep stays at base under an existing override (scoped rule unresolved)",
+        ]));
+    }
+
+    #[test]
+    fn node_types_follow_the_runtime() {
+        let tree = Files::of(&[(".nvmrc", "22"), ("package.json", "{}")]);
+        let at = |to: &str| done(constrained(&routine(vec![npm_move("@types/node", "22.0.0", to)]), &tree));
+        assert_eq!(at("22.1.0").0.moves.len(), 1);
+        let (unit, notes) = at("24.0.0");
+        assert!(unit.moves.is_empty() && notes[0].starts_with("@types/node targets are capped at the lowest supported Node major (22;"));
+    }
+}
