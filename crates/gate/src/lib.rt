@@ -8,6 +8,8 @@ pub mod actions_inventory;
 pub mod advisory_evidence;
 pub mod advisory_records;
 pub mod age;
+#[cfg(test)]
+mod archives;
 pub mod catalogs;
 pub mod changes;
 pub mod config;
@@ -22,6 +24,8 @@ pub mod gradle;
 pub mod gradle_sources;
 pub mod inventory;
 pub mod maven_changes;
+pub mod npm_archive;
+pub mod npm_bundles;
 pub mod npm_changes;
 pub mod npm_lock;
 pub mod npm_peers;

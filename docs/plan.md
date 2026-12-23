@@ -9,10 +9,9 @@ packages. Rattle is pinned to `3237c14`, its only public commit.
 - Its compiler only produces x86-64 Linux programs. The gate already runs there
   (GitHub Actions). `bump-it`, `secure-it` and `setup` run on a Mac with Apple silicon,
   and have to keep doing so: there, the program runs in a Linux container. Docker Desktop
-  on an M2 runs the AVX2 instructions that Rattle's output needs (tried with a small
-  program built by `rustc`, not yet with one built by Rattle).
+  on an M2 runs the AVX2 instructions that Rattle's output needs.
 - Its standard library has no child processes, no TLS and no package registry.
-  Processes go through libc (`posix_spawnp`), HTTPS goes through `curl`, and every
+  Processes go through a small C file of ours, HTTPS goes through `curl`, and every
   library the original gets from npm has to be written here or left out.
 - A proof takes the contract of every C function it calls as an axiom, and no theorem
   covers the resulting executable. "Verified" can only ever describe a named crate,
@@ -46,15 +45,13 @@ Each has a claim, its reason and whether it's worth doing.
 5. **Native Rattle, not its Rust dialect.** Reason: the owner wants the rewrite in
    Rattle itself. Nothing checks overflow, indices or casts at run time there, so each
    is either proved or written with a checked operation (`get`, `checked_add`); the
-   build that counts is the proved one, without `--unproved`. The first crates were
-   written in the dialect (`#![dialect(Rust)]`) and have to be converted before the
-   port goes on. `rustc` can no longer check the code, so this waits for the Rattle
-   compiler. Worth doing: yes.
+   build that counts is the proved one, without `--unproved`. Worth doing: yes (done for
+   every crate so far).
 6. **Build the compiler from source in CI, once**, and publish the bundle as a
    prerelease of this repository. Reason: there's no official binary, and a
    stranger's build of a compiler isn't something to trust. Before the port grows, the
    bundle has to build several crates together and run one that calls C. Worth doing:
-   yes (running).
+   yes (done).
 7. **Compare against the original, not only against our own tests.** The original's
    CLI runs over fixed trees with its HTTP answers and OSV-Scanner output recorded;
    the port runs over the same trees with those recordings replayed; the JSON, the

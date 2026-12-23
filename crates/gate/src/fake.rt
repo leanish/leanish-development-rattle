@@ -27,6 +27,10 @@ impl Reply {
         Reply { status: 200, headers: Vec::new(), body: text.as_bytes().to_vec() }
     }
 
+    pub fn bytes(body: Vec<u8>) -> Reply {
+        Reply { status: 200, headers: Vec::new(), body }
+    }
+
     pub fn status(status: u16) -> Reply {
         Reply { status, headers: Vec::new(), body: Vec::new() }
     }

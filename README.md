@@ -13,6 +13,13 @@ Rattle has no official prebuilt compiler. [`toolchain.yml`](.github/workflows/to
 Anthropic's source at the commit in [`toolchain/RATTLE_COMMIT`](toolchain/RATTLE_COMMIT), which takes about four hours,
 and packs it with the compiled standard library.
 
+## Checking it
+
+- [`proofs.yml`](.github/workflows/proofs.yml) proves every crate with Bazel and runs its tests. Only that is a verdict.
+- `tools/rattle.sh prove|test|build CRATE` does a quicker trial in Docker, also on a Mac. The script says what it needs.
+- `node tools/probe.mjs ORIGINAL COMMAND..` asks `crates/probe` about single functions, and compares its answers with
+  the original's.
+
 ## License
 
 Apache-2.0, as the original.

@@ -1,0 +1,117 @@
+//! npm packages for tests: tar archives, packed as gzip without compressing.
+
+use codec::{base64, sha2};
+
+/// A file in an archive.
+#[derive(Clone, Drop)]
+pub struct Entry {
+    path: String,
+    body: String,
+    kind: u8,
+    naming: Naming,
+}
+
+/// Where the entry's path is written.
+#[derive(Clone, Copy, PartialEq)]
+enum Naming {
+    Header,
+    Pax,
+    Gnu,
+}
+
+pub fn file(path: &str, body: &str) -> Entry {
+    Entry { path: path.to_string(), body: body.to_string(), kind: b'0', naming: Naming::Header }
+}
+
+impl Entry {
+    pub fn of_kind(self, kind: u8) -> Entry {
+        Entry { kind, ..self }
+    }
+
+    pub fn in_pax(self) -> Entry {
+        Entry { naming: Naming::Pax, ..self }
+    }
+
+    pub fn in_gnu(self) -> Entry {
+        Entry { naming: Naming::Gnu, ..self }
+    }
+}
+
+pub fn tar(entries: &[Entry]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for entry in entries {
+        let name = match entry.naming {
+            Naming::Header => entry.path.as_str(),
+            Naming::Pax => {
+                add(&mut bytes, "PaxHeader", &pax_record("path", &entry.path), b'x');
+                "placeholder"
+            }
+            Naming::Gnu => {
+                add(&mut bytes, "././@LongLink", &format!("{}\0", entry.path), b'L');
+                "placeholder"
+            }
+        };
+        add(&mut bytes, name, &entry.body, entry.kind);
+    }
+    bytes.extend_from_slice(&[0; 1024]);
+    bytes
+}
+
+fn add(bytes: &mut Vec<u8>, name: &str, body: &str, kind: u8) {
+    let start = bytes.len();
+    bytes.resize(start + 512, 0);
+    let mut write = |at: usize, text: &str| {
+        for (offset, byte) in text.bytes().enumerate() {
+            bytes[start + at + offset] = byte;
+        }
+    };
+    write(0, name);
+    write(124, &format!("{:011o}", body.len()));
+    write(148, "        ");
+    write(156, &char::from(kind).to_string());
+    write(257, "ustar");
+    let sum: u32 = bytes[start..].iter().map(|byte| *byte as u32).sum();
+    for (offset, byte) in format!("{:06o}\0", sum).bytes().enumerate() {
+        bytes[start + 148 + offset] = byte;
+    }
+    bytes.extend_from_slice(body.as_bytes());
+    bytes.resize(bytes.len().next_multiple_of(512), 0);
+}
+
+fn pax_record(key: &str, value: &str) -> String {
+    let rest = format!(" {}={}\n", key, value);
+    let mut length = rest.len() + 1;
+    while length.to_string().len() + rest.len() != length {
+        length += 1;
+    }
+    format!("{}{}", length, rest)
+}
+
+/// An archive as the registry serves it, and its integrity.
+pub fn packed(entries: &[Entry]) -> (Vec<u8>, String) {
+    let packed = gzip(&tar(entries));
+    let integrity = format!("sha512-{}", base64::encode(&sha2::sha512(&packed)));
+    (packed, integrity)
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut packed = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+    let mut blocks = bytes.chunks(60_000).peekable();
+    while let Some(block) = blocks.next() {
+        let length = block.len() as u16;
+        packed.push(if blocks.peek().is_none() { 1 } else { 0 });
+        packed.extend_from_slice(&length.to_le_bytes());
+        packed.extend_from_slice(&(!length).to_le_bytes());
+        packed.extend_from_slice(block);
+    }
+    let mut crc = u32::MAX;
+    for byte in bytes {
+        crc ^= *byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { crc >> 1 ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    packed.extend_from_slice(&(!crc).to_le_bytes());
+    packed.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    packed
+}
