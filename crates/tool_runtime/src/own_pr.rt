@@ -1,0 +1,330 @@
+//! How a tool knows its own pull requests, and what it last did in each, which it keeps in the body. The state has a
+//! signature over the head, the branches and all that the body tells the tool to do, so a valid one proves that the tool
+//! wrote it. Prose isn't covered, since people may edit it.
+
+use std::marker::Unconditional;
+
+use agent::github::PullRequest;
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::moment::Moment;
+use data::text::first_units;
+use pattern::{pattern, trim_end};
+use platform::machine::Machine;
+
+use crate::plan_blocks::plan_in;
+use crate::record_signature::{canonical, is_signed, signature_of, RecordTrust, SignedRecord};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tool {
+    SecureIt,
+    BumpIt,
+}
+
+pattern!(STATE, r"<!-- leanish:state head=([0-9a-f]{40}) base=([0-9a-f]{40}) adaptations=(\d+)(?: sig=([A-Za-z0-9_-]{43}))? -->", "");
+pattern!(TRACKS, r"^Tracks #(\d+)(, taken early)?\.$", "m");
+pattern!(DATED, r"^\d{4}-\d{2}-\d{2}-([a-z0-9._-]+)$", "");
+pattern!(NOT_IN_BRANCHES, r"[^a-z0-9._-]+", "");
+pattern!(COMMIT, r"^[0-9a-f]{40}$", "");
+
+/// The layout of what's signed. A change to it makes every earlier signature fail, as it should.
+const STATE_FORMAT: u64 = 2;
+const TOPIC_LIMIT: usize = 60;
+/// Room for what `RecordContext::marked` adds to a body.
+pub const MARKER_ROOM: usize = 256;
+
+impl Tool {
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::SecureIt => "secure-it",
+            Tool::BumpIt => "bump-it",
+        }
+    }
+
+    /// It says which rule applies. CI still checks what lets a version skip the wait.
+    pub fn label(self) -> String {
+        format!("leanish:{}", self.name())
+    }
+
+    /// What every body of the tool ends with.
+    pub fn marker(self) -> String {
+        format!("<!-- leanish:{} -->", self.name())
+    }
+
+    /// The lines of a body that the tool acts on, besides its plan.
+    fn machine_lines(self, body: &str) -> Vec<String> {
+        match self {
+            Tool::SecureIt => TRACKS.all(body).iter().map(|line| line.whole().to_string()).collect(),
+            Tool::BumpIt => Vec::new(),
+        }
+    }
+
+    /// `<tool>/<day>-<topic>`, with the topic made fit for a branch.
+    pub fn branch(self, now: Moment, topic: &str) -> Outcome<String> {
+        let slug = NOT_IN_BRANCHES.replace_all(&topic.to_lowercase(), |_| "-".to_string());
+        let slug = first_units(slug.trim_matches(['-', '.']), TOPIC_LIMIT);
+        if slug.is_empty() {
+            return fail(format!("a {} branch needs a topic with letters or digits; got '{}'", self.name(), topic));
+        }
+        Ok(format!("{}/{}-{}", self.name(), now.day(), slug))
+    }
+
+    /// The first of the topic's branch, and it with `-2`, `-3` and so on, that isn't taken. The number goes after the
+    /// topic is cut: before, a long one would give the same name forever.
+    pub fn free_branch<F: Fn(&str) -> bool + Drop + Unconditional>(self, now: Moment, topic: &str, is_taken: F) -> Outcome<String> {
+        let first = self.branch(now, topic)?;
+        let slug = self.topic_of(&first).unwrap_or(topic).to_string();
+        let mut branch = first;
+        let mut number = 2u64;
+        while is_taken(&branch) {
+            let suffix = format!("-{}", number);
+            branch = self.branch(now, &format!("{}{}", first_units(&slug, TOPIC_LIMIT.saturating_sub(suffix.len())), suffix))?;
+            number = number.saturating_add(1);
+        }
+        Ok(branch)
+    }
+
+    /// The topic of one of the tool's branches; nothing for any other.
+    pub fn topic_of(self, branch: &str) -> Option<&str> {
+        DATED.exec(branch.strip_prefix(self.name())?.strip_prefix('/')?)?.group(1)
+    }
+
+    /// GitHub takes labels that differ only in their case for the same one.
+    pub fn is_labelled(self, pull_request: &PullRequest) -> bool {
+        pull_request.labels.iter().any(|label| is_same_name(label, &self.label()))
+    }
+}
+
+fn is_same_name(left: &str, right: &str) -> bool {
+    left.to_lowercase() == right.to_lowercase()
+}
+
+/// What the tool last published on a pull request. Another head means that someone else pushed, and another base that the
+/// plan has to be made again.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct State {
+    pub head: String,
+    pub base: String,
+    /// How many times the agent changed it after CI failed.
+    pub adaptations: u64,
+}
+
+/// What it takes to write a state, and to check one.
+#[derive(Clone, Drop)]
+pub struct RecordContext<'a> {
+    pub tool: Tool,
+    pub repo: String,
+    /// The default branch, into which every pull request of the tool goes.
+    pub base: String,
+    /// Who the tool's token acts as: the author of them all.
+    pub login: String,
+    pub trust: RecordTrust,
+    pub machine: &'a dyn Machine,
+}
+
+/// Whose an open pull request of the tool is now.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum Ownership {
+    Ours(State),
+    /// Its body has no state that the tool recorded.
+    Untracked,
+    /// Its head isn't this one, which the state names. It may also be that the tool stopped just after pushing.
+    PushedBySomeoneElse(String),
+}
+
+impl RecordContext<'_> {
+    /// Whether the tool made it, open or not: its author, from a dated branch of the repository itself, with the marker
+    /// or the label. That doesn't make it safe to act on.
+    pub fn is_from_tool(&self, own: &PullRequest) -> bool {
+        own.author.as_ref().is_some_and(|author| is_same_name(author, &self.login))
+            && self.tool.topic_of(&own.head_ref).is_some()
+            && own.head_repo.as_ref().is_some_and(|repo| is_same_name(repo, &self.repo))
+            && (own.body.contains(&self.tool.marker()) || self.tool.is_labelled(own))
+    }
+
+    pub fn is_open_from_tool(&self, own: &PullRequest) -> bool {
+        own.is_open && own.base_ref == self.base && self.is_from_tool(own)
+    }
+
+    /// `own` has to be an open one from the tool already.
+    #[unconfined]
+    pub fn ownership(&self, own: &PullRequest) -> Outcome<Ownership> {
+        Ok(match self.verified_state(own)? {
+            None => Ownership::Untracked,
+            Some(state) if state.head == own.head_sha => Ownership::Ours(state),
+            Some(state) => Ownership::PushedBySomeoneElse(state.head.clone()),
+        })
+    }
+
+    /// `body` with the state and the marker at its end, instead of any that it had. `composed` is the text as the tool
+    /// wrote it: it fails when cleaning it, or taking markers out, changed what the body tells the tool to do.
+    #[unconfined]
+    pub fn marked(&self, body: &str, state: &State, branch: &str, composed: &str) -> Outcome<String> {
+        if !COMMIT.test(&state.head) || !COMMIT.test(&state.base) {
+            return fail(format!("invalid PR state: head '{}', base '{}'", state.head, state.base));
+        }
+        // Each one leaves a line break. Without it the text around it could join into a plan, which never spans lines.
+        let bare = STATE.replace_all(&body.replace(&self.tool.marker(), "\n"), |_| "\n".to_string());
+        let ending = |signature: &str| {
+            format!("{}\n\n<!-- leanish:state head={} base={} adaptations={}{} -->\n{}\n", trim_end(&bare), state.head, state.base, state.adaptations, signature, self.tool.marker())
+        };
+        let unsigned = ending("");
+        if canonical(&self.machine_data(composed)?) != canonical(&self.machine_data(&unsigned)?) {
+            return fail(format!("{}: preparing the PR's text changed its plan or its machine lines; refusing to publish it", self.tool.name()));
+        }
+        match &self.trust {
+            RecordTrust::TrustedEditors => Ok(unsigned),
+            RecordTrust::Signed(key) => {
+                let signed = self.signed(branch, &self.base, state, &unsigned)?;
+                Ok(ending(&format!(" sig={}", signature_of(key, SignedRecord::PullRequestState, &signed))))
+            }
+        }
+    }
+
+    /// The state that the tool recorded. Nothing without one, with several, or without a valid signature when it takes one.
+    #[unconfined]
+    pub fn verified_state(&self, own: &PullRequest) -> Outcome<Option<State>> {
+        let found = STATE.all(&own.body);
+        let [only] = found.as_slice() else {
+            return Ok(None);
+        };
+        let state = State { head: only.group_or_empty(1).to_string(), base: only.group_or_empty(2).to_string(), adaptations: only.group_or_empty(3).parse().unwrap_or(u64::MAX) };
+        let RecordTrust::Signed(key) = &self.trust else {
+            return Ok(Some(state));
+        };
+        let Some(signature) = only.group(4) else {
+            return Ok(None);
+        };
+        let signed = self.signed(&own.head_ref, &own.base_ref, &state, &own.body)?;
+        Ok(if is_signed(key, SignedRecord::PullRequestState, &signed, signature) { Some(state) } else { None })
+    }
+
+    /// What the body tells the tool to do.
+    #[unconfined]
+    fn machine_data(&self, body: &str) -> Outcome<Json> {
+        let lines = self.tool.machine_lines(body).iter().map(|line| Json::text(line)).collect();
+        Ok(Json::Object(Object::of(vec![("plan", plan_in(body, self.machine)?.unwrap_or(Json::Null)), ("lines", Json::List(lines))])))
+    }
+
+    /// The pull request's number isn't in it, so that one is signed from its start.
+    #[unconfined]
+    fn signed(&self, branch: &str, base_branch: &str, state: &State, body: &str) -> Outcome<Json> {
+        let mut signed = Object::of(vec![
+            ("format", Json::whole(STATE_FORMAT)),
+            ("tool", Json::text(self.tool.name())),
+            ("repo", Json::text(&self.repo.to_lowercase())),
+            ("branch", Json::text(branch)),
+            ("baseBranch", Json::text(base_branch)),
+            ("head", Json::text(&state.head)),
+            ("base", Json::text(&state.base)),
+            ("adaptations", Json::whole(state.adaptations)),
+        ]);
+        if let Json::Object(data) = self.machine_data(body)? {
+            for (key, value) in data.entries() {
+                signed.set(key, value.clone());
+            }
+        }
+        Ok(Json::Object(signed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, texts, FakeMachine};
+    use crate::plan_blocks::plan_block;
+
+    fn context(machine: &FakeMachine, trust: RecordTrust) -> RecordContext<'_> {
+        RecordContext { tool: Tool::SecureIt, repo: "Acme/widget".to_string(), base: "main".to_string(), login: "bot".to_string(), trust, machine }
+    }
+
+    fn state() -> State {
+        State { head: "a".repeat(40), base: "b".repeat(40), adaptations: 1 }
+    }
+
+    fn own(body: &str) -> PullRequest {
+        PullRequest {
+            number: 7,
+            node_id: "n".to_string(),
+            url: "u".to_string(),
+            title: "t".to_string(),
+            body: body.to_string(),
+            is_open: true,
+            is_merged: false,
+            is_draft: true,
+            author: Some("Bot".to_string()),
+            labels: texts(&["Leanish:secure-it"]),
+            base_ref: "main".to_string(),
+            head_sha: "a".repeat(40),
+            head_ref: "secure-it/2026-01-31-lib".to_string(),
+            head_repo: Some("acme/widget".to_string()),
+        }
+    }
+
+    #[test]
+    fn names_branches() {
+        let now = Moment::read("2026-01-31T12:00:00Z").unwrap();
+        assert_eq!(done(Tool::BumpIt.branch(now, "--@Scope/Lib 2.x..")), "bump-it/2026-01-31-scope-lib-2.x");
+        assert!(Tool::BumpIt.branch(now, "@/").is_err());
+        let long = "x".repeat(70);
+        let first = done(Tool::SecureIt.branch(now, &long));
+        assert_eq!(first, format!("secure-it/2026-01-31-{}", "x".repeat(60)));
+        let taken = [first.clone(), format!("secure-it/2026-01-31-{}-2", "x".repeat(58))];
+        assert_eq!(done(Tool::SecureIt.free_branch(now, &long, |branch| taken.contains(&branch.to_string()))), format!("secure-it/2026-01-31-{}-3", "x".repeat(58)));
+        assert_eq!((Tool::SecureIt.topic_of("secure-it/2026-01-31-lib"), Tool::BumpIt.topic_of("secure-it/2026-01-31-lib"), Tool::SecureIt.topic_of("secure-it/lib")), (Some("lib"), None, None));
+    }
+
+    #[test]
+    fn knows_the_tools_own() {
+        let machine = FakeMachine::new();
+        let context = context(&machine, RecordTrust::TrustedEditors);
+        assert!(context.is_open_from_tool(&own("")));
+        for other in [
+            PullRequest { author: None, ..own("") },
+            PullRequest { head_repo: Some("fork/widget".to_string()), ..own("") },
+            PullRequest { head_ref: "feature".to_string(), ..own("") },
+            PullRequest { labels: Vec::new(), ..own("") },
+        ] {
+            assert!(!context.is_from_tool(&other));
+        }
+        assert!(context.is_from_tool(&PullRequest { labels: Vec::new(), ..own("<!-- leanish:secure-it -->") }));
+        assert!(!context.is_open_from_tool(&PullRequest { base_ref: "other".to_string(), ..own("") }));
+    }
+
+    #[test]
+    fn a_signature_covers_all_that_the_tool_acts_on() {
+        let machine = FakeMachine::new();
+        let context = context(&machine, RecordTrust::Signed(vec![7; 32]));
+        let text = format!("prose\n\nTracks #12.\n\n{}\n", plan_block(&Json::text("p")));
+        let body = done(context.marked(&text, &state(), "secure-it/2026-01-31-lib", &text));
+        assert!(body.ends_with(" -->\n<!-- leanish:secure-it -->\n"));
+        assert_eq!(done(context.ownership(&own(&body))), Ownership::Ours(state()));
+        assert_eq!(done(context.ownership(&own(&body.replace("prose", "edited")))), Ownership::Ours(state()));
+        for changed in [body.replace("#12", "#13"), body.replace("adaptations=1", "adaptations=0"), body.replace("InAi", "InEi"), format!("{}{}", body, body), "none".to_string()] {
+            assert_eq!(done(context.ownership(&own(&changed))), Ownership::Untracked);
+        }
+        assert_eq!(done(context.ownership(&PullRequest { head_ref: "secure-it/2026-01-31-other".to_string(), ..own(&body) })), Ownership::Untracked);
+        assert_eq!(done(context.ownership(&PullRequest { head_sha: "c".repeat(40), ..own(&body) })), Ownership::PushedBySomeoneElse("a".repeat(40)));
+        // Marked again, it has one state.
+        assert_eq!(done(context.marked(&body, &state(), "secure-it/2026-01-31-lib", &body)), body);
+    }
+
+    #[test]
+    fn trusting_editors_needs_no_signature() {
+        let machine = FakeMachine::new();
+        let context = context(&machine, RecordTrust::TrustedEditors);
+        let body = done(context.marked("x", &state(), "b", "x"));
+        assert_eq!(body, format!("x\n\n<!-- leanish:state head={} base={} adaptations=1 -->\n<!-- leanish:secure-it -->\n", "a".repeat(40), "b".repeat(40)));
+        assert_eq!(done(context.verified_state(&own(&body))), Some(state()));
+    }
+
+    #[test]
+    fn markers_cant_make_a_plan() {
+        let machine = FakeMachine::new();
+        let context = context(&machine, RecordTrust::TrustedEditors);
+        let split = "<!-- leanish:<!-- leanish:secure-it -->plan InAi -->";
+        assert!(!done(context.marked(split, &state(), "b", split)).contains("<!-- leanish:plan"));
+        assert!(context.marked("Tracks #1.", &state(), "b", "nothing").is_err());
+        assert!(context.marked("", &State { head: "x".to_string(), ..state() }, "b", "").is_err());
+    }
+}

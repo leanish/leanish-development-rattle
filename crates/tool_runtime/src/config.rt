@@ -1,0 +1,304 @@
+//! A tool's own configuration, by default in `~/.config/leanish/<tool>/agent.yaml`: where it works and how. What's about a
+//! repository, as the release age and what it trusts, comes from the repository's `.github/supply-chain.json`.
+//!
+//! ```yaml
+//! repos:                       # each one opts in
+//!   - repo: acme/widget
+//!     branch: main             # optional: otherwise the default branch
+//! agent:
+//!   codingAgent: codex         # or claude-code
+//!   model: sol                 # one that the coding agent accepts
+//!   effort: medium
+//! secrets:                     # optional: the Keychain's items
+//!   write: leanish-secure-it-write
+//!   read: leanish-secure-it-read
+//!   signing: leanish-secure-it-signing   # read only when records are signed
+//! records: signed              # or trusted-editors: nothing is signed, and whoever can edit is trusted
+//! commitIdentity: { name: acme, email: acme@users.noreply.github.com }
+//! dirs: { state: ~/.local/share/leanish/secure-it, cache: ~/.cache/leanish/secure-it }  # optional
+//! readDeny: [~/private]        # optional: what the agent's commands can't read
+//! modelPrices: ~/prices.json   # optional
+//! maxNewMajorsPerRun: 3        # bump-it's alone
+//! ```
+//!
+//! A field that isn't known fails, so that a typo can't turn something off.
+
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::yaml;
+use pattern::{pattern, trim};
+use platform::paths;
+
+use crate::own_pr::Tool;
+
+const DEFAULT_MOST_NEW_MAJORS: u64 = 3;
+
+pattern!(OWNER, r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$", "i");
+pattern!(REPO_NAME, r"^[a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?$", "i");
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct ToolRepo {
+    /// `owner/repo`.
+    pub repo: String,
+    /// The repository's default one without it.
+    pub branch: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CodingAgent {
+    Codex,
+    ClaudeCode,
+}
+
+/// The Keychain's items.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Secrets {
+    pub write: String,
+    pub read: String,
+    pub signing: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct CommitIdentity {
+    pub name: String,
+    pub email: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct ToolConfig {
+    pub repos: Vec<ToolRepo>,
+    pub coding_agent: CodingAgent,
+    pub model: String,
+    pub effort: String,
+    pub secrets: Secrets,
+    pub signs_records: bool,
+    pub commit_identity: CommitIdentity,
+    pub state_folder: String,
+    pub cache_folder: String,
+    pub read_deny: Vec<String>,
+    pub model_prices: Option<String>,
+    /// The most pull requests for new majors that a run of bump-it opens.
+    pub most_new_majors: u64,
+}
+
+pub fn default_path(tool: Tool, home: &str) -> String {
+    paths::join(&[home, ".config", "leanish", tool.name(), "agent.yaml"])
+}
+
+impl ToolConfig {
+    /// Reads `text`, which is the YAML of the file `place`.
+    pub fn read(tool: Tool, text: &str, place: &str, home: &str) -> Outcome<ToolConfig> {
+        let raw = match yaml::parse(text) {
+            Ok(raw) => raw,
+            Err(failure) => return fail(format!("{} isn't YAML: {}", place, failure.message())),
+        };
+        let fields = ["repos", "agent", "secrets", "records", "commitIdentity", "dirs", "readDeny", "modelPrices", "maxNewMajorsPerRun"];
+        let root = mapping(Some(&raw), place, &fields)?;
+        let at = |field: &str| format!("{}: {}", place, field);
+        let path = |value: &Json, field: &str| absolute(value, field, place, home);
+
+        let agent = mapping(root.get("agent"), &at("agent"), &["codingAgent", "model", "effort"])?;
+        let coding_agent = match filled(agent.get("codingAgent"), &at("agent.codingAgent"))?.as_str() {
+            "codex" => CodingAgent::Codex,
+            "claude-code" => CodingAgent::ClaudeCode,
+            other => return fail(format!("{} must be one of codex, claude-code; got '{}'", at("agent.codingAgent"), other)),
+        };
+        // A key that can't be read stops a tool that signs. Only this field turns signing off.
+        let signs_records = match root.get("records").map(|records| filled(Some(records), &at("records"))) {
+            None => true,
+            Some(records) => match records?.as_str() {
+                "signed" => true,
+                "trusted-editors" => false,
+                other => return fail(format!("{} must be one of signed, trusted-editors; got '{}'", at("records"), other)),
+            },
+        };
+        let identity = mapping(root.get("commitIdentity"), &at("commitIdentity"), &["name", "email"])?;
+        let folders = optional_mapping(root.get("dirs"), &at("dirs"), &["state", "cache"])?;
+        let folder = |field: &str, usual: &[&str]| match folders.get(field) {
+            Some(folder) => path(folder, &format!("dirs.{}", field)),
+            None => Ok(paths::join(&[home, &paths::join(usual), "leanish", tool.name()])),
+        };
+        let mut read_deny = Vec::new();
+        if let Some(denied) = root.get("readDeny") {
+            for (number, denied) in list(Some(denied), &at("readDeny"))?.iter().enumerate() {
+                read_deny.push(path(denied, &format!("readDeny[{}]", number))?);
+            }
+        }
+        Ok(ToolConfig {
+            repos: repos(root.get("repos"), place)?,
+            coding_agent,
+            model: filled(agent.get("model"), &at("agent.model"))?,
+            effort: filled(agent.get("effort"), &at("agent.effort"))?,
+            secrets: secrets(tool, root.get("secrets"), signs_records, place)?,
+            signs_records,
+            commit_identity: CommitIdentity {
+                name: filled(identity.get("name"), &at("commitIdentity.name"))?,
+                email: filled(identity.get("email"), &at("commitIdentity.email"))?,
+            },
+            state_folder: folder("state", &[".local", "share"])?,
+            cache_folder: folder("cache", &[".cache"])?,
+            read_deny,
+            model_prices: root.get("modelPrices").map(|prices| path(prices, "modelPrices")).transpose()?,
+            most_new_majors: most_new_majors(tool, root.get("maxNewMajorsPerRun"), place)?,
+        })
+    }
+
+    /// The entry of `repo`. One that isn't listed never opted in.
+    pub fn repo(&self, tool: Tool, repo: &str) -> Outcome<&ToolRepo> {
+        match self.repos.iter().find(|entry| entry.repo.to_lowercase() == repo.to_lowercase()) {
+            Some(entry) => Ok(entry),
+            None => fail(format!("{} isn't in {}'s repos: each repository opts in explicitly", repo, tool.name())),
+        }
+    }
+}
+
+fn repos(listed: Option<&Json>, place: &str) -> Outcome<Vec<ToolRepo>> {
+    let mut repos: Vec<ToolRepo> = Vec::new();
+    for (number, entry) in list(listed, &format!("{}: repos", place))?.iter().enumerate() {
+        let at = format!("{}: repos[{}]", place, number);
+        let entry = mapping(Some(entry), &at, &["repo", "branch"])?;
+        let repo = filled(entry.get("repo"), &format!("{}.repo", at))?;
+        check_repo(&repo)?;
+        if repos.iter().any(|other| other.repo.to_lowercase() == repo.to_lowercase()) {
+            return fail(format!("{}: repos lists {} twice", place, repo));
+        }
+        let branch = entry.get("branch").map(|branch| filled(Some(branch), &format!("{}.branch", at))).transpose()?;
+        repos.push(ToolRepo { repo, branch });
+    }
+    if repos.is_empty() {
+        return fail(format!("{}: repos lists no repository; each one is an explicit opt-in", place));
+    }
+    Ok(repos)
+}
+
+/// It becomes folders' names, so neither part can be empty, `.` or `..`, or lead anywhere else.
+pub fn check_repo(repo: &str) -> Outcome<()> {
+    match repo.split_once('/') {
+        Some((owner, name)) if OWNER.test(owner) && REPO_NAME.test(name) => Ok(()),
+        _ => fail(format!("repository id '{}' isn't owner/slug", repo)),
+    }
+}
+
+fn secrets(tool: Tool, given: Option<&Json>, signs_records: bool, place: &str) -> Outcome<Secrets> {
+    let given = optional_mapping(given, &format!("{}: secrets", place), &["write", "read", "signing"])?;
+    let item = |field: &str| match given.get(field) {
+        Some(item) => filled(Some(item), &format!("{}: secrets.{}", place, field)),
+        None => Ok(format!("leanish-{}-{}", tool.name(), field)),
+    };
+    let secrets = Secrets { write: item("write")?, read: item("read")?, signing: item("signing")? };
+    if secrets.write == secrets.read {
+        return fail(format!("{}: secrets.write and secrets.read must be different items: the agent only gets the read-only one", place));
+    }
+    // It isn't read without signed records, and then its name doesn't matter.
+    if signs_records && (secrets.signing == secrets.write || secrets.signing == secrets.read) {
+        return fail(format!("{}: secrets.signing must be its own item, not a token's", place));
+    }
+    Ok(secrets)
+}
+
+fn most_new_majors(tool: Tool, given: Option<&Json>, place: &str) -> Outcome<u64> {
+    let Some(given) = given else {
+        return Ok(DEFAULT_MOST_NEW_MAJORS);
+    };
+    if tool != Tool::BumpIt {
+        return fail(format!("{}: maxNewMajorsPerRun is bump-it's", place));
+    }
+    match given.as_whole() {
+        Some(most) => Ok(most),
+        None => fail(format!("{}: maxNewMajorsPerRun must be a non-negative integer", place)),
+    }
+}
+
+fn absolute(value: &Json, field: &str, place: &str, home: &str) -> Outcome<String> {
+    let text = filled(Some(value), &format!("{}: {}", place, field))?;
+    let path = match text.strip_prefix("~/") {
+        Some(rest) => paths::join(&[home, rest]),
+        None if text == "~" => home.to_string(),
+        None => text.clone(),
+    };
+    if !path.starts_with('/') {
+        return fail(format!("{}: {} must be an absolute path (or start with ~/); got '{}'", place, field, text));
+    }
+    Ok(path)
+}
+
+fn mapping<'j>(value: Option<&'j Json>, place: &str, allowed: &[&str]) -> Outcome<&'j Object> {
+    let Some(Json::Object(object)) = value else {
+        return fail(format!("{} must be a mapping", place));
+    };
+    let unknown: Vec<&str> = object.entries().iter().map(|(key, _)| key.as_str()).filter(|key| !allowed.contains(key)).collect();
+    if !unknown.is_empty() {
+        return fail(format!("{}: unknown field(s): {}", place, unknown.join(", ")));
+    }
+    Ok(object)
+}
+
+fn optional_mapping(value: Option<&Json>, place: &str, allowed: &[&str]) -> Outcome<Object> {
+    if value.is_none() { Ok(Object::new()) } else { mapping(value, place, allowed).cloned() }
+}
+
+fn list<'j>(value: Option<&'j Json>, place: &str) -> Outcome<&'j Vec<Json>> {
+    match value.and_then(|value| value.as_list()) {
+        Some(list) => Ok(list),
+        None => fail(format!("{} must be a list", place)),
+    }
+}
+
+fn filled(value: Option<&Json>, place: &str) -> Outcome<String> {
+    match value.and_then(|value| value.as_text()).filter(|text| !trim(text).is_empty()) {
+        Some(text) => Ok(text.to_string()),
+        None => fail(format!("{} must be a non-empty string", place)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, texts};
+
+    const LEAST: &str = "repos:\n  - repo: acme/widget\nagent: { codingAgent: codex, model: sol, effort: medium }\ncommitIdentity: { name: acme, email: a@example.com }\n";
+
+    fn read(tool: Tool, more: &str) -> Outcome<ToolConfig> {
+        ToolConfig::read(tool, &format!("{}{}", LEAST, more), "agent.yaml", "/home/me")
+    }
+
+    #[test]
+    fn fills_in_what_isnt_given() {
+        let config = done(read(Tool::SecureIt, ""));
+        assert_eq!(config.repos, vec![ToolRepo { repo: "acme/widget".to_string(), branch: None }]);
+        assert_eq!(config.secrets, Secrets { write: "leanish-secure-it-write".to_string(), read: "leanish-secure-it-read".to_string(), signing: "leanish-secure-it-signing".to_string() });
+        assert_eq!((config.signs_records, config.most_new_majors, config.model_prices.is_none()), (true, 3, true));
+        assert_eq!((config.state_folder.as_str(), config.cache_folder.as_str()), ("/home/me/.local/share/leanish/secure-it", "/home/me/.cache/leanish/secure-it"));
+        assert_eq!(default_path(Tool::BumpIt, "/home/me"), "/home/me/.config/leanish/bump-it/agent.yaml");
+        assert!(config.repo(Tool::SecureIt, "Acme/Widget").is_ok());
+        assert_eq!(config.repo(Tool::SecureIt, "acme/x").unwrap_err().message(), "acme/x isn't in secure-it's repos: each repository opts in explicitly");
+    }
+
+    #[test]
+    fn reads_every_field() {
+        let config = done(read(Tool::BumpIt, "secrets: { write: w, read: r, signing: w }\nrecords: trusted-editors\ndirs: { state: ~/s, cache: /c }\nreadDeny: [\"~\", ~/x]\nmodelPrices: /p.json\nmaxNewMajorsPerRun: 0\n"));
+        assert_eq!((config.state_folder.as_str(), config.cache_folder.as_str(), config.read_deny.clone()), ("/home/me/s", "/c", texts(&["/home/me", "/home/me/x"])));
+        assert_eq!((config.signs_records, config.most_new_majors, config.model_prices.as_deref(), config.secrets.signing.as_str()), (false, 0, Some("/p.json"), "w"));
+    }
+
+    #[test]
+    fn refuses_what_isnt_clear() {
+        for (more, message) in [
+            ("typo: 1", "agent.yaml: unknown field(s): typo"),
+            ("secrets: { read: leanish-secure-it-write }", "agent.yaml: secrets.write and secrets.read must be different items: the agent only gets the read-only one"),
+            ("secrets: { signing: leanish-secure-it-read }", "agent.yaml: secrets.signing must be its own item, not a token's"),
+            ("records: none", "agent.yaml: records must be one of signed, trusted-editors; got 'none'"),
+            ("records:", "agent.yaml: records must be a non-empty string"),
+            ("dirs: { state: here }", "agent.yaml: dirs.state must be an absolute path (or start with ~/); got 'here'"),
+            ("maxNewMajorsPerRun: 1", "agent.yaml: maxNewMajorsPerRun is bump-it's"),
+            ("readDeny: x", "agent.yaml: readDeny must be a list"),
+        ] {
+            assert_eq!(read(Tool::SecureIt, more).unwrap_err().message(), message);
+        }
+        assert_eq!(read(Tool::BumpIt, "maxNewMajorsPerRun: 1.5").unwrap_err().message(), "agent.yaml: maxNewMajorsPerRun must be a non-negative integer");
+        let with_repos = |repos: &str| ToolConfig::read(Tool::BumpIt, &LEAST.replace("\n  - repo: acme/widget", repos), "agent.yaml", "/").unwrap_err().message().to_string();
+        assert_eq!(with_repos(" []"), "agent.yaml: repos lists no repository; each one is an explicit opt-in");
+        assert_eq!(with_repos(" [{ repo: a/b }, { repo: A/b }]"), "agent.yaml: repos lists A/b twice");
+        assert_eq!(with_repos(" [{ repo: a/.. }]"), "repository id 'a/..' isn't owner/slug");
+    }
+}
