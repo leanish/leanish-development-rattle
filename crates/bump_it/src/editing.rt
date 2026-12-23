@@ -1,0 +1,227 @@
+//! Writing a plan into the working copy: the tool writes npm's files, the wrapper and the pins, and an agent the rest.
+
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::ordered::distinct;
+use gate::actions_inventory;
+use gate::package::normalized_action;
+use gate::tree::{Tree, WorkingTree};
+use platform::files;
+use platform::paths;
+use tool_runtime::action_pins::{written, PinWrite, GATE_REPOSITORY, GATE_WORKFLOW};
+use tool_runtime::command::ToolRun;
+use tool_runtime::edit_checks::is_policy_file;
+use tool_runtime::git_copies::{FileState, GitCopy};
+use tool_runtime::local_files::{check_local, remove_local, write_local};
+use tool_runtime::manifests::with_planned_dependencies;
+use tool_runtime::plan_blocks::check_no_marker;
+use tool_runtime::publication_text::Content;
+
+use crate::action_moves::of_actions;
+use crate::gradle_wrapper::WRAPPER_FILES;
+use crate::on_base::Computed;
+use crate::plan::{recorded_move, BumpPlan};
+use crate::wrapper_files::write_wrapper;
+
+/// What the agent is asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mode {
+    Apply,
+    /// CI failed.
+    Adapt,
+    /// The default branch came in with conflicts.
+    Resolve,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Apply => "apply",
+            Mode::Adapt => "adapt",
+            Mode::Resolve => "resolve",
+        }
+    }
+}
+
+/// What else the agent is told.
+#[derive(Clone, Default, Drop)]
+pub struct Details {
+    pub failing_checks: Option<Vec<String>>,
+    pub conflicted: Option<Vec<String>>,
+    /// Why the last attempt at the same plan was refused.
+    pub rejected: Option<Vec<String>>,
+    /// What the tool put back as in the base, for the plan to be written on.
+    pub restored: Vec<FileState>,
+}
+
+/// What a pass left.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Applied {
+    pub content: Content,
+    /// The files that the tool wrote, when no agent ran.
+    pub written: Option<Vec<String>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Editor<'a> {
+    pub context: &'a ToolRun<'a>,
+}
+
+impl Editor<'_> {
+    fn root(&self) -> &str {
+        &self.context.copy.path
+    }
+
+    fn git(&self) -> GitCopy<'_> {
+        GitCopy { machine: self.context.machine, copy: &self.context.copy }
+    }
+
+    #[unconfined]
+    pub fn apply(&self, computed: &Computed, base: &dyn Tree, mode: Mode, details: &Details) -> Outcome<Applied> {
+        let mut restored = details.restored.clone();
+        let plan = &computed.plan;
+        for (path, text) in computed.npm_files.entries() {
+            write_local(self.root(), path, text)?;
+        }
+        write_wrapper(self.root(), &computed.wrapper)?;
+        let (pinned, has_all_pins) = self.write_pins(plan)?;
+        let mut own: Vec<String> = computed.npm_files.entries().iter().map(|(path, _)| path.clone()).collect();
+        own.extend(computed.wrapper.iter().map(|file| file.path.clone()));
+        own.extend(pinned);
+        for state in restored.iter_mut().filter(|state| own.contains(&state.path)) {
+            // Git's index keeps what was restored.
+            *state = FileState { index: state.index.clone(), ..self.git().file_state(&state.path)? };
+        }
+        let is_own_kind = plan.moves.iter().all(|planned| planned.direct.source.mechanism() != "gradle-declared");
+        if has_all_pins && is_own_kind && (!plan.is_major() || mode == Mode::Apply && is_only_the_gate(plan, base)?) {
+            return Ok(Applied { content: self.own_content(plan)?, written: Some(own) });
+        }
+        let answer = self.context.agent.ask(&self.input(plan, mode, &own, details), &restored)?;
+        Ok(Applied { content: self.content_of(&answer, plan)?, written: None })
+    }
+
+    /// Writes what the tool does again after the default branch came in on its own, and keeps the agent's part.
+    #[unconfined]
+    pub fn write_again(&self, computed: &Computed) -> Outcome<()> {
+        for (path, text) in computed.npm_files.entries() {
+            let current = if computed.plan.is_major() && paths::name(path) == "package.json" { WorkingTree::new(self.root()).read(path)? } else { None };
+            let text = match current {
+                Some(current) => with_planned_dependencies(&current, text, path)?,
+                None => text.clone(),
+            };
+            write_local(self.root(), path, &text)?;
+        }
+        write_wrapper(self.root(), &computed.wrapper)
+    }
+
+    /// Puts a file back as `base` has it, and says how it was left.
+    #[unconfined]
+    pub fn restore(&self, base: &dyn Tree, path: &str) -> Outcome<FileState> {
+        if WRAPPER_FILES.contains(&path) {
+            // One is binary, and git restores whether it can be run, too.
+            self.git().run(&["restore", &format!("--source={}", base.id()), "--worktree", "--", path])?;
+        } else {
+            match base.read(path)? {
+                Some(text) => write_local(self.root(), path, &text)?,
+                None => remove_local(self.root(), path)?,
+            }
+        }
+        self.git().file_state(path)
+    }
+
+    /// Writes the plan's pins. An agent asked for it could change more, such as an old comment in the gate's own workflow.
+    /// It gives the files that it wrote, and whether they're all: one that can't be rewritten in place is left to the agent.
+    #[unconfined]
+    fn write_pins(&self, plan: &BumpPlan) -> Outcome<(Vec<String>, bool)> {
+        let pins = of_actions(&plan.moves);
+        let mut paths = distinct(pins.iter().flat_map(|pin| pin.direct.locations.iter().cloned()).collect());
+        paths.sort();
+        let (mut done, mut is_complete) = (Vec::new(), true);
+        for path in paths {
+            let writes: Vec<PinWrite> = pins.iter().filter(|pin| pin.direct.locations.contains(&path)).map(|pin| PinWrite {
+                name: pin.direct.name.clone(),
+                from: pin.direct.from.clone(),
+                to: pin.direct.to.clone(),
+                commit: pin.commit.clone().unwrap_or_default(),
+            }).collect();
+            // The path may come from a pull request's body, so it's only read when it's one of the repository's own workflows.
+            let is_ours = is_policy_file(&path) && check_local(self.root(), &path).is_ok() && writes.iter().all(|write| !write.commit.is_empty());
+            let current = if is_ours { files::read_text_if_there(&paths::join(&[self.root(), &path]))? } else { None };
+            let Some(text) = current.and_then(|current| written(&current, &path, &writes).ok()) else {
+                is_complete = false;
+                continue;
+            };
+            write_local(self.root(), &path, &text)?;
+            done.push(path);
+        }
+        Ok((done, is_complete))
+    }
+
+    fn input(&self, plan: &BumpPlan, mode: Mode, own: &[String], details: &Details) -> Json {
+        let list = |texts: &[String]| Json::List(texts.iter().map(|text| Json::text(text)).collect());
+        let moves = plan.moves.iter().map(|planned| {
+            let mut recorded = recorded_move(planned);
+            recorded.remove("declarations");
+            Json::Object(recorded)
+        });
+        let mut input = Object::of(vec![
+            ("repo", Json::text(&self.context.records.repo)),
+            ("today", Json::text(&self.context.now.day())),
+            ("kind", Json::text(kind_of(plan))),
+            ("mode", Json::text(mode.name())),
+            ("moves", Json::List(moves.collect())),
+            ("toolWritten", list(own)),
+        ]);
+        for (name, texts) in [("failingChecks", &details.failing_checks), ("conflicted", &details.conflicted), ("rejected", &details.rejected)] {
+            if let Some(texts) = texts {
+                input.set(name, list(texts));
+            }
+        }
+        Json::Object(input)
+    }
+
+    /// The agent's text with the plan's section.
+    #[unconfined]
+    fn content_of(&self, answer: &Json, plan: &BumpPlan) -> Outcome<Content> {
+        let text = |value: Option<&Json>| value.and_then(|value| value.as_text()).unwrap_or_default().to_string();
+        let publication = answer.get("publication").filter(|publication| publication.as_object().is_some());
+        let Some(publication) = publication.filter(|_| text(answer.get("outcome")) == "applied") else {
+            return fail(format!("the agent couldn't apply the plan: {}", text(answer.get("summary"))));
+        };
+        let body = text(publication.get("body"));
+        check_no_marker(&body)?;
+        let content = Content {
+            title: text(publication.get("title")),
+            body: format!("{}\n\n{}", body, plan.section(self.context.machine)?),
+            commit_message: text(publication.get("commitMessage")),
+        };
+        self.context.publication().check_publishable(&content, 0)?;
+        Ok(content)
+    }
+
+    #[unconfined]
+    fn own_content(&self, plan: &BumpPlan) -> Outcome<Content> {
+        let title = match plan.moves.first() {
+            _ if !plan.is_major() => "refreshing dependencies".to_string(),
+            Some(planned) => format!("moving {} to {}", planned.direct.name, planned.direct.to),
+            None => "upgrading a dependency".to_string(),
+        };
+        let body = format!("Updates selected by the supply-chain version rule and verified before publication.\n\n{}", plan.section(self.context.machine)?);
+        Ok(Content { body, commit_message: title.clone(), title })
+    }
+}
+
+pub fn kind_of(plan: &BumpPlan) -> &'static str {
+    if plan.is_major() { "major" } else { "routine" }
+}
+
+/// Whether it only moves the gate's own workflow, where nothing but the pin may change: the one major without an agent.
+fn is_only_the_gate(plan: &BumpPlan, base: &dyn Tree) -> Outcome<bool> {
+    let is_gate = |name: &str| normalized_action(name) == format!("{}/{}", GATE_REPOSITORY, GATE_WORKFLOW);
+    if plan.moves.is_empty() || !plan.moves.iter().all(|planned| planned.direct.source.mechanism() == "action-pin" && is_gate(&planned.direct.name)) {
+        return Ok(false);
+    }
+    let uses = actions_inventory::read(base)?.uses;
+    let own: Vec<_> = uses.iter().filter(|action| action.repository == GATE_REPOSITORY).collect();
+    Ok(!own.is_empty() && own.iter().all(|action| action.path.as_deref() == Some(GATE_WORKFLOW)))
+}

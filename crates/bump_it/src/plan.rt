@@ -248,7 +248,8 @@ impl BumpPlan {
 
 // ---- Writing it ----
 
-fn recorded_move(planned: &PlannedMove) -> Object {
+/// A move as the plan's block has it.
+pub fn recorded_move(planned: &PlannedMove) -> Object {
     let direct = &planned.direct;
     let fields = vec![
         ("ecosystem", Some(Json::text(direct.source.name()))),
