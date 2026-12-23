@@ -20,6 +20,7 @@ tested_library(
         "advisory_records-tests",
         "age-tests",
         "archives",
+        "carrier_fixes-tests",
         "catalogs-tests",
         "config-tests",
         "exceptions-tests",

@@ -10,6 +10,7 @@ pub mod advisory_records;
 pub mod age;
 #[cfg(test)]
 mod archives;
+pub mod carrier_fixes;
 pub mod catalogs;
 pub mod changes;
 pub mod config;

@@ -59,6 +59,11 @@ impl Evidence {
         *self.reviewed.entry(key.to_string()).or_insert(false) |= is_reviewed;
     }
 
+    /// Each key, with whether it's reviewed.
+    pub fn entries(&self) -> &BTreeMap<String, bool> {
+        &self.reviewed
+    }
+
     /// The rule for whatever may count as already there: the baseline has it and, if it's reviewed here,
     /// it's reviewed there too.
     pub fn passes_on(&self, key: &str, is_reviewed: bool) -> bool {

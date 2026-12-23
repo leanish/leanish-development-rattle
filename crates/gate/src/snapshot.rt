@@ -122,6 +122,12 @@ impl Snapshot {
     }
 }
 
+/// Takes snapshots.
+pub trait Scanner {
+    /// It covers `versions`, and `candidates`, which are only looked up.
+    fn scan(&self, versions: &[PackageVersion], candidates: &[PackageVersion]) -> Outcome<Snapshot>;
+}
+
 /// Joins the ids that name the same advisory. Each goes to its group's canonical one: the smallest GHSA
 /// id, or else the smallest, so that the choice doesn't depend on the order.
 pub fn alias_groups<'i, I: Iterator<Item = &'i [String]> + Drop>(advisories: I) -> BTreeMap<String, String> {
