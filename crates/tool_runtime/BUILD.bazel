@@ -16,6 +16,8 @@ tested_library(
     test_modules = [
         "config-tests",
         "fake",
+        "git_copies-tests",
+        "local_files-tests",
         "manifests-tests",
         "npm_graph-tests",
         "npm_overrides-tests",

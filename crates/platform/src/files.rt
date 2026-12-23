@@ -67,6 +67,17 @@ pub fn append(path: &str, bytes: &[u8]) -> Outcome<()> {
     file.and_then(|mut file| file.write_all(bytes)).map_err(|error| failure(&error, "open", path))
 }
 
+/// Makes `path` a symbolic link to `target`.
+#[unconfined]
+pub fn link(target: &str, path: &str) -> Outcome<()> {
+    std::os::unix::fs::symlink(target, path).map_err(|error| failure(&error, "symlink", path))
+}
+
+#[unconfined]
+pub fn make_executable(path: &str) -> Outcome<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|error| failure(&error, "chmod", path))
+}
+
 /// What is at `path`, past any links; nothing when there's nothing.
 #[unconfined]
 pub fn entry(path: &str) -> Outcome<Option<Entry>> {

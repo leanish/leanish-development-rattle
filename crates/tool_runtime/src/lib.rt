@@ -2,7 +2,10 @@
 //! What bump-it and secure-it share: their configuration, the plans and records in their pull requests, and how they
 //! change npm's files.
 
+pub mod branches;
 pub mod config;
+pub mod git_copies;
+pub mod local_files;
 pub mod manifests;
 pub mod npm_graph;
 pub mod npm_overrides;

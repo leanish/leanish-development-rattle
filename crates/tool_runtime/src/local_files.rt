@@ -1,0 +1,71 @@
+//! What the tool writes in the working copy never follows one of the repository's links out of it.
+
+use data::failure::{fail, Outcome};
+use platform::files::{self, Entry, Kind};
+use platform::paths;
+
+/// Whether it's a path within the repository, written in the only way that git would.
+pub fn is_safe(path: &str) -> bool {
+    !path.contains(['\\', '\0']) && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+/// Its folder has to be there.
+#[unconfined]
+pub fn check_local(root: &str, path: &str) -> Outcome<()> {
+    if !is_safe(path) {
+        return fail(format!("unsafe npm path: {}", path));
+    }
+    let full = paths::join(&[root, path]);
+    let folder = files::real_path(&paths::parent(&full))?;
+    let away = paths::relative(&files::real_path(root)?, &folder);
+    if away == ".." || away.starts_with("../") {
+        return fail(format!("{} points outside the working copy", path));
+    }
+    match files::link_entry(&full)? {
+        None | Some(Entry { kind: Kind::File, .. }) => Ok(()),
+        Some(_) => fail(format!("{} must be a regular file", path)),
+    }
+}
+
+#[unconfined]
+pub fn write_local(root: &str, path: &str, content: &str) -> Outcome<()> {
+    check_local(root, path)?;
+    files::write(&paths::join(&[root, path]), content.as_bytes())
+}
+
+/// It may not be there.
+#[unconfined]
+pub fn remove_local(root: &str, path: &str) -> Outcome<()> {
+    check_local(root, path)?;
+    files::remove(&paths::join(&[root, path]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::done;
+    use platform::files::TemporaryFolder;
+
+    #[test]
+    fn stays_within_the_copy() {
+        let place = done(TemporaryFolder::new("local-files-test-"));
+        done(files::make_folders(&place.file("copy/a")));
+        done(files::make_folders(&place.file("away")));
+        done(files::link("../away", &place.file("copy/out")));
+        done(files::link("a", &place.file("copy/in")));
+        done(files::link("../away/x", &place.file("copy/a/link")));
+        let root = place.file("copy");
+        done(write_local(&root, "a/new.json", "{}"));
+        done(write_local(&root, "in/other.json", "{}"));
+        assert_eq!(done(files::read_text(&place.file("copy/a/other.json"))), "{}");
+        assert_eq!(write_local(&root, "out/x", "").unwrap_err().message(), "out/x points outside the working copy");
+        assert_eq!(remove_local(&root, "a/link").unwrap_err().message(), "a/link must be a regular file");
+        assert_eq!(write_local(&root, "../x", "").unwrap_err().message(), "unsafe npm path: ../x");
+        done(remove_local(&root, "a/new.json"));
+        done(remove_local(&root, "a/new.json"));
+        assert_eq!(done(files::entry(&place.file("copy/a/new.json"))), None);
+        for path in ["", "/a", "a//b", "a/", "./a", "a\\b", "a\0"] {
+            assert!(!is_safe(path));
+        }
+    }
+}
