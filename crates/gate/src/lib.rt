@@ -40,6 +40,7 @@ pub mod npm_required;
 pub mod npm_required_gate;
 pub mod npm_required_overrides;
 pub mod npm_required_peers;
+pub mod npm_signatures;
 pub mod osv_scanner;
 pub mod package;
 pub mod policy;

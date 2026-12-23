@@ -355,3 +355,258 @@ fn resolution_failures(inventory: &Inventory, config: &Config) -> Vec<String> {
 fn prefixed(inventory: &Inventory, lockfile: &str, problem: &str) -> String {
     if inventory.npm.len() > 1 { format!("{}: {}", lockfile, problem) } else { problem.to_string() }
 }
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::fake::{done, texts, FakeMachine, FakeTree, Reply};
+    use crate::npm_bundles::BUNDLE_LIMITS;
+    use data::json::Json;
+
+    const OLD: &str = "2025-12-01T00:00:00Z";
+    const YOUNG: &str = "2026-01-28T00:00:00Z";
+
+    /// npm's page of a package: each version, its publish time and its dependencies.
+    pub fn page(versions: &[(&str, &str, &str)]) -> Reply {
+        let times: Vec<String> = versions.iter().map(|(version, time, _)| format!(r#""{}":"{}""#, version, time)).collect();
+        let manifests: Vec<String> = versions.iter().map(|(version, _, dependencies)| format!(r#""{}":{{"_npmUser":{{"name":"maintainer"}},"dist":{{}},"dependencies":{{{}}}}}"#, version, dependencies)).collect();
+        Reply::json(&format!(r#"{{"time":{{{}}},"versions":{{{}}}}}"#, times.join(","), manifests.join(",")))
+    }
+
+    fn machine(affecting: &[(&'static str, &'static str)]) -> FakeMachine {
+        let mut replies = vec![
+            ("https://registry.npmjs.org/lib", page(&[("1.0.0", OLD, ""), ("1.1.0", OLD, "")])),
+            ("https://registry.npmjs.org/stable", page(&[("1.0.0", OLD, "")])),
+            ("https://registry.npmjs.org/added", page(&[("2.0.0", OLD, "")])),
+            ("https://registry.npmjs.org/vite", page(&[("8.3.2", OLD, r#""postcss":"^8.5.28""#), ("8.3.3", YOUNG, r#""postcss":"^8.5.29""#)])),
+            ("https://registry.npmjs.org/postcss", page(&[("8.5.28", OLD, ""), ("8.5.29", YOUNG, ""), ("8.5.30", YOUNG, "")])),
+        ];
+        for version in ["lib/1.0.0", "lib/1.1.0", "added/2.0.0", "stable/1.0.0", "vite/8.3.2", "vite/8.3.3", "postcss/8.5.28", "postcss/8.5.29", "postcss/8.5.30"] {
+            replies.push((version, Reply::json("{}")));
+        }
+        let urls: Vec<(String, Reply)> = replies.into_iter().map(|(url, reply)| (if url.starts_with("https:") { url.to_string() } else { format!("https://registry.npmjs.org/{}", url) }, reply)).collect();
+        FakeMachine::new(Vec::new()).with_scanner(affecting).with_replies(urls.iter().map(|(url, reply)| (url.as_str(), reply.clone())).collect())
+    }
+
+    /// A lockfile of registry packages, each `name@version`.
+    pub fn lock(labels: &str) -> String {
+        let mut entries = vec![r#""":{"name":"app"}"#.to_string()];
+        for label in labels.split(' ').filter(|label| !label.is_empty()) {
+            let (name, version) = label.rsplit_once('@').unwrap();
+            entries.push(format!(r#""node_modules/{}":{{"version":"{}","resolved":"https://registry.npmjs.org/{}/-/{}-{}.tgz","integrity":"sha512-AAAA"}}"#, name, version, name, name, version));
+        }
+        format!(r#"{{"lockfileVersion":3,"packages":{{{}}}}}"#, entries.join(","))
+    }
+
+    const LOCK: &str = "package-lock.json";
+
+    fn compared_with(base: &FakeTree, head: &FakeTree, machine: &FakeMachine, gradle: &GradleInputs) -> Outcome<CompareOutcome> {
+        let bundles = BundleReader::new(machine, BUNDLE_LIMITS);
+        compare(base, head, &GateEnvironment { machine, scanner: "osv-scanner", github_token: None, bundles: &bundles }, gradle)
+    }
+
+    fn compared(base: &[(&str, &str)], head: &[(&str, &str)], affecting: &[(&'static str, &'static str)]) -> Outcome<CompareOutcome> {
+        compared_with(&FakeTree::new(base).named("base"), &FakeTree::new(head).named("head"), &machine(affecting), &GradleInputs::default())
+    }
+
+    fn scanned(files: &[(&str, &str)], affecting: &[(&'static str, &'static str)]) -> Outcome<GateOutcome> {
+        let machine = machine(affecting);
+        let bundles = BundleReader::new(&machine, BUNDLE_LIMITS);
+        scan(&FakeTree::new(files), &GateEnvironment { machine: &machine, scanner: "osv-scanner", github_token: None, bundles: &bundles }, None)
+    }
+
+    fn message<T: Drop>(outcome: Outcome<T>) -> String {
+        outcome.err().unwrap().message().to_string()
+    }
+
+    #[test]
+    fn fails_only_what_head_adds() {
+        let affecting = [("lib@1.0.0", "GHSA-fixed"), ("stable@1.0.0", "GHSA-shared"), ("added@2.0.0", "GHSA-new")];
+        let found = compared(&[(LOCK, &lock("lib@1.0.0 stable@1.0.0"))], &[(LOCK, &lock("lib@1.1.0 stable@1.0.0 added@2.0.0"))], &affecting).unwrap();
+        let outcome = &found.outcome;
+        assert_eq!(outcome.failures, texts(&["new: added@2.0.0: GHSA-new has no exception"]));
+        assert_eq!(outcome.warnings, texts(&["inherited: stable@1.0.0: GHSA-shared GHSA-shared summary"]));
+        assert_eq!(outcome.notes, texts(&["fixed: lib@1.0.0: GHSA-fixed GHSA-fixed summary"]));
+        assert_eq!((outcome.gaps.len(), outcome.scanner_version.as_str(), found.head_findings.len()), (4, "2.6.0", 2));
+    }
+
+    #[test]
+    fn heads_exceptions_count() {
+        let exceptions = r#"{"vulnerabilities":[{"id":"GHSA-new","package":"added","version":"2.0.0","paths":["node_modules/added"],"reason":"dev only","expires":"2026-12-31"}]}"#;
+        let head = [(LOCK, lock("stable@1.0.0 added@2.0.0")), (EXCEPTIONS_PATH, exceptions.to_string())];
+        let head: Vec<(&str, &str)> = head.iter().map(|(path, text)| (*path, text.as_str())).collect();
+        assert!(compared(&[(LOCK, &lock("stable@1.0.0"))], &head, &[("added@2.0.0", "GHSA-new")]).unwrap().outcome.failures.is_empty());
+    }
+
+    #[test]
+    fn scans_every_finding() {
+        let stable = lock("stable@1.0.0");
+        assert_eq!(scanned(&[(LOCK, &stable)], &[("stable@1.0.0", "GHSA-shared")]).unwrap().failures, texts(&["stable@1.0.0: GHSA-shared has no exception"]));
+        let listed = r#"{"npm":{"lockfiles":["package-lock.json","tools/package-lock.json"]}}"#;
+        assert_eq!(message(scanned(&[(LOCK, &stable), (CONFIG_PATH, listed)], &[])), "tools/package-lock.json isn't in tree, but supply-chain.json lists it");
+        assert!(message(scanned(&[(LOCK, &stable), (CONFIG_PATH, r#"{"npm":{"lockfile":"x"}}"#)], &[])).contains("unknown field(s): lockfile"));
+        assert_eq!(message(scanned(&[(LOCK, &stable), (EXCEPTIONS_PATH, "{")], &[])), ".github/supply-chain-exceptions.json isn't JSON");
+        assert_eq!(message(scanned(&[("README.md", "")], &[])), "tree has no lockfile, Gradle build or workflow for the gate to check");
+        assert!(scanned(&[(".github/workflows/déploiement ✓.yml", "on: push\njobs:\n  a:\n    steps:\n      - run: echo hi\n")], &[]).unwrap().failures.is_empty());
+    }
+
+    #[test]
+    fn a_shrinkwrap_has_to_be_listed() {
+        let base = [(LOCK, lock("")), (".github/workflows/ci.yml", "jobs: {}\n".to_string())];
+        let base: Vec<(&str, &str)> = base.iter().map(|(path, text)| (*path, text.as_str())).collect();
+        let shrinkwrap = lock("lib@1.1.0");
+        let head = [("npm-shrinkwrap.json", shrinkwrap.as_str()), (".github/workflows/ci.yml", "jobs: {}\n")];
+        let advice = "npm installs from the shrinkwrap; list npm-shrinkwrap.json in supply-chain.json npm.lockfiles instead";
+        assert!(message(compared(&base, &head, &[])).ends_with(advice) && message(scanned(&head, &[])).ends_with(advice));
+        let listed = [head[0], head[1], (CONFIG_PATH, r#"{"npm":{"lockfiles":["npm-shrinkwrap.json"]}}"#)];
+        assert!(compared(&base, &listed, &[]).unwrap().outcome.failures.is_empty());
+        assert!(scanned(&listed, &[]).unwrap().failures.is_empty());
+    }
+
+    #[test]
+    fn a_lockfile_that_base_lacks_is_empty_there() {
+        let (stable, tools) = (lock("stable@1.0.0"), lock("lib@1.1.0"));
+        let head = [(LOCK, stable.as_str()), ("tools/package-lock.json", tools.as_str()), (CONFIG_PATH, r#"{"npm":{"lockfiles":["package-lock.json","tools/package-lock.json"]}}"#)];
+        let found = compared(&[(LOCK, &stable)], &head, &[("lib@1.1.0", "GHSA-tool")]).unwrap();
+        assert_eq!(found.outcome.failures, texts(&["new: lib@1.1.0: GHSA-tool has no exception"]));
+    }
+
+    fn gradle(tree: &str, version: &str, unresolved: &str) -> GradleInventory {
+        let raw = format!(
+            r#"{{"schemaVersion":3,"tree":"{}","builds":[{{"build":".","configurations":[{{"id":":runtimeClasspath","kind":"project","resolved":[{{"group":"org.acme","name":"snappy","version":"{}"}}],"unresolved":[{}],"declared":[],"edges":[]}}]}}]}}"#,
+            tree, version, unresolved
+        );
+        done(GradleInventory::read(&Json::parse(&raw).unwrap(), tree, &texts(&["."])))
+    }
+
+    #[test]
+    fn compares_gradle_inventories() {
+        let machine = || machine(&[("org.acme:snappy@1.1.8", "GHSA-snappy")]).with_replies(vec![(
+            "https://repo1.maven.org/maven2/org/acme/snappy/1.1.10/snappy-1.1.10.pom",
+            Reply::json("<project></project>").with_header("last-modified", "Mon, 01 Dec 2025 00:00:00 GMT"),
+        ), (
+            "https://repo1.maven.org/maven2/org/acme/snappy/1.1.8/snappy-1.1.8.pom",
+            Reply::json("<project></project>").with_header("last-modified", "Mon, 01 Dec 2025 00:00:00 GMT"),
+        )]);
+        let built = |id: &str| FakeTree::new(&[("build.gradle.kts", "plugins { java }")]).named(id);
+        let (before, after) = (gradle("base", "1.1.8", ""), gradle("head", "1.1.10", ""));
+        let both = GradleInputs { base: Some(&before), head: Some(&after) };
+        let found = done(compared_with(&built("base"), &built("head"), &machine(), &both)).outcome;
+        assert_eq!((found.failures.len(), found.notes), (0, texts(&["fixed: org.acme:snappy@1.1.8: GHSA-snappy GHSA-snappy summary"])));
+
+        let holed = gradle("base", "1.1.8", r#"{"requested":"com.acme:gone:1.0","failure":"not found"}"#);
+        let found = done(compared_with(&built("base"), &built("head"), &machine(), &GradleInputs { base: Some(&holed), ..both })).outcome;
+        assert_eq!(found.failures, texts(&["base: Gradle :runtimeClasspath couldn't resolve com.acme:gone:1.0: not found"]));
+        assert!(message(compared_with(&built("base"), &built("head"), &machine(), &GradleInputs::default())).ends_with("has Gradle builds (.), but no Gradle inventory was given for it"));
+
+        // Either side may be the one without builds.
+        let npm_only = || FakeTree::new(&[(LOCK, &lock("stable@1.0.0"))]).named("npm");
+        let added = done(compared_with(&npm_only(), &built("base"), &machine(), &GradleInputs { base: None, head: Some(&before) })).outcome;
+        assert_eq!(added.failures, texts(&["new: org.acme:snappy@1.1.8: GHSA-snappy has no exception"]));
+        let removed = done(compared_with(&built("base"), &npm_only(), &machine(), &GradleInputs { base: Some(&before), head: None })).outcome;
+        assert_eq!(removed.notes, texts(&["fixed: org.acme:snappy@1.1.8: GHSA-snappy GHSA-snappy summary"]));
+    }
+
+    #[test]
+    fn checks_the_actions_that_change() {
+        let (old, current) = ("1".repeat(40), "3".repeat(40));
+        let workflow = |steps: &str| format!("jobs:\n  ci:\n    steps:\n{}", steps);
+        let commit = |sha: &str| Reply::json(&format!(r#"{{"object":{{"type":"commit","sha":"{}"}}}}"#, sha));
+        let affects = |version: &str, kind: &str| format!("https://api.github.com/advisories?ecosystem=actions&affects=actions%2Fcheckout%40{}&type={}&per_page=100", version, kind);
+        let (reviewed, malware) = (affects("v7.0.1", "reviewed"), affects("v7.0.1", "malware"));
+        let (old_reviewed, old_malware) = (affects("v4.2.2", "reviewed"), affects("v4.2.2", "malware"));
+        let machine = machine(&[]).with_replies(vec![
+            ("https://api.github.com/repos/actions/checkout/git/ref/tags/v4.2.2", commit(&old)),
+            ("https://api.github.com/repos/actions/checkout/git/ref/tags/v7.0.1", commit(&current)),
+            ("https://api.github.com/repos/actions/checkout/releases?per_page=100&page=1", Reply::json(r#"[{"tag_name":"v7.0.1","published_at":"2025-04-10T17:31:14Z","immutable":true}]"#)),
+            (&old_reviewed, Reply::json("[]")),
+            (&old_malware, Reply::json("[]")),
+            (&reviewed, Reply::json(r#"[{"ghsa_id":"GHSA-new-in-v7","type":"reviewed","summary":"made up","severity":"low"}]"#)),
+            (&malware, Reply::json("[]")),
+            ("https://api.github.com/repos/actions/checkout/security-advisories?state=published&per_page=100", Reply::json("[]")),
+        ]);
+        let base = workflow(&format!("      - uses: actions/checkout@{} # v4.2.2\n", old));
+        let head = workflow(&format!("      - uses: actions/checkout@{} # v7.0.1\n      - uses: actions/setup-node@v7\n", current));
+        let tree = |text: &str| FakeTree::new(&[(".github/workflows/ci.yml", text)]);
+        let found = compared_with(&tree(&base), &tree(&head), &machine, &GradleInputs::default()).unwrap();
+        assert_eq!(found.outcome.failures, texts(&[
+            "new: actions/checkout@v7.0.1: GHSA-new-in-v7 has no exception",
+            "actions/setup-node@v7 (.github/workflows/ci.yml) is new or changed, so it must be pinned to a full commit SHA with a `# vX.Y.Z` comment",
+        ]));
+    }
+
+    /// `vite` at a version and the `postcss` it needs.
+    pub fn vite(version: &str, postcss: &str) -> [(&'static str, String); 2] {
+        let manifest = format!(r#"{{"devDependencies":{{"vite":"^{}"}}}}"#, version);
+        let lock = lock(&format!("vite@{} postcss@{}", version, postcss)).replace(r#"{"name":"app"}"#, &manifest);
+        [("package.json", manifest), (LOCK, lock)]
+    }
+
+    const CHANGED: &str = "This PR changes the release-age, trust or source policy in .github/supply-chain.json; head's policy applies to this comparison.";
+
+    /// The fix of `vite`, which needs a young `postcss`, under each side's configuration.
+    fn vite_fix(base: Option<&str>, head: Option<&str>) -> Outcome<CompareOutcome> {
+        let with = |files: &[(&'static str, String)], config: Option<&str>| {
+            let mut files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (*path, text.as_str())).collect();
+            files.extend(config.map(|config| (CONFIG_PATH, config)));
+            FakeTree::new(&files)
+        };
+        compared_with(&with(&vite("8.3.2", "8.5.28"), base), &with(&vite("8.3.3", "8.5.29"), head), &machine(&[("vite@8.3.2", "GHSA-vite")]), &GradleInputs::default())
+    }
+
+    fn held(found: &CompareOutcome) -> String {
+        found.cooldown.held.iter().map(|held| format!("{} {}", held.version.label(), held.justification.name())).collect::<Vec<_>>().join(", ")
+    }
+
+    #[test]
+    fn holds_a_young_fix_and_what_it_requires() {
+        let found = done(vite_fix(None, None));
+        assert!(found.outcome.failures.is_empty(), "{}", found.outcome.failures.join("; "));
+        assert_eq!((held(&found).as_str(), found.cooldown.release_age_days), ("vite@8.3.3 security-fix, postcss@8.5.29 required", 7));
+        assert_eq!(found.cooldown.until().map(|until| until.day()).as_deref(), Some("2026-02-04"));
+    }
+
+    #[test]
+    fn heads_policy_judges() {
+        let shorter = done(vite_fix(None, Some(r#"{"releaseAgeDays":1}"#)));
+        assert_eq!((held(&shorter).as_str(), shorter.cooldown.release_age_days), ("", 1));
+        assert_eq!(shorter.outcome.notes, texts(&["fixed: vite@8.3.2: GHSA-vite GHSA-vite summary", CHANGED]));
+        for base in [r#"{"releaseAgeDays":1}"#, "{", r#"{"releaseAgeDays":"invalid"}"#, r#"{"trustedPackages":null}"#] {
+            let found = done(vite_fix(Some(base), None));
+            assert_eq!((found.outcome.failures.len(), held(&found).as_str()), (0, "vite@8.3.3 security-fix, postcss@8.5.29 required"));
+        }
+        assert_eq!(message(vite_fix(None, Some("{"))), ".github/supply-chain.json isn't JSON");
+    }
+
+    #[test]
+    fn notes_a_change_of_the_policy() {
+        let mirrored = |repositories: &str| format!(r#"{{"maven":{{"repositories":[{}]}}}}"#, repositories);
+        let (central, mirror) = (r#""https://repo1.maven.org/maven2""#, r#""https://mirror.example/maven""#);
+        let (one_way, other_way) = (mirrored(&format!("{},{}", central, mirror)), mirrored(&format!("{},{}", mirror, central)));
+        let note = |base: Option<&str>, head: Option<&str>| {
+            let files = |config: Option<&str>| FakeTree::new(&config.map(|config| (CONFIG_PATH, config)).into_iter().collect::<Vec<_>>());
+            let settings = Settings::read(&files(head)).unwrap();
+            policy_note(&files(base), &settings.config, settings.config_text.is_some())
+        };
+        for (base, head) in [
+            (None, Some(r#"{"releaseAgeDays":0}"#)),
+            (Some("{}"), Some(r#"{"trustedPackages":{"npm":{"scopes":["@acme"]}}}"#)),
+            (Some(r#"{"trustedPackages":{"Maven":{"pluginIdPrefixes":["com.acme."]}}}"#), Some("{}")),
+            (Some("{}"), Some(r#"{"npm":{"registries":["https://registry.npmjs.org","https://mirror.example/npm"]}}"#)),
+            (Some(one_way.as_str()), Some(other_way.as_str())),
+            (Some("{}"), None),
+        ] {
+            assert_eq!(note(base, head).as_deref(), Some(CHANGED));
+        }
+        for (base, head) in [
+            (None, None),
+            (None, Some("{}")),
+            (Some("{}"), Some(r#"{"releaseAgeDays":7,"npm":{"registries":["https://registry.npmjs.org"]}}"#)),
+            (Some(r#"{"npm":{"registries":["https://registry.npmjs.org","https://mirror.example/npm"]}}"#), Some(r#"{"npm":{"registries":["https://mirror.example/npm/","https://registry.npmjs.org/"]}}"#)),
+            (Some(r#"{"trustedPackages":{"GitHub Actions":{"owners":["ACME"]}}}"#), Some(r#"{"trustedPackages":{"GitHub Actions":{"owners":["acme"]}}}"#)),
+        ] {
+            assert_eq!(note(base, head), None);
+        }
+        assert!(note(Some("{"), Some("{}")).unwrap().starts_with("The comparison couldn't tell whether"));
+    }
+}

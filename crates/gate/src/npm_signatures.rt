@@ -1,0 +1,394 @@
+//! Verifies what the registries signed, in clean npm projects: npm sees neither the repository's npm configuration nor
+//! any dependency that would make it run Git.
+
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::ordered::Ordered;
+use data::url;
+use pattern::pattern;
+use platform::files::{self, TemporaryFolder};
+use platform::machine::Machine;
+use platform::paths;
+use platform::process::{Command, Environment};
+
+use crate::gate::Settings;
+use crate::inventory::{sources_of, Shadowed};
+use crate::npm_lock::{locked_packages, packages_of, source_problems, LockedPackage};
+use crate::shape::parsed;
+use crate::tree::Tree;
+
+const DEPENDENCIES: [&str; 4] = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
+const LOCK_NAMES: [&str; 2] = ["package-lock.json", "npm-shrinkwrap.json"];
+const COMMANDS: [&[&str]; 2] = [&["ci"], &["audit", "signatures"]];
+/// All that npm gets of the environment, so no option of Node.js or npm, proxy or credential does, future ones included.
+const ALLOWED: [&str; 5] = ["PATH", "SystemRoot", "WINDIR", "PATHEXT", "LANG"];
+const HOMES: [&str; 5] = ["HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP"];
+
+pattern!(ALIAS, r"^npm:(?:@[\w.-]+\/)?[\w.-]+(?:@([^:/\\]+))?$", "");
+pattern!(NOT_A_RANGE, r"[:/\\]", "");
+pattern!(SCOPE, r"^(@[\w.-]+)\/", "");
+pattern!(SPACE, r"\s", "");
+
+/// The problems of the first lockfile that has any. Each one gets a project, a cache and a home of its own, removed
+/// even when npm fails. `log` gets what npm says.
+#[unconfined]
+pub fn check(tree: &dyn Tree, machine: &dyn Machine, log: &mut Vec<String>) -> Outcome<Vec<String>> {
+    let config = Settings::read(tree)?.config;
+    for lockfile in &sources_of(tree, &config, Shadowed::Refused)?.lockfiles {
+        let project = Project::read(tree, lockfile)?;
+        let rejected = source_problems(&project.packages, &config.registries);
+        if !rejected.is_empty() {
+            return Ok(rejected);
+        }
+        let manifests = project.manifests(tree)?;
+        let registries = registry_flags(&config.registries, &project.packages)?;
+        if let Some(problem) = project.verify(&manifests, &registries, machine, log)? {
+            return Ok(vec![problem]);
+        }
+    }
+    Ok(Vec::new())
+}
+
+#[derive(Drop)]
+struct Project<'a> {
+    lockfile: &'a str,
+    text: String,
+    lock: Json,
+    packages: Vec<LockedPackage>,
+}
+
+impl<'a> Project<'a> {
+    fn read(tree: &dyn Tree, lockfile: &'a str) -> Outcome<Project<'a>> {
+        check_inside(lockfile)?;
+        if !LOCK_NAMES.contains(&paths::name(lockfile)) {
+            return fail(format!("unsupported npm lockfile: {}", lockfile));
+        }
+        let text = required(tree, lockfile)?;
+        let lock = parsed(&text, lockfile)?;
+        let packages = locked_packages(&lock)?;
+        Ok(Project { lockfile, text, lock, packages })
+    }
+
+    /// Every manifest to stage, by its folder. They, the links and the lockfile's entries need nothing from outside.
+    fn manifests(&self, tree: &dyn Tree) -> Outcome<Vec<(String, Json)>> {
+        let entries = packages_of(&self.lock)?;
+        let is_workspace = |path: &str| !path.is_empty() && !path.split('/').any(|part| part == "node_modules");
+        let workspaces: Vec<String> = entries.entries().iter().map(|(path, _)| path.clone()).filter(|path| is_workspace(path)).collect();
+        for workspace in &workspaces {
+            check_inside(workspace)?;
+        }
+        check_links(entries, &workspaces)?;
+        let mut manifests = vec![(String::new(), self.staged(tree, "", &workspaces)?)];
+        for workspace in &workspaces {
+            manifests.push((workspace.clone(), self.staged(tree, workspace, &workspaces)?));
+        }
+        for (path, entry) in entries.entries() {
+            check_dependencies(entry, path, &workspaces)?;
+        }
+        Ok(manifests)
+    }
+
+    /// Only the root may name workspaces: exactly the folders that the lockfile records.
+    fn staged(&self, tree: &dyn Tree, folder: &str, workspaces: &[String]) -> Outcome<Json> {
+        let file = paths::join(&[&paths::parent(self.lockfile), folder, "package.json"]);
+        let manifest = parsed(&required(tree, &file)?, &file)?;
+        let Json::Object(fields) = &manifest else {
+            return fail(format!("{} isn't a package manifest", file));
+        };
+        check_dependencies(&manifest, folder, workspaces)?;
+        let mut staged = fields.clone();
+        staged.remove("workspaces");
+        if folder.is_empty() && !workspaces.is_empty() {
+            staged.set("workspaces", Json::List(workspaces.iter().map(|workspace| Json::text(workspace)).collect()));
+        }
+        Ok(Json::Object(staged))
+    }
+
+    #[unconfined]
+    fn verify(&self, manifests: &[(String, Json)], registries: &[String], machine: &dyn Machine, log: &mut Vec<String>) -> Outcome<Option<String>> {
+        let folder = TemporaryFolder::new("supply-chain-signatures-")?;
+        // npm's prefix has to be the real folder; macOS's temporary one is behind a link.
+        let staging = files::real_path(folder.path())?;
+        let project = paths::join(&[&staging, "project"]);
+        for (path, manifest) in manifests {
+            let own = paths::join(&[&project, path]);
+            files::make_folders(&own)?;
+            files::write(&paths::join(&[&own, "package.json"]), manifest.compact().as_bytes())?;
+        }
+        files::write(&paths::join(&[&project, paths::name(self.lockfile)]), self.text.as_bytes())?;
+        // npm refuses one file as both the user's configuration and the global one.
+        let global = paths::join(&[&staging, "global.npmrc"]);
+        files::write(&global, b"")?;
+        let mut flags = vec![format!("--prefix={}", project), "--userconfig=/dev/null".to_string(), format!("--globalconfig={}", global)];
+        flags.extend(["--git=/usr/bin/false", "--ignore-scripts", "--bin-links=false", "--no-audit", "--no-fund"].map(|flag| flag.to_string()));
+        flags.push(format!("--cache={}", paths::join(&[&staging, "cache"])));
+        flags.extend(registries.iter().cloned());
+        let environment = environment(machine.environment(), &staging);
+        for command in COMMANDS {
+            let arguments: Vec<&str> = command.iter().copied().chain(flags.iter().map(|flag| flag.as_str())).collect();
+            let finished = machine.run(&Command::new("npm", &arguments).within(&project).with_environment(environment.clone()))?;
+            log.push(finished.output_text());
+            if finished.code != 0 {
+                let errors = finished.errors_text();
+                let lines: Vec<&str> = pattern::trim(&errors).split('\n').collect();
+                let last = lines.iter().skip(lines.len().saturating_sub(3)).copied().collect::<Vec<_>>().join(" / ");
+                return Ok(Some(format!("npm {} in {} failed: {}", command.join(" "), paths::parent(self.lockfile), last)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn check_dependencies(entry: &Json, owner: &str, workspaces: &[String]) -> Outcome<()> {
+    let shown = if owner.is_empty() { "." } else { owner };
+    for field in DEPENDENCIES {
+        let Some(dependencies) = entry.get(field) else { continue };
+        let Json::Object(dependencies) = dependencies else {
+            return fail(format!("{}: invalid {}", shown, field));
+        };
+        for (name, wanted) in dependencies.entries() {
+            let Some(wanted) = wanted.as_text() else {
+                return fail(format!("{}: {} has no npm specifier", shown, name));
+            };
+            if !is_workspace_of(wanted, owner, workspaces) && !is_from_a_registry(wanted) {
+                return fail(format!("{}: {} uses non-registry dependency '{}'", shown, name, wanted));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_workspace_of(wanted: &str, owner: &str, workspaces: &[String]) -> bool {
+    wanted.strip_prefix("file:").is_some_and(|folder| workspaces.contains(&paths::join(&[owner, folder])))
+}
+
+/// A range or a tag, or an alias of a package with one. Git, archives and outside folders aren't.
+fn is_from_a_registry(wanted: &str) -> bool {
+    if wanted.starts_with("npm:") {
+        return ALIAS.test(wanted);
+    }
+    !wanted.is_empty() && !NOT_A_RANGE.test(wanted)
+}
+
+fn check_links(entries: &Object, workspaces: &[String]) -> Outcome<()> {
+    for (path, entry) in entries.entries() {
+        if !path.is_empty() {
+            check_inside(path)?;
+        }
+        let is_link = entry.get("link").and_then(|link| link.as_bool()) == Some(true);
+        let is_staged = entry.get("resolved").and_then(|target| target.as_text()).is_some_and(|target| workspaces.iter().any(|workspace| workspace == target));
+        if is_link && !is_staged {
+            return fail(format!("{} links outside the staged workspaces", path));
+        }
+    }
+    Ok(())
+}
+
+fn registry_flags(registries: &[String], packages: &[LockedPackage]) -> Outcome<Vec<String>> {
+    let Some(first) = registries.first() else {
+        return fail("npm signatures need an allowed registry".to_string());
+    };
+    if registries.iter().any(|registry| !url::is_plain(&format!("{}/", registry)) || SPACE.test(registry)) {
+        return fail("npm signatures need HTTP(S) registries without credentials or whitespace".to_string());
+    }
+    let mut longest_first: Vec<&String> = registries.iter().collect();
+    longest_first.sort_by(|left, right| right.len().cmp(&left.len()));
+    let mut scopes: Ordered<String> = Ordered::new();
+    for package in packages.iter().filter(|package| !package.is_bundled) {
+        let Some(scope) = SCOPE.exec(&package.name).map(|found| found.group_or_empty(1).to_string()) else { continue };
+        let holds = |registry: &str| package.resolved.as_ref().is_some_and(|resolved| resolved.starts_with(&format!("{}/", registry)));
+        let Some(registry) = longest_first.iter().find(|registry| holds(registry)) else {
+            return fail(format!("{} doesn't come from an allowed registry", package.name));
+        };
+        if scopes.get_or_add(&scope, || registry.to_string()) != *registry {
+            return fail(format!("{} uses more than one registry in this lockfile", scope));
+        }
+    }
+    let own = scopes.into_entries().into_iter().map(|(scope, registry)| format!("--{}:registry={}", scope, registry));
+    Ok(std::iter::once(format!("--registry={}", first)).chain(own).collect())
+}
+
+fn environment(own: &Environment, staging: &str) -> Environment {
+    let mut environment: Environment = own.iter().filter(|(name, _)| ALLOWED.contains(&name.as_str())).map(|(name, value)| (name.clone(), value.clone())).collect();
+    environment.extend(HOMES.iter().map(|name| (name.to_string(), staging.to_string())));
+    environment
+}
+
+fn check_inside(path: &str) -> Outcome<()> {
+    if path.contains('\\') || path.split('/').any(|part| part == ".." || part.is_empty() || part == ".") {
+        return fail(format!("npm signature path must stay inside its project: '{}'", path));
+    }
+    Ok(())
+}
+
+fn required(tree: &dyn Tree, path: &str) -> Outcome<String> {
+    match tree.read(path)? {
+        Some(text) => Ok(text),
+        None => fail(format!("{} is missing from {}", path, tree.id())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, texts, FakeMachine, FakeTree};
+    use data::moment::Moment;
+    use platform::http::{Request, Response, Unanswered};
+    use platform::process::Finished;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    const APP: &str = r#"{"name":"app","version":"1.0.0"}"#;
+
+    fn lock(root: &str, entries: &str) -> String {
+        format!(r#"{{"lockfileVersion":3,"packages":{{"":{}{}}}}}"#, root, entries)
+    }
+
+    /// What npm was run with, and the project as it was then.
+    #[derive(Drop)]
+    struct Run {
+        command: Command,
+        files: Vec<(String, String)>,
+    }
+
+    #[derive(Drop)]
+    struct Npm {
+        own: FakeMachine,
+        environment: Environment,
+        code: i32,
+        runs: Mutex<Vec<Run>>,
+    }
+
+    impl Npm {
+        fn new(code: i32) -> Npm {
+            let environment = [("PATH", "/usr/bin:/bin"), ("GITHUB_TOKEN", "write"), ("NODE_OPTIONS", "--require=./hostile"), ("npm_config_git", "./hostile"), ("HTTPS_PROXY", "https://evil.invalid")];
+            Npm { own: FakeMachine::new(Vec::new()), environment: environment.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect(), code, runs: Mutex::new(Vec::new()) }
+        }
+
+        fn commands(&self) -> Vec<String> {
+            self.runs.lock().iter().map(|run| run.command.arguments.iter().take_while(|argument| !argument.starts_with("--")).cloned().collect::<Vec<_>>().join(" ")).collect()
+        }
+    }
+
+    fn collected(root: &str, folder: &str, into: &mut Vec<(String, String)>) {
+        for name in files::names(&paths::join(&[root, folder])).unwrap() {
+            let path = paths::join(&[folder, &name]);
+            match files::read_text(&paths::join(&[root, &path])) {
+                Ok(text) => into.push((path, text)),
+                Err(_) => collected(root, &path, into),
+            }
+        }
+    }
+
+    impl Machine for Npm {
+        fn environment(&self) -> &Environment {
+            &self.environment
+        }
+
+        fn run(&self, command: &Command) -> Outcome<Finished> {
+            assert_eq!(command.program, "npm");
+            let mut files = Vec::new();
+            collected(command.directory.as_deref().unwrap(), "", &mut files);
+            self.runs.lock().push(Run { command: command.clone(), files });
+            Ok(Finished { code: self.code, output: b"verified\n".to_vec(), errors: b"a\nb\nc\ninvalid registry signature\n".to_vec() })
+        }
+
+        fn request(&self, request: &Request) -> Result<Response, Unanswered> {
+            self.own.request(request)
+        }
+
+        fn now(&self) -> Moment {
+            self.own.now()
+        }
+
+        fn pause(&self, _duration: Duration) {}
+    }
+
+    fn checked(files: &[(&str, &str)], npm: &Npm) -> Outcome<Vec<String>> {
+        check(&FakeTree::new(files), npm, &mut Vec::new())
+    }
+
+    /// Why npm is never run on `files`.
+    fn refused(files: &[(&str, &str)]) -> String {
+        let npm = Npm::new(0);
+        let outcome = checked(files, &npm);
+        assert!(npm.commands().is_empty());
+        match outcome {
+            Ok(problems) => problems.join("; "),
+            Err(failure) => failure.message().to_string(),
+        }
+    }
+
+    #[test]
+    fn npm_sees_only_what_is_staged() {
+        let npm = Npm::new(0);
+        let manifest = r#"{"name":"app","version":"1.0.0","scripts":{"prepare":"touch executed"}}"#;
+        let locked = lock(manifest, "");
+        assert_eq!(done(checked(&[("package.json", manifest), ("package-lock.json", &locked), (".npmrc", "git=./hostile\n")], &npm)), texts(&[]));
+        assert_eq!(npm.commands(), texts(&["ci", "audit signatures"]));
+        for run in npm.runs.lock().iter() {
+            let project = run.command.directory.clone().unwrap();
+            let staging = paths::parent(&project);
+            assert_eq!(run.files, vec![("package-lock.json".to_string(), locked.clone()), ("package.json".to_string(), manifest.to_string())]);
+            for flag in [format!("--prefix={}", project), format!("--globalconfig={}/global.npmrc", staging), "--userconfig=/dev/null".to_string(), "--git=/usr/bin/false".to_string(), "--ignore-scripts".to_string(), "--bin-links=false".to_string(), "--registry=https://registry.npmjs.org".to_string()] {
+                assert!(run.command.arguments.contains(&flag), "{}", flag);
+            }
+            let given = run.command.environment.as_ref().unwrap();
+            assert_eq!((given.len(), given.get("PATH").map(|path| path.as_str())), (6, Some("/usr/bin:/bin")));
+            assert!(HOMES.iter().all(|home| given.get(*home) == Some(&staging)));
+            assert!(files::entry(&staging).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn a_failure_ends_the_check() {
+        let npm = Npm::new(1);
+        assert_eq!(done(checked(&[("package.json", APP), ("package-lock.json", &lock(APP, ""))], &npm)), texts(&["npm ci in . failed: b / c / invalid registry signature"]));
+        assert_eq!(npm.commands(), texts(&["ci"]));
+    }
+
+    #[test]
+    fn stages_the_recorded_workspaces() {
+        let root = r#"{"name":"app","workspaces":["workspaces/*"],"dependencies":{"widget":"file:workspaces/widget"}}"#;
+        let locked = lock(root, r#","workspaces/widget":{"name":"widget","version":"1.0.0"},"node_modules/widget":{"resolved":"workspaces/widget","link":true}"#);
+        let npm = Npm::new(0);
+        let files = [("package.json", root), ("package-lock.json", locked.as_str()), ("workspaces/widget/package.json", r#"{"name":"widget","workspaces":["../../outside/*"]}"#)];
+        assert!(done(checked(&files, &npm)).is_empty());
+        let staged = npm.runs.lock()[0].files.clone();
+        assert_eq!(staged[1], ("package.json".to_string(), r#"{"name":"app","dependencies":{"widget":"file:workspaces/widget"},"workspaces":["workspaces/widget"]}"#.to_string()));
+        assert_eq!(staged[2], ("workspaces/widget/package.json".to_string(), r#"{"name":"widget"}"#.to_string()));
+    }
+
+    #[test]
+    fn a_scope_has_its_registry() {
+        let config = r#"{"npm":{"lockfiles":["package-lock.json","tools/cli/package-lock.json"],"registries":["https://registry.npmjs.org","https://registry.example.com/npm"]}}"#;
+        let npm = Npm::new(0);
+        let tools = lock(APP, r#","node_modules/@acme/lib":{"version":"1.0.0","resolved":"https://registry.example.com/npm/@acme/lib/-/lib-1.0.0.tgz"}"#);
+        let files = [(".github/supply-chain.json", config), ("package.json", APP), ("package-lock.json", &lock(APP, "")), ("tools/cli/package.json", APP), ("tools/cli/package-lock.json", &tools)];
+        assert!(done(checked(&files, &npm)).is_empty());
+        let flag = "--@acme:registry=https://registry.example.com/npm".to_string();
+        assert_eq!(npm.runs.lock().iter().map(|run| run.command.arguments.contains(&flag)).collect::<Vec<_>>(), [false, false, true, true]);
+    }
+
+    #[test]
+    fn refuses_what_comes_from_elsewhere() {
+        let with = |entries: &str| refused(&[("package.json", APP), ("package-lock.json", &lock(APP, entries))]);
+        assert_eq!(with(r#","node_modules/widget":{"link":true,"resolved":"../outside"}"#), "node_modules/widget links outside the staged workspaces");
+        assert!(with(r#","node_modules/widget":{"version":"1.0.0","resolved":"git+https://example.invalid/widget.git"}"#).contains("doesn't come from an allowed registry"));
+        for wanted in ["https://example.invalid/widget.tgz", "git+https://example.invalid/evil.git", "acme/widget", "file:../widget", "npm:widget@https://x", ""] {
+            let manifest = format!(r#"{{"dependencies":{{"widget":"{}"}}}}"#, wanted);
+            assert_eq!(refused(&[("package.json", &manifest), ("package-lock.json", &lock(APP, ""))]), format!(".: widget uses non-registry dependency '{}'", wanted));
+        }
+        for wanted in ["^1.0.0", "latest", "npm:@acme/widget@^2", "npm:widget"] {
+            assert!(is_from_a_registry(wanted), "{}", wanted);
+        }
+    }
+
+    #[test]
+    fn refuses_other_lockfiles() {
+        let shadowed = refused(&[("package.json", APP), ("package-lock.json", &lock(APP, "")), ("npm-shrinkwrap.json", "hostile")]);
+        assert!(shadowed.ends_with("npm installs from the shrinkwrap; list npm-shrinkwrap.json in supply-chain.json npm.lockfiles instead"));
+        assert!(refused(&[(".github/supply-chain.json", r#"{"npm":{"lockfiles":["../package-lock.json"]}}"#)]).contains("must stay inside"));
+        assert_eq!(refused(&[("package-lock.json", &lock(APP, ""))]), "package.json is missing from tree");
+    }
+}
