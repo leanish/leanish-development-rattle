@@ -32,6 +32,7 @@ tested_library(
         "plan-tests",
         "rehoists-tests",
         "units-tests",
+        "verify-tests",
         "wrapper_files-tests",
         "wrapper_properties-tests",
     ],
