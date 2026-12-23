@@ -1,0 +1,166 @@
+//! A tree's npm lockfiles as graphs, asked by where a copy is: the gate's locations are a lockfile's folder and the copy's
+//! key in it.
+
+use data::failure::{fail, Outcome};
+use data::json::Json;
+use platform::paths;
+use tool_runtime::npm_graph::{range_of, NpmGraph};
+use versions::npm;
+
+const MODULES: &str = "node_modules/";
+
+#[derive(Clone, Drop)]
+pub struct Lock {
+    pub path: String,
+    pub document: Json,
+    pub graph: NpmGraph,
+}
+
+#[derive(Clone, Drop)]
+pub struct Locks(Vec<Lock>);
+
+/// A location's lockfile, and its key there.
+#[derive(Clone, Copy)]
+pub struct Place<'a> {
+    pub lock: &'a Lock,
+    pub key: &'a str,
+}
+
+/// An installed package that depends on a copy.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Dependent {
+    pub path: String,
+    /// The range that it asks for the copy with.
+    pub spec: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub is_bundled: bool,
+}
+
+/// Who depends on a copy.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Dependents {
+    /// The copy's name, or its alias.
+    pub installed_as: String,
+    pub is_declared_by_workspace: bool,
+    pub installed: Vec<Dependent>,
+}
+
+impl Dependents {
+    /// Whether npm can lock `version` there, inside the range of everyone that asks for it.
+    pub fn all_admit(&self, version: &str) -> bool {
+        !self.installed.is_empty() && self.installed.iter().all(|dependent| admits(&dependent.spec, version))
+    }
+}
+
+/// Whether what `spec` asks for includes `version`. An alias counts by its own range.
+pub fn admits(spec: &str, version: &str) -> bool {
+    range_of(spec).is_some_and(|range| npm::satisfies(version, &range))
+}
+
+impl Locks {
+    pub fn new(documents: &[(String, Json)]) -> Outcome<Locks> {
+        let mut locks = Vec::new();
+        for (path, document) in documents {
+            let graph = NpmGraph::new(document).map_err(|failure| failure.within(path))?;
+            locks.push(Lock { path: path.clone(), document: document.clone(), graph });
+        }
+        Ok(Locks(locks))
+    }
+
+    pub fn all(&self) -> &[Lock] {
+        &self.0
+    }
+
+    /// The deepest lockfile whose folder the location is in, since the root's `node_modules` aren't a nested one's.
+    pub fn at<'a>(&'a self, location: &'a str) -> Outcome<Place<'a>> {
+        let mut deepest: Option<(usize, Place<'a>)> = None;
+        for lock in &self.0 {
+            let folder = paths::parent(&lock.path);
+            let (depth, key) = if folder == "." {
+                (0, Some(location))
+            } else {
+                (folder.len(), location.strip_prefix(folder.as_str()).and_then(|rest| rest.strip_prefix('/')))
+            };
+            if let Some(key) = key {
+                if deepest.as_ref().is_none_or(|(deepest, _)| depth > *deepest) {
+                    deepest = Some((depth, Place { lock, key }));
+                }
+            }
+        }
+        match deepest {
+            Some((_, place)) => Ok(place),
+            None => fail(format!("no checked lockfile holds {}", location)),
+        }
+    }
+
+    /// Everyone whose nearest copy is the one at `location`.
+    pub fn dependents(&self, location: &str) -> Outcome<Dependents> {
+        let Place { lock, key } = self.at(location)?;
+        let mut found = Dependents { installed_as: folder_name(key).to_string(), is_declared_by_workspace: false, installed: Vec::new() };
+        for edge in lock.graph.edges_to(key) {
+            if edge.is_declared {
+                found.is_declared_by_workspace = true;
+                continue;
+            }
+            let entry = lock.graph.packages.get(&edge.from);
+            found.installed.push(Dependent {
+                path: edge.from.clone(),
+                spec: edge.spec.clone(),
+                name: lock.graph.name_at(&edge.from).unwrap_or(&edge.from).to_string(),
+                version: entry.and_then(|entry| entry.get("version")).and_then(|version| version.as_text()).map(|version| version.to_string()),
+                is_bundled: entry.and_then(|entry| entry.get("inBundle")) == Some(&Json::Bool(true)),
+            });
+        }
+        Ok(found)
+    }
+}
+
+/// The name of the folder that a copy is in.
+pub fn folder_name(path: &str) -> &str {
+    path.rsplit_once(MODULES).map_or(path, |(_, name)| name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, locks};
+
+    #[test]
+    fn reads_the_deepest_lockfile() {
+        let locks = locks(&[
+            ("package-lock.json", r#"{"":{"name":"app"}}"#),
+            ("t/package-lock.json", r#"{"":{"dependencies":{"tool":"^1.0.0"}},"node_modules/tool":{"version":"1.0.0","dependencies":{"lib":"^2.0.0"}},"node_modules/tool/node_modules/lib":{"version":"2.0.0","inBundle":true},"node_modules/lib":{"version":"1.0.0"}}"#),
+        ]);
+        let place = done(locks.at("t/node_modules/lib"));
+        assert_eq!((place.lock.path.as_str(), place.key), ("t/package-lock.json", "node_modules/lib"));
+        assert_eq!(done(locks.at("tools/node_modules/lib")).lock.path, "package-lock.json");
+        let lib = done(locks.dependents("t/node_modules/tool/node_modules/lib"));
+        assert_eq!(lib.installed, vec![Dependent { path: "node_modules/tool".to_string(), spec: "^2.0.0".to_string(), name: "tool".to_string(), version: Some("1.0.0".to_string()), is_bundled: false }]);
+        assert!(lib.all_admit("2.1.0") && !lib.all_admit("3.0.0"));
+        assert!(done(locks.dependents("t/node_modules/lib")).installed.is_empty());
+        assert!(!done(locks.dependents("t/node_modules/lib")).all_admit("1.0.0"));
+        assert!(done(locks.dependents("t/node_modules/tool")).is_declared_by_workspace);
+        assert!(done(Locks::new(&[])).at("node_modules/lib").is_err());
+    }
+
+    #[test]
+    fn admits_by_range() {
+        let cases = [
+            ("1.4.0", "^1.2.0", true),
+            ("2.0.0", "^1.2.0", false),
+            ("1.4.0", "  ~1.4  ", true),
+            ("1.4.0", "npm:lib@^1.2.0", true),
+            ("1.4.0", "npm:@scope/lib@^1.2.0", true),
+            ("2.0.0", "npm:@scope/lib@^1.2.0", false),
+            ("9.9.9", "npm:lib", true),
+            ("1.4.0-beta.1", "^1.2.0", false),
+            ("1.4.0", "latest", false),
+            ("1.4.0", "github:owner/lib", false),
+            ("1.4.0", "file:../lib", false),
+        ];
+        for (version, spec, is_admitted) in cases {
+            assert_eq!((spec, admits(spec, version)), (spec, is_admitted));
+        }
+    }
+}

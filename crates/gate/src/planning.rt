@@ -149,7 +149,7 @@ fn replaced_in(lockfile: &NpmLockfile, from: &PackageVersion, replaced: Option<&
 }
 
 /// The copy that npm would lock.
-fn published_copy(packument: &Packument, name: &str, version: &str) -> LockedPackage {
+pub fn published_copy(packument: &Packument, name: &str, version: &str) -> LockedPackage {
     let manifest = packument.versions.get(version);
     let artifact = |field: &str| manifest.and_then(|manifest| dug_text(manifest, &["dist", field])).map(|text| text.to_string());
     LockedPackage {

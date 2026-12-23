@@ -1,0 +1,246 @@
+//! How each fix is made where it is, and the plan of a unit: npm locks a transitive copy when every dependent's range
+//! allows the target, and overrides it otherwise; Gradle moves a declaration that the repository's own files name, and adds
+//! a floor for anything else, since no file holds what a plugin declares.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::marker::Unconditional;
+
+use data::failure::{fail, Outcome};
+use data::order::sorted;
+use data::ordered::distinct;
+use gate::gradle::{self, GradleInventory};
+use gate::gradle_sources::GradleSources;
+use gate::security_candidates::{severity_rank, FixOutcome};
+use versions::scheme::Ecosystem;
+
+use crate::locks::Locks;
+use crate::plan::{ChangePlan, FixWork, Mechanism, ParentMove, PlannedMove};
+use crate::selection::SecurityUnit;
+
+/// What the base's Gradle builds resolve, and what its files name.
+#[derive(Clone, Copy)]
+pub struct GradleBase<'a> {
+    pub inventory: &'a GradleInventory,
+    pub sources: &'a GradleSources,
+}
+
+impl GradleBase<'_> {
+    /// How to move `name` (`group:artifact`) in the configuration at `location`.
+    pub fn mechanism(&self, name: &str, location: &str) -> Outcome<Mechanism> {
+        let all = gradle::configurations(self.inventory);
+        let Some((_, configuration)) = all.into_iter().find(|(build, configuration)| gradle::location(build, &configuration.id) == location) else {
+            return fail(format!("the Gradle inventory has no configuration {}", location));
+        };
+        let (group, artifact) = name.split_once(':').unwrap_or((name, ""));
+        let is_declared = configuration.declared.iter().any(|declared| declared.constraint.coordinates() == name);
+        Ok(if is_declared && self.sources.names(group, artifact) { Mechanism::GradleDeclared } else { Mechanism::GradleFloor })
+    }
+}
+
+/// What a plan reads of the base.
+#[derive(Clone, Copy)]
+pub struct PlanInputs<'a> {
+    pub locks: &'a Locks,
+    pub gradle: Option<GradleBase<'a>>,
+}
+
+/// The npm mechanism at `location`, and the alias that the copy is installed under.
+fn npm_mechanism(locks: &Locks, name: &str, location: &str, to: &str) -> Outcome<(Mechanism, Option<String>)> {
+    let dependents = locks.dependents(location)?;
+    let mechanism = if dependents.is_declared_by_workspace {
+        Mechanism::NpmDirect
+    } else if dependents.all_admit(to) {
+        Mechanism::NpmLock
+    } else {
+        Mechanism::NpmOverride
+    };
+    Ok((mechanism, Some(dependents.installed_as).filter(|installed_as| installed_as != name)))
+}
+
+/// The plan of a unit. `commit_of` gives the commit of an action's tag.
+pub fn plan_for<C: Fn(&str, &str) -> Outcome<Option<String>> + Drop + Unconditional>(unit: &SecurityUnit, inputs: &PlanInputs, commit_of: C) -> Outcome<ChangePlan> {
+    let mut moves = Vec::new();
+    for own in &unit.work {
+        moves.extend(moves_of(own, unit, inputs, &commit_of)?);
+    }
+    let severest = unit.work.iter().rev().max_by_key(|own| severity_rank(own.fix.severity.as_deref()));
+    Ok(ChangePlan {
+        kind: unit.kind,
+        topic: unit.topic.clone(),
+        packages: sorted(distinct(unit.work.iter().map(|own| own.key()).collect())),
+        moves,
+        severity: severest.and_then(|own| own.fix.severity.clone()),
+        coupled: unit.coupled.clone(),
+        notes: distinct(unit.work.iter().flat_map(|own| own.fix.notes.iter().cloned()).collect()),
+        required_npm: Vec::new(),
+        left_out: Vec::new(),
+        floor_removal: None,
+        cooldown: Vec::new(),
+        granted: Vec::new(),
+    })
+}
+
+fn moves_of<C: Fn(&str, &str) -> Outcome<Option<String>> + Drop + Unconditional>(own: &FixWork, unit: &SecurityUnit, inputs: &PlanInputs, commit_of: &C) -> Outcome<Vec<PlannedMove>> {
+    let name = own.name();
+    let Some(to) = own.fix.movement() else {
+        return fail(format!("{} has no move: {}", own.fix.from.label(), own.fix.problem().unwrap_or("unknown")));
+    };
+    let base = PlannedMove {
+        from: own.fix.from.clone(),
+        to: to.version.clone(),
+        mechanism: Mechanism::ActionPin,
+        locations: own.fix.locations.clone(),
+        // What a carrier carries has its own, in `carries`.
+        advisories: own.fixed_targets(),
+        is_major: to.leaves_line,
+        commit: None,
+        declared_as: None,
+        unblocks: Vec::new(),
+        carries: own.fix.carries.clone(),
+        vetoes: own.fix.vetoes.clone(),
+    };
+    if own.fix.from.ecosystem() == Ecosystem::Actions {
+        let Some(commit) = commit_of(name, &to.version)? else {
+            return fail(format!("{} has no tag {} to pin to", name, to.version));
+        };
+        return Ok(vec![PlannedMove { commit: Some(commit), ..base }]);
+    }
+    let mut by_mechanism: BTreeMap<(Mechanism, Option<String>), Vec<String>> = BTreeMap::new();
+    for location in &own.fix.locations {
+        let (mut mechanism, declared_as) = match (own.fix.from.ecosystem(), &inputs.gradle) {
+            (Ecosystem::Npm, _) => npm_mechanism(inputs.locks, name, location, &to.version)?,
+            (_, Some(gradle)) => (gradle.mechanism(name, location)?, None),
+            (_, None) => return fail(format!("a Maven move for {} at {} without a Gradle inventory and its source index", name, location)),
+        };
+        if mechanism == Mechanism::NpmOverride && is_unblocked(own, unit, location) {
+            mechanism = Mechanism::NpmLock;
+        }
+        by_mechanism.entry((mechanism, declared_as)).or_default().push(location.clone());
+    }
+    let is_own_parent = |parent: &&ParentMove| parent.from.package == own.fix.from.package && parent.to == to.version;
+    let unblocks: BTreeSet<String> = unit.work.iter().flat_map(|other| other.parents.iter()).filter(is_own_parent).map(|parent| parent.unblocks.clone()).collect();
+    let unblocks: Vec<String> = unblocks.into_iter().collect();
+    Ok(by_mechanism.into_iter().map(|((mechanism, declared_as), locations)| PlannedMove { mechanism, declared_as, locations, unblocks: unblocks.clone(), ..base.clone() }).collect())
+}
+
+/// Whether the parents that admit it there all move in the same unit.
+fn is_unblocked(own: &FixWork, unit: &SecurityUnit, location: &str) -> bool {
+    let needed: Vec<&ParentMove> = own.parents.iter().filter(|parent| parent.unblocks == location).collect();
+    !needed.is_empty() && needed.iter().all(|parent| {
+        unit.work.iter().any(|other| {
+            other.fix.from.package == parent.from.package && other.fix.movement().is_some_and(|to| to.version == parent.to) && other.fix.locations.contains(&parent.location)
+        })
+    })
+}
+
+/// A carrier that would need an override is blocked instead, since its floor would have to record all that it carries.
+pub fn block_overridden_carriers(work: &mut [FixWork], locks: &Locks) -> Outcome<()> {
+    for own in work.iter_mut().filter(|own| own.fix.from.ecosystem() == Ecosystem::Npm && own.fix.carries.is_some()) {
+        let name = own.name().to_string();
+        let FixOutcome::Move(to) = &mut own.fix.outcome else { continue };
+        let mut overridden = Vec::new();
+        for location in &own.fix.locations {
+            if npm_mechanism(locks, &name, location, &to.version)?.0 == Mechanism::NpmOverride {
+                overridden.push(location.clone());
+            }
+        }
+        if !overridden.is_empty() {
+            to.blockers.push(format!("{}@{} would need an npm override at {}, which secure-it doesn't do for a carrier", name, to.version, overridden.join(", ")));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use gate::package::PackageVersion;
+
+    use super::*;
+    use crate::fake::{carrying, done, fix, inventory, locks, sources, texts};
+    use crate::plan::PlanKind;
+    use crate::selection::select_work;
+
+    fn no_tags(_: &str, _: &str) -> Outcome<Option<String>> {
+        Ok(None)
+    }
+
+    fn unit(work: Vec<FixWork>) -> SecurityUnit {
+        SecurityUnit { kind: PlanKind::Routine, topic: "security".to_string(), work, coupled: Vec::new(), is_young: false }
+    }
+
+    fn plan(work: Vec<FixWork>, locks: &Locks) -> ChangePlan {
+        done(plan_for(&unit(work), &PlanInputs { locks, gradle: None }, no_tags))
+    }
+
+    /// `name mechanism locations`
+    fn shown(plan: &ChangePlan) -> Vec<String> {
+        plan.moves.iter().map(|own| format!("{} {} {}", own.name(), own.mechanism.name(), own.locations.join(","))).collect()
+    }
+
+    const LOCK: &str = r#"{"":{"dependencies":{"vite":"^8.3.0","compat":"npm:lib@^1.0.0"}},"node_modules/vite":{"version":"8.3.1","dependencies":{"map":"^1.2.0"}},"node_modules/map":{"version":"1.2.1"},"node_modules/compat":{"name":"lib","version":"1.0.0"},"node_modules/legacy":{"version":"1.0.0","dependencies":{"brace":"~1.1.0"}},"node_modules/brace":{"version":"1.1.0"}}"#;
+
+    #[test]
+    fn chooses_how_npm_moves() {
+        let locks = locks(&[("package-lock.json", LOCK)]);
+        let lib = fix("lib", "1.0.0", "1.0.1").at(&["node_modules/compat"]);
+        let plan = plan(vec![fix("vite", "8.3.1", "8.3.3"), fix("map", "1.2.1", "1.2.2"), fix("brace", "1.1.0", "2.0.2"), lib], &locks);
+        assert_eq!(shown(&plan), texts(&["vite npm-direct node_modules/vite", "map npm-lock node_modules/map", "brace npm-override node_modules/brace", "lib npm-direct node_modules/compat"]));
+        assert_eq!(plan.moves[3].declared_as, Some("compat".to_string()));
+        assert_eq!(plan.packages, texts(&["npm|brace", "npm|lib", "npm|map", "npm|vite"]));
+    }
+
+    #[test]
+    fn fixes_only_what_can_be() {
+        let locks = locks(&[("package-lock.json", LOCK)]);
+        let mut own = fix("vite", "8.3.1", "8.3.3").noted("a note").severe("CRITICAL");
+        own.fix.targets = texts(&["GHSA-a", "GHSA-b"]);
+        own.fix.unfixable = texts(&["GHSA-b"]);
+        let plan = plan(vec![fix("map", "1.2.1", "1.2.2").noted("a note"), own], &locks);
+        assert_eq!(plan.moves[1].advisories, texts(&["GHSA-a"]));
+        assert_eq!((plan.notes.clone(), plan.severity.as_deref()), (texts(&["a note"]), Some("CRITICAL")));
+        assert!(plan_for(&unit(vec![fix("vite", "8.3.1", "")]), &PlanInputs { locks: &locks, gradle: None }, no_tags).unwrap_err().message().contains("has no move: no fix"));
+    }
+
+    #[test]
+    fn locks_what_a_parent_unblocks() {
+        let locks = locks(&[("package-lock.json", LOCK)]);
+        let parent = ParentMove { from: PackageVersion::new(Ecosystem::Npm, "legacy", "1.0.0"), to: "1.1.0".to_string(), line: "1".to_string(), location: "node_modules/legacy".to_string(), unblocks: "node_modules/brace".to_string() };
+        let brace = FixWork { parents: vec![parent], ..fix("brace", "1.1.0", "2.0.2") };
+        let both = plan(vec![brace.clone(), fix("legacy", "1.0.0", "1.1.0")], &locks);
+        assert_eq!(both.moves[0].mechanism, Mechanism::NpmLock);
+        assert_eq!(both.moves[1].unblocks, texts(&["node_modules/brace"]));
+        assert_eq!(plan(vec![brace.clone()], &locks).moves[0].mechanism, Mechanism::NpmOverride);
+        assert_eq!(plan(vec![brace, fix("legacy", "1.0.0", "1.2.0")], &locks).moves[0].mechanism, Mechanism::NpmOverride);
+    }
+
+    #[test]
+    fn chooses_how_gradle_and_actions_move() {
+        let inventory = inventory(&[(":runtimeClasspath", "g:lib:1.0.0", "g:lib:1.0.0"), (":checkstyle", "", "g:lib:1.0.0")]);
+        let none = locks(&[]);
+        let lib = || fix("g:lib", "1.0.0", "1.0.1").maven().at(&[":runtimeClasspath", ":checkstyle"]);
+        let named = sources("implementation(\"g:lib:1.0.0\")");
+        let inputs = PlanInputs { locks: &none, gradle: Some(GradleBase { inventory: &inventory, sources: &named }) };
+        let checkout = fix("actions/checkout", "v4.2.2", "v4.2.3").action().at(&["ci.yml"]);
+        let commits = |action: &str, tag: &str| Ok(if (action, tag) == ("actions/checkout", "v4.2.3") { Some("a".repeat(40)) } else { None });
+        let plan = done(plan_for(&unit(vec![lib(), checkout.clone()]), &inputs, commits));
+        assert_eq!(shown(&plan), texts(&["g:lib gradle-declared :runtimeClasspath", "g:lib gradle-floor :checkstyle", "actions/checkout action-pin ci.yml"]));
+        assert_eq!(plan.moves[2].commit, Some("a".repeat(40)));
+        assert_eq!(plan_for(&unit(vec![checkout]), &inputs, no_tags).unwrap_err().message(), "actions/checkout has no tag v4.2.3 to pin to");
+        // Declared, but by a plugin: there's no declaration to edit.
+        let unnamed = sources("");
+        let by_plugin = done(plan_for(&unit(vec![lib()]), &PlanInputs { locks: &none, gradle: Some(GradleBase { inventory: &inventory, sources: &unnamed }) }, no_tags));
+        assert_eq!(shown(&by_plugin), texts(&["g:lib gradle-floor :runtimeClasspath,:checkstyle"]));
+        assert!(plan_for(&unit(vec![lib()]), &PlanInputs { locks: &none, gradle: None }, no_tags).unwrap_err().message().contains("source index"));
+        assert!(plan_for(&unit(vec![lib().at(&[":gone"])]), &inputs, no_tags).is_err());
+    }
+
+    #[test]
+    fn blocks_a_carrier_that_needs_an_override() {
+        let locks = locks(&[("package-lock.json", LOCK)]);
+        let mut work = vec![carrying(fix("brace", "1.1.0", "2.0.2"), "inner"), carrying(fix("map", "1.2.1", "1.2.2"), "inner"), fix("brace", "1.1.0", "2.0.2")];
+        done(block_overridden_carriers(&mut work, &locks));
+        let blockers: Vec<Vec<String>> = work.iter().map(|own| own.fix.movement().unwrap().blockers.clone()).collect();
+        assert_eq!(blockers, vec![texts(&["brace@2.0.2 would need an npm override at node_modules/brace, which secure-it doesn't do for a carrier"]), Vec::new(), Vec::new()]);
+        assert_eq!(select_work(&work[..1]).units.len(), 0);
+    }
+}

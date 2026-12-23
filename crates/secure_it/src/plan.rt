@@ -1,0 +1,259 @@
+//! What a security plan is: exact moves, each with how it's made, or the exact floors that a removal takes away. No model
+//! decides any of it.
+
+use std::collections::BTreeSet;
+
+use data::moment::Moment;
+use gate::advisory_evidence::AdvisoryEvidence;
+use gate::carrier_candidates::CarriedPackage;
+use gate::package::PackageVersion;
+use gate::release_age::HeldVersion;
+use gate::security_candidates::{FixOutcome, SecurityFix, SecurityMove};
+use gate::young_fixes::RecordedVetoes;
+
+use crate::floor_removal::FloorRemoval;
+use crate::issue_model::YoungVersion;
+use crate::npm_required_plan::PlannedRequirement;
+
+/// How a version is moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Mechanism {
+    /// The tag's commit goes in `uses:`.
+    ActionPin,
+    /// A declared dependency changes its version.
+    GradleDeclared,
+    /// An explicit dependency with `because(...)`, and its floor's entry.
+    GradleFloor,
+    /// A direct dependency changes its range and its lock.
+    NpmDirect,
+    /// Every dependent's range allows it, so only the lock changes.
+    NpmLock,
+    /// An override pins it, with its floor's entry.
+    NpmOverride,
+}
+
+impl Mechanism {
+    pub const ALL: [Mechanism; 6] = [Mechanism::ActionPin, Mechanism::GradleDeclared, Mechanism::GradleFloor, Mechanism::NpmDirect, Mechanism::NpmLock, Mechanism::NpmOverride];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Mechanism::ActionPin => "action-pin",
+            Mechanism::GradleDeclared => "gradle-declared",
+            Mechanism::GradleFloor => "gradle-floor",
+            Mechanism::NpmDirect => "npm-direct",
+            Mechanism::NpmLock => "npm-lock",
+            Mechanism::NpmOverride => "npm-override",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Mechanism> {
+        Mechanism::ALL.into_iter().find(|mechanism| mechanism.name() == name)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct PlannedMove {
+    pub from: PackageVersion,
+    pub to: String,
+    pub mechanism: Mechanism,
+    /// Where `from` is: paths in npm's lockfiles, Gradle configurations, workflow files.
+    pub locations: Vec<String>,
+    /// The advisory groups that it fixes.
+    pub advisories: Vec<String>,
+    /// It leaves the compatible line, so the agent may adapt code.
+    pub is_major: bool,
+    /// The commit of an action's tag.
+    pub commit: Option<String>,
+    /// The npm alias that it's installed under.
+    pub declared_as: Option<String>,
+    /// The locations of the copies that this move of a parent lets npm lock.
+    pub unblocks: Vec<String>,
+    /// What a move of a carrier replaces: bundled npm copies, or the Gradle module that a parent brings.
+    pub carries: Option<Vec<CarriedPackage>>,
+    /// The candidates that only uncorroborated advisories ruled out, for people.
+    pub vetoes: RecordedVetoes,
+}
+
+impl PlannedMove {
+    pub fn key(&self) -> String {
+        self.from.package.key()
+    }
+
+    pub fn name(&self) -> &str {
+        self.from.name()
+    }
+
+    pub fn target(&self) -> PackageVersion {
+        self.from.package.at(&self.to)
+    }
+
+    /// Whether it carries a package of this name.
+    pub fn carries_one(&self, name: &str) -> bool {
+        self.carries.iter().flatten().any(|carried| carried.name == name)
+    }
+}
+
+/// A dependent that moves so that its range admits the fix of a copy.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct ParentMove {
+    pub from: PackageVersion,
+    pub to: String,
+    pub line: String,
+    pub location: String,
+    /// Where the copy is.
+    pub unblocks: String,
+}
+
+/// A fix as it's planned: the rule's choice, and what else has to go with it.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct FixWork {
+    pub fix: SecurityFix,
+    /// The parents that let npm lock it, where it would otherwise need an override.
+    pub parents: Vec<ParentMove>,
+    /// Maven versions that the proof of a parent's move resolved anew. The plan never moves them, but an issue dates them,
+    /// so that a young one waits for its grant.
+    pub induced: Vec<PackageVersion>,
+}
+
+impl FixWork {
+    pub fn new(fix: SecurityFix) -> FixWork {
+        FixWork { fix, parents: Vec::new(), induced: Vec::new() }
+    }
+
+    /// A move that fixes nothing itself: a companion, or a parent.
+    pub fn companion(from: PackageVersion, locations: Vec<String>, to: SecurityMove, severity: Option<String>) -> FixWork {
+        FixWork::new(SecurityFix {
+            from,
+            locations,
+            targets: Vec::new(),
+            unfixable: Vec::new(),
+            is_malicious: false,
+            severity,
+            outcome: FixOutcome::Move(to),
+            carries: None,
+            vetoes: RecordedVetoes::default(),
+            notes: Vec::new(),
+        })
+    }
+
+    pub fn key(&self) -> String {
+        self.fix.from.package.key()
+    }
+
+    pub fn name(&self) -> &str {
+        self.fix.from.name()
+    }
+
+    pub fn is_actionable(&self) -> bool {
+        self.fix.movement().is_some_and(|to| to.blockers.is_empty())
+    }
+
+    /// The rule took its target before the wait was over.
+    pub fn is_young(&self) -> bool {
+        self.fix.movement().is_some_and(|to| !to.has_waited)
+    }
+
+    /// What it fixes: an advisory that no version fixes stays as it was.
+    pub fn fixed_targets(&self) -> Vec<String> {
+        self.fix.targets.iter().filter(|target| !self.fix.unfixable.contains(target)).cloned().collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PlanKind {
+    Routine,
+    Major,
+    Malware,
+    FloorRemoval,
+}
+
+impl PlanKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            PlanKind::Routine => "routine",
+            PlanKind::Major => "major",
+            PlanKind::Malware => "malware",
+            PlanKind::FloorRemoval => "floor-removal",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<PlanKind> {
+        [PlanKind::Routine, PlanKind::Major, PlanKind::Malware, PlanKind::FloorRemoval].into_iter().find(|kind| kind.name() == name)
+    }
+}
+
+/// Moves left out of a batch, with the problems that they had.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct OmittedMoves {
+    pub moves: Vec<PlannedMove>,
+    pub problems: Vec<String>,
+}
+
+/// Where the advisories behind a held fix appear, read after the verification.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum HoldEvidence {
+    /// It fixes none, or nothing was recorded.
+    Absent,
+    Read(AdvisoryEvidence),
+    /// Why there's none.
+    Failed(String),
+}
+
+/// A version that the plan takes before its wait ends, as the last comparison held it.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct PlannedHold {
+    pub held: HeldVersion,
+    /// Its provenance, publisher and install scripts, for people.
+    pub signals: Vec<String>,
+    pub evidence: HoldEvidence,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct ChangePlan {
+    pub kind: PlanKind,
+    /// For the branch: `security`, `security-young-<package>`, `<package>-major`, `malware` or `floor-removal`.
+    pub topic: String,
+    /// The keys of the packages that it moves, or whose floor it removes.
+    pub packages: Vec<String>,
+    pub moves: Vec<PlannedMove>,
+    pub severity: Option<String>,
+    /// Package keys that can only be left out together.
+    pub coupled: Vec<Vec<String>>,
+    pub notes: Vec<String>,
+    /// The young versions that its npm fixes were proved to require.
+    pub required_npm: Vec<PlannedRequirement>,
+    /// What a retry left out.
+    pub left_out: Vec<OmittedMoves>,
+    pub floor_removal: Option<FloorRemoval>,
+    /// What the gate's cooldown holds. It comes from the comparison that verifies the change, and never from planning.
+    pub cooldown: Vec<PlannedHold>,
+    /// Young versions that an issue's grant covers and the comparison doesn't hold. They're for the warning, and
+    /// authorize nothing.
+    pub granted: Vec<YoungVersion>,
+}
+
+impl ChangePlan {
+    pub fn is_malware(&self) -> bool {
+        self.kind == PlanKind::Malware
+    }
+
+    /// When the last version held has waited.
+    pub fn held_until(&self) -> Option<Moment> {
+        self.cooldown.iter().map(|hold| hold.held.eligible_at).max()
+    }
+}
+
+/// `keys`, with every key that shares one of the `sets` with them, directly or not.
+pub fn closed(mut keys: BTreeSet<String>, sets: &[Vec<String>]) -> BTreeSet<String> {
+    loop {
+        let size = keys.len();
+        for set in sets {
+            if set.iter().any(|key| keys.contains(key)) {
+                keys.extend(set.iter().cloned());
+            }
+        }
+        if keys.len() == size {
+            return keys;
+        }
+    }
+}

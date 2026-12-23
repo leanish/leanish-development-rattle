@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::Unconditional;
 
-#[derive(Clone, Debug, Drop)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Ordered<V> {
     entries: Vec<(String, V)>,
     positions: BTreeMap<String, usize>,

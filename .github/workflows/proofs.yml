@@ -57,7 +57,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [pattern, data, codec, platform, versions, agent, gate, tool_runtime, bump_it, probe, supply_chain, bump_it_cli]
+        crate: [pattern, data, codec, platform, versions, agent, gate, tool_runtime, bump_it, secure_it, probe, supply_chain, bump_it_cli]
     name: ${{ matrix.crate }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350

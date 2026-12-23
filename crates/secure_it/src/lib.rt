@@ -1,0 +1,16 @@
+#![targets("x86_64-linux")]
+//! secure-it, which fixes a repository's vulnerable dependencies in pull requests, and tracks in issues what has to wait.
+
+pub mod floor_removal;
+pub mod issue_model;
+pub mod locks;
+pub mod mechanisms;
+pub mod npm_required_plan;
+pub mod plan;
+pub mod retry;
+pub mod selection;
+pub mod sources;
+pub mod texts;
+
+#[cfg(test)]
+mod fake;

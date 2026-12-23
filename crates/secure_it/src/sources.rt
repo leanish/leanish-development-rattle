@@ -1,0 +1,37 @@
+//! Where planning reads versions and advisories from, and the repository's rules.
+
+use data::moment::Moment;
+use gate::changes::VersionCatalog;
+use gate::config::Config;
+use gate::exceptions::Exceptions;
+use gate::inventory::NpmLockfile;
+use gate::npm_registry::NpmRegistry;
+use gate::planning::Planning;
+use gate::snapshot::Scanner;
+
+#[derive(Clone, Copy)]
+pub struct Sources<'a> {
+    pub registry: &'a NpmRegistry<'a>,
+    pub catalog: &'a dyn VersionCatalog,
+    pub scanner: &'a dyn Scanner,
+    pub config: &'a Config,
+    pub exceptions: &'a Exceptions,
+    /// The base's.
+    pub lockfiles: &'a [NpmLockfile],
+    pub now: Moment,
+}
+
+impl<'a> Sources<'a> {
+    #[unconfined]
+    pub fn of(planning: &'a Planning<'a>) -> Sources<'a> {
+        Sources {
+            registry: &planning.registry,
+            catalog: planning,
+            scanner: planning,
+            config: planning.config(),
+            exceptions: &planning.state.settings.exceptions,
+            lockfiles: &planning.state.inventory.npm,
+            now: planning.now,
+        }
+    }
+}

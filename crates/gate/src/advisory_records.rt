@@ -40,7 +40,7 @@ impl RangeVerdict {
     }
 }
 
-#[derive(Clone, Debug, Drop)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Record {
     pub id: String,
     pub aliases: Vec<String>,

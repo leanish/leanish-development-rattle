@@ -1,0 +1,29 @@
+load("//crates:defs.bzl", "tested_library")
+
+tested_library(
+    name = "secure_it",
+    const_eval = True,
+    deps = [
+        "//crates/agent",
+        "//crates/codec",
+        "//crates/data",
+        "//crates/gate",
+        "//crates/pattern",
+        "//crates/platform",
+        "//crates/tool_runtime",
+        "//crates/versions",
+        "@rattle//library/std",
+    ],
+    foreign = True,
+    test_modules = [
+        "fake",
+        "floor_removal-tests",
+        "issue_model-tests",
+        "locks-tests",
+        "mechanisms-tests",
+        "npm_required_plan-tests",
+        "retry-tests",
+        "selection-tests",
+        "texts-tests",
+    ],
+)

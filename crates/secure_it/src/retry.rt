@@ -1,0 +1,213 @@
+//! What to leave out of a batch whose verification failed: the packages that every problem names, once. A problem that
+//! names no planned package leaves the batch as it is, and it fails.
+
+use std::collections::BTreeSet;
+
+use data::order::sorted;
+use gate::young_fixes::without_veto_note;
+use pattern::pattern;
+use versions::scheme::Ecosystem;
+
+use crate::plan::{closed, ChangePlan, OmittedMoves, PlanKind, PlannedMove};
+
+// The package that a note starts with, as in `lib@1.0.0 is affected…`: what it's about. The others it names explain it.
+pattern!(SUBJECT, r"^(@?[^\s@]+)@\S", "");
+
+/// A problem, with the moves that it's about.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct ProblemMoves {
+    pub problem: String,
+    pub moves: Vec<PlannedMove>,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct BatchRetry {
+    /// The rest of the batch. Nothing when there's no use in trying again.
+    pub plan: Option<ChangePlan>,
+    pub named: Vec<ProblemMoves>,
+    pub left_out: Vec<OmittedMoves>,
+}
+
+pub fn retry_without_named(plan: &ChangePlan, problems: &[String]) -> BatchRetry {
+    let named = named_problems(plan, problems);
+    let is_batch = plan.kind == PlanKind::Routine && !plan.moves.iter().any(|own| own.is_major);
+    if !is_batch || problems.is_empty() || named.iter().any(|entry| entry.moves.is_empty()) {
+        return BatchRetry { plan: None, named, left_out: Vec::new() };
+    }
+    let keys = closed(named.iter().flat_map(|entry| entry.moves.iter().map(|own| own.key())).collect(), &plan.coupled);
+    let keys: BTreeSet<String> = keys.into_iter().filter(|key| plan.packages.contains(key)).collect();
+    let left_out: Vec<OmittedMoves> = sorted(keys.iter().cloned().collect()).into_iter().map(|key| omitted(plan, &named, &key)).collect();
+    let (gone, moves): (Vec<PlannedMove>, Vec<PlannedMove>) = plan.moves.iter().cloned().partition(|own| keys.contains(&own.key()));
+    if moves.is_empty() {
+        return BatchRetry { plan: None, named, left_out };
+    }
+    let (gone_targets, required_npm): (Vec<_>, Vec<_>) = plan.required_npm.iter().cloned().partition(|required| keys.contains(&format!("{}|{}", Ecosystem::Npm.name(), required.root.name)));
+    // Two targets that one version requires share their reason.
+    let is_kept = |note: &&String| {
+        if required_npm.iter().any(|required| required.target.reason == **note) {
+            return true;
+        }
+        if gone_targets.iter().any(|required| required.target.reason == **note) {
+            return false;
+        }
+        match SUBJECT.exec(note) {
+            Some(found) => {
+                let subject = found.group_or_empty(1);
+                !concerns(&gone, subject) || concerns(&moves, subject)
+            }
+            None => true,
+        }
+    };
+    let notes = plan.notes.iter().filter(is_kept).cloned().collect();
+    let packages = plan.packages.iter().filter(|key| !keys.contains(*key)).cloned().collect();
+    let all_left_out = plan.left_out.iter().chain(&left_out).cloned().collect();
+    let plan = ChangePlan { moves, packages, notes, required_npm, left_out: all_left_out, ..plan.clone() };
+    BatchRetry { plan: Some(plan), named, left_out }
+}
+
+/// The moves of a package that goes, with the problems of whatever it's coupled to.
+fn omitted(plan: &ChangePlan, named: &[ProblemMoves], key: &String) -> OmittedMoves {
+    let is_with = |own: &PlannedMove| own.key() == *key || plan.coupled.iter().any(|set| set.contains(key) && set.contains(&own.key()));
+    OmittedMoves {
+        moves: plan.moves.iter().filter(|own| own.key() == *key).cloned().collect(),
+        problems: named.iter().filter(|entry| entry.moves.iter().any(is_with)).map(|entry| entry.problem.clone()).collect(),
+    }
+}
+
+/// Each problem with the moves that it names. What a move carries, or was proved to require, is its own problem, since
+/// nothing else can change it.
+pub fn named_problems(plan: &ChangePlan, problems: &[String]) -> Vec<ProblemMoves> {
+    let is_about = |problem: &str, own: &PlannedMove| {
+        let mut forced = plan.required_npm.iter().filter(|required| required.root.name == own.name() && required.root.version == own.to);
+        names(problem, own.name()) || forced.any(|required| names(problem, &required.target.node.name)) || own.carries.iter().flatten().any(|carried| names(problem, &carried.name))
+    };
+    problems.iter().map(|problem| ProblemMoves { problem: problem.clone(), moves: plan.moves.iter().filter(|own| is_about(problem, own)).cloned().collect() }).collect()
+}
+
+fn concerns(moves: &[PlannedMove], name: &str) -> bool {
+    moves.iter().any(|own| own.name() == name || own.carries_one(name))
+}
+
+/// Whether a problem is about the package, in one of the ways that the verification says it. A name that's part of another
+/// one, or of a file's, isn't.
+fn names(problem: &str, name: &str) -> bool {
+    // The note's versions and advisories say nothing of what failed.
+    let text = without_veto_note(problem);
+    let is_versioned = text.match_indices(&format!("{}@", name)).any(|(at, found)| {
+        let (before, rest) = text.split_at_checked(at).unwrap_or(("", ""));
+        let after = rest.strip_prefix(found).unwrap_or("");
+        (before.is_empty() || before.ends_with(|last: char| last.is_whitespace())) && after.starts_with(|next: char| !next.is_whitespace())
+    });
+    let landing = text.strip_prefix(name).is_some_and(|rest| rest.starts_with(" at ") || rest.starts_with(" changed from "));
+    let is_whole_after = |verb: &str| {
+        let said = format!(" {} {}", verb, name);
+        text.match_indices(&said).any(|(at, _)| {
+            let rest = text.split_at_checked(at).map_or("", |(_, rest)| rest);
+            rest.strip_prefix(said.as_str()).is_some_and(|after| after.is_empty() || after.starts_with(' '))
+        })
+    };
+    is_versioned || landing || is_whole_after("declares") || is_whole_after("resolves")
+}
+
+#[cfg(test)]
+mod tests {
+    use gate::young_fixes::{veto_note, Veto};
+
+    use super::*;
+    use crate::fake::{carried, maven_move, npm_move, plan_with, required, texts};
+
+    const GONE: &str = "lib at node_modules/lib is gone, not 1.0.1";
+
+    fn retried(plan: &ChangePlan, problems: &[&str]) -> BatchRetry {
+        retry_without_named(plan, &texts(problems))
+    }
+
+    fn packages(retry: &BatchRetry) -> Vec<String> {
+        retry.plan.as_ref().map_or(Vec::new(), |plan| plan.packages.clone())
+    }
+
+    #[test]
+    fn leaves_out_a_coupled_set() {
+        let set = texts(&["npm|vitest", "npm|@vitest/ui", "npm|unchanged"]);
+        let plan = ChangePlan { coupled: vec![set.clone()], ..plan_with(vec![npm_move("vitest"), npm_move("@vitest/ui"), npm_move("other")]) };
+        let retry = retried(&plan, &["vitest at node_modules/vitest is gone, not 1.0.1"]);
+        assert_eq!(packages(&retry), texts(&["npm|other"]));
+        assert_eq!(retry.left_out.iter().map(|entry| (entry.moves.len(), entry.problems.len())).collect::<Vec<(usize, usize)>>(), vec![(1, 1), (1, 1)]);
+        assert_eq!(retry.plan.unwrap().coupled, vec![set]);
+    }
+
+    #[test]
+    fn drops_the_notes_of_what_goes() {
+        let carrier = PlannedMove { carries: Some(vec![carried("brace")]), ..npm_move("carrier") };
+        let notes = texts(&[
+            "g:foo@1.0.0 gets a floor: gradle/libs.versions.toml names it",
+            "brace@5.0.9 is affected by GHSA-r",
+            "carrier@1.0.1 keeps an override: every parent drops @scope/kept@1.0.1",
+            "@scope/kept@1.0.0 is affected by GHSA-k",
+            "@scope/kept@1.0.1 keeps an override: every parent drops carrier@1.0.1",
+            "a gate note",
+        ]);
+        let plan = ChangePlan { notes: notes.clone(), ..plan_with(vec![maven_move("g:foo"), carrier, npm_move("@scope/kept")]) };
+        let retry = retried(&plan, &["g:foo at gradle/libs.versions.toml is gone, not 1.0.1", "carrier at node_modules/carrier is gone, not 1.0.1"]);
+        assert_eq!(packages(&retry), texts(&["npm|@scope/kept"]));
+        assert_eq!(retry.plan.unwrap().notes, notes[3..].to_vec());
+    }
+
+    #[test]
+    fn never_reads_the_vetoes() {
+        let plan = plan_with(vec![npm_move("carrier"), npm_move("other")]);
+        let veto = Veto { version: "1.0.2".to_string(), advisories: texts(&["GHSA-b", "other@1.0.1"]) };
+        let problem = format!("carrier@1.0.1 at package-lock.json: no carrier version ships a bundle without brace{}", veto_note(&[veto]));
+        let retry = retried(&plan, &[&problem]);
+        assert_eq!(packages(&retry), texts(&["npm|other"]));
+        assert_eq!(retry.left_out[0].problems, vec![problem]);
+    }
+
+    #[test]
+    fn blames_the_root_for_what_it_requires() {
+        let plan = ChangePlan {
+            required_npm: vec![required("lib", "child", "shared"), required("lib", "own", "lib's own reason"), required("app", "child", "shared")],
+            notes: texts(&["a gate note", "shared", "lib's own reason"]),
+            ..plan_with(vec![npm_move("lib"), npm_move("app"), npm_move("other")])
+        };
+        let retry = retried(&plan, &["compare: own@2.0.0 adds an advisory"]);
+        assert_eq!(packages(&retry), texts(&["npm|app", "npm|other"]));
+        // A reason that a target still there shares stays.
+        assert_eq!(retry.plan.as_ref().unwrap().notes, texts(&["a gate note", "shared"]));
+        assert_eq!(retry.plan.unwrap().required_npm, vec![required("app", "child", "shared")]);
+    }
+
+    #[test]
+    fn blames_the_carrier_for_what_it_carries() {
+        let carrier = PlannedMove { carries: Some(vec![carried("brace")]), ..npm_move("carrier") };
+        let retry = retried(&plan_with(vec![carrier.clone(), npm_move("other")]), &["brace@5.0.9 still has GHSA-brace, which moving carrier was to fix"]);
+        assert_eq!(packages(&retry), texts(&["npm|other"]));
+        assert_eq!(retry.left_out[0].moves, vec![carrier]);
+    }
+
+    #[test]
+    fn matches_whole_names() {
+        let plan = plan_with(vec![npm_move("@own/lib.plus"), npm_move("@own/lib"), npm_move("lib")]);
+        assert_eq!(packages(&retried(&plan, &["compare: @own/lib.plus@1.0.1 has an identity break"])), texts(&["npm|@own/lib", "npm|lib"]));
+        assert!(retried(&plan, &["the edit changed src/lib.ts"]).plan.is_none());
+        let plan = plan_with(vec![maven_move("g:lib"), npm_move("lib")]);
+        assert_eq!(packages(&retried(&plan, &[":runtimeClasspath declares g:lib nowhere, not 1.0.1"])), texts(&["npm|lib"]));
+        assert_eq!(packages(&retried(&plan, &[":runtimeClasspath no longer resolves g:lib"])), texts(&["npm|lib"]));
+        assert_eq!(packages(&retried(&plan, &["compare: g:lib@1.0.1 has a new advisory"])), texts(&["npm|lib"]));
+    }
+
+    #[test]
+    fn leaves_a_batch_that_it_cannot_reduce() {
+        let older = PlannedMove { from: npm_move("lib").from.package.at("0.9.0"), ..npm_move("lib") };
+        let plan = plan_with(vec![npm_move("lib"), older, npm_move("other")]);
+        assert_eq!(retried(&plan, &[GONE]).left_out[0].moves.len(), 2);
+        let retry = retried(&plan, &[GONE, "compare: induced@2.0.0 has a new advisory"]);
+        assert!(retry.plan.is_none() && retry.left_out.is_empty());
+        assert_eq!(retry.named.iter().map(|entry| entry.moves.len()).collect::<Vec<usize>>(), vec![2, 0]);
+        assert!(retried(&plan_with(vec![npm_move("lib")]), &[GONE]).plan.is_none());
+        assert!(retried(&plan, &[]).plan.is_none());
+        for kind in [PlanKind::Malware, PlanKind::Major] {
+            assert!(retried(&ChangePlan { kind, ..plan.clone() }, &[GONE]).left_out.is_empty());
+        }
+    }
+}

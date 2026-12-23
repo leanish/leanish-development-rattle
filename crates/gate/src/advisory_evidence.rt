@@ -61,7 +61,7 @@ impl Lookup {
     }
 }
 
-#[derive(Clone, Debug, Drop)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct SourceEvidence {
     pub source: EvidenceSource,
     pub lookup: Lookup,
@@ -72,7 +72,7 @@ pub struct SourceEvidence {
     pub records: Vec<Record>,
 }
 
-#[derive(Clone, Debug, Drop)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct GroupEvidence {
     /// As the comparison knew them.
     pub ids: Vec<String>,
@@ -81,7 +81,7 @@ pub struct GroupEvidence {
     pub sources: Vec<SourceEvidence>,
 }
 
-#[derive(Clone, Debug, Drop)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct TargetEvidence {
     pub package: Package,
     pub is_bundled: bool,
@@ -90,7 +90,7 @@ pub struct TargetEvidence {
     pub groups: Vec<GroupEvidence>,
 }
 
-#[derive(Clone, Debug, Drop)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct AdvisoryEvidence {
     /// When the lookups started, as text: a plan that a person edited may have it written otherwise.
     pub collected_at: String,
