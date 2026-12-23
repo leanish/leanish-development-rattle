@@ -9,7 +9,7 @@ pub struct Options {
     pub dot_takes_all: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub enum Step {
     /// Take one character, going forwards, or backwards inside a lookbehind.
     Char { c: char, is_back: bool },
@@ -33,6 +33,7 @@ pub enum Step {
     Matched,
 }
 
+#[derive(Drop)]
 pub struct Program {
     pub steps: Vec<Step>,
     pub classes: Vec<Class>,
@@ -47,7 +48,7 @@ pub struct Program {
 const MAX_STEPS: usize = 20_000;
 
 pub fn compile(parsed: &Parsed, options: Options) -> Result<Program, String> {
-    let group_slots = (parsed.groups + 1) * 2;
+    let group_slots = first_slot(parsed.groups.saturating_add(1));
     let mut compiler = Compiler {
         steps: Vec::new(),
         classes: Vec::new(),
@@ -67,6 +68,7 @@ pub fn compile(parsed: &Parsed, options: Options) -> Result<Program, String> {
     })
 }
 
+#[derive(Drop)]
 struct Compiler {
     steps: Vec<Step>,
     classes: Vec<Class>,
@@ -98,7 +100,9 @@ impl Compiler {
             Node::Choice(options) => self.choice(options, is_back)?,
             Node::Group { number, inner } => {
                 // Backwards, the end of what the group takes comes first.
-                let (first, last) = if is_back { (number * 2 + 1, number * 2) } else { (number * 2, number * 2 + 1) };
+                let start = first_slot(*number);
+                let end = start.saturating_add(1);
+                let (first, last) = if is_back { (end, start) } else { (start, end) };
                 self.steps.push(Step::Save(first));
                 self.node(inner, is_back)?;
                 self.steps.push(Step::Save(last));
@@ -108,7 +112,8 @@ impl Compiler {
                 self.steps.push(Step::Look { is_negated: *is_negated, after: 0 });
                 self.node(inner, *is_behind)?;
                 self.steps.push(Step::Matched);
-                self.steps[look] = Step::Look { is_negated: *is_negated, after: self.steps.len() };
+                let after = self.steps.len();
+                self.set(look, Step::Look { is_negated: *is_negated, after });
             }
             Node::Repeat { inner, min, max, is_lazy } => self.repeat(inner, *min, *max, *is_lazy, is_back)?,
         }
@@ -130,20 +135,22 @@ impl Compiler {
 
     fn choice(&mut self, options: &Vec<Node>, is_back: bool) -> Result<(), String> {
         let mut jumps = Vec::new();
-        for (i, option) in options.iter().enumerate() {
-            if i + 1 == options.len() {
-                self.node(option, is_back)?;
-                break;
-            }
+        let Some((last, others)) = options.split_last() else {
+            return Ok(());
+        };
+        for option in others {
             let split = self.steps.len();
             self.steps.push(Step::Jump(0));
             self.node(option, is_back)?;
             jumps.push(self.steps.len());
             self.steps.push(Step::Jump(0));
-            self.steps[split] = Step::Split { first: split + 1, second: self.steps.len() };
+            let second = self.steps.len();
+            self.set(split, Step::Split { first: split.saturating_add(1), second });
         }
+        self.node(last, is_back)?;
+        let end = self.steps.len();
         for jump in jumps {
-            self.steps[jump] = Step::Jump(self.steps.len());
+            self.set(jump, Step::Jump(end));
         }
         Ok(())
     }
@@ -158,7 +165,8 @@ impl Compiler {
                 self.steps.push(Step::Jump(0));
                 self.checked_iteration(inner, is_back)?;
                 self.steps.push(Step::Jump(split));
-                self.steps[split] = split_step(split + 1, self.steps.len(), is_lazy);
+                let past = self.steps.len();
+                self.set(split, split_step(split, past, is_lazy));
             }
             Some(max) => {
                 let mut splits = Vec::new();
@@ -167,8 +175,9 @@ impl Compiler {
                     self.steps.push(Step::Jump(0));
                     self.checked_iteration(inner, is_back)?;
                 }
+                let past = self.steps.len();
                 for split in splits {
-                    self.steps[split] = split_step(split + 1, self.steps.len(), is_lazy);
+                    self.set(split, split_step(split, past, is_lazy));
                 }
             }
         }
@@ -181,7 +190,7 @@ impl Compiler {
             return self.iteration(inner, is_back);
         }
         let slot = self.slots;
-        self.slots += 1;
+        self.slots = self.slots.saturating_add(1);
         self.steps.push(Step::Save(slot));
         self.iteration(inner, is_back)?;
         self.steps.push(Step::Advanced(slot));
@@ -190,13 +199,25 @@ impl Compiler {
 
     fn iteration(&mut self, inner: &Node, is_back: bool) -> Result<(), String> {
         if let Some((lowest, highest)) = groups_in(inner) {
-            self.steps.push(Step::Forget { from: lowest * 2, to: highest * 2 + 2 });
+            self.steps.push(Step::Forget { from: first_slot(lowest), to: first_slot(highest.saturating_add(1)) });
         }
         self.node(inner, is_back)
     }
+
+    /// Replaces a step that was written before knowing where it leads.
+    fn set(&mut self, place: usize, step: Step) {
+        *self.steps.get_mut(place).expect("the step was written") = step;
+    }
 }
 
-fn split_step(into: usize, past: usize, is_lazy: bool) -> Step {
+/// Where a group's two slots start.
+fn first_slot(group: usize) -> usize {
+    group.saturating_mul(2)
+}
+
+/// The step at `split`, which goes into the iteration right after it or past it.
+fn split_step(split: usize, past: usize, is_lazy: bool) -> Step {
+    let into = split.saturating_add(1);
     if is_lazy { Step::Split { first: past, second: into } } else { Step::Split { first: into, second: past } }
 }
 

@@ -1,13 +1,17 @@
 //! Runs a compiled pattern. What's left to try is kept in a list and not on the stack, so long
 //! text can't overflow it.
 
+use std::marker::Unconditional;
+
 use crate::compile::{folded, Program, Step};
 use crate::parse::{is_word, Class};
+use crate::part;
 
 /// Backtracking can take exponential time on text made for it. No pattern here comes near this
 /// on real input, and a wrong "it doesn't match" would be worse than stopping.
 const MAX_STEPS_PER_START: usize = 200_000_000;
 
+#[derive(Drop)]
 enum Undo {
     /// Go on from here instead.
     Try { step: usize, at: usize },
@@ -15,6 +19,7 @@ enum Undo {
     Restore { slot: usize, value: Option<usize> },
 }
 
+#[derive(Drop)]
 struct Machine<'p, 't> {
     program: &'p Program,
     text: &'t str,
@@ -36,11 +41,8 @@ pub fn match_at(program: &Program, text: &str, start: usize) -> Option<Vec<Optio
         return None;
     }
     let mut groups = Vec::new();
-    for slot in (0..program.group_slots).step_by(2) {
-        groups.push(match (machine.slots[slot], machine.slots[slot + 1]) {
-            (Some(from), Some(to)) => Some((from, to)),
-            _ => None,
-        });
+    for group in 0..program.group_slots / 2 {
+        groups.push(machine.group(group));
     }
     Some(groups)
 }
@@ -52,12 +54,13 @@ impl<'p, 't> Machine<'p, 't> {
         let mut step = step;
         let mut at = at;
         loop {
-            if self.steps_left == 0 {
-                panic!("a pattern took too many steps on a text of {} bytes", self.text.len());
-            }
-            self.steps_left -= 1;
+            self.steps_left = match self.steps_left.checked_sub(1) {
+                Some(left) => left,
+                None => panic!("a pattern took too many steps on a text of {} bytes", self.text.len()),
+            };
             let program = self.program;
-            let next = match &program.steps[step] {
+            let after = step.saturating_add(1);
+            let next = match program.steps.get(step).expect("the last step is always `Matched`") {
                 Step::Matched => return true,
                 Step::Jump(target) => Some((*target, at)),
                 Step::Split { first, second } => {
@@ -66,33 +69,33 @@ impl<'p, 't> Machine<'p, 't> {
                 }
                 Step::Save(slot) => {
                     self.set(*slot, Some(at));
-                    Some((step + 1, at))
+                    Some((after, at))
                 }
                 Step::Forget { from, to } => {
                     for slot in *from..*to {
                         self.set(slot, None);
                     }
-                    Some((step + 1, at))
+                    Some((after, at))
                 }
-                Step::Advanced(slot) => if self.slots[*slot] == Some(at) { None } else { Some((step + 1, at)) },
-                Step::Start => if self.is_start(at) { Some((step + 1, at)) } else { None },
-                Step::End => if self.is_end(at) { Some((step + 1, at)) } else { None },
-                Step::WordEdge { is_negated } => if self.is_word_edge(at) != *is_negated { Some((step + 1, at)) } else { None },
-                Step::Look { is_negated, after } => if self.look(step + 1, at, *is_negated) { Some((*after, at)) } else { None },
+                Step::Advanced(slot) => if self.slot(*slot) == Some(at) { None } else { Some((after, at)) },
+                Step::Start => if self.is_start(at) { Some((after, at)) } else { None },
+                Step::End => if self.is_end(at) { Some((after, at)) } else { None },
+                Step::WordEdge { is_negated } => if self.is_word_edge(at) != *is_negated { Some((after, at)) } else { None },
+                Step::Look { is_negated, after: past } => if self.look(after, at, *is_negated) { Some((*past, at)) } else { None },
                 Step::Char { c, is_back } => {
                     let wanted = *c;
                     self.take(at, *is_back, |found, ignores_case| if ignores_case { folded(found) == wanted } else { found == wanted })
-                        .map(|to| (step + 1, to))
+                        .map(|to| (after, to))
                 }
                 Step::Dot { is_back } => {
                     let takes_all = program.options.dot_takes_all;
-                    self.take(at, *is_back, |found, _| takes_all || !is_line_end(found)).map(|to| (step + 1, to))
+                    self.take(at, *is_back, |found, _| takes_all || !is_line_end(found)).map(|to| (after, to))
                 }
                 Step::Class { index, is_back } => {
-                    let class = &program.classes[*index];
-                    self.take(at, *is_back, |found, ignores_case| includes(class, found, ignores_case)).map(|to| (step + 1, to))
+                    let class = program.classes.get(*index).expect("each class has its step");
+                    self.take(at, *is_back, |found, ignores_case| includes(class, found, ignores_case)).map(|to| (after, to))
                 }
-                Step::BackReference { group, is_back } => self.repeat_group(*group, at, *is_back).map(|to| (step + 1, to)),
+                Step::BackReference { group, is_back } => self.repeat_group(*group, at, *is_back).map(|to| (after, to)),
             };
             match next.or_else(|| self.back_up(base)) {
                 Some((next_step, next_at)) => {
@@ -109,7 +112,7 @@ impl<'p, 't> Machine<'p, 't> {
         while self.undo.len() > base {
             match self.undo.pop() {
                 Some(Undo::Try { step, at }) => return Some((step, at)),
-                Some(Undo::Restore { slot, value }) => self.slots[slot] = value,
+                Some(Undo::Restore { slot, value }) => self.put(slot, value),
                 None => return None,
             }
         }
@@ -117,10 +120,25 @@ impl<'p, 't> Machine<'p, 't> {
     }
 
     fn set(&mut self, slot: usize, value: Option<usize>) {
-        if self.slots[slot] != value {
-            self.undo.push(Undo::Restore { slot, value: self.slots[slot] });
-            self.slots[slot] = value;
+        let before = self.slot(slot);
+        if before != value {
+            self.undo.push(Undo::Restore { slot, value: before });
+            self.put(slot, value);
         }
+    }
+
+    fn slot(&self, slot: usize) -> Option<usize> {
+        *self.slots.get(slot).expect("the program counted its slots")
+    }
+
+    fn put(&mut self, slot: usize, value: Option<usize>) {
+        *self.slots.get_mut(slot).expect("the program counted its slots") = value;
+    }
+
+    /// Where a group's text starts and ends, if it took any.
+    fn group(&self, group: usize) -> Option<(usize, usize)> {
+        let first = group.saturating_mul(2);
+        Some((self.slot(first)?, self.slot(first.saturating_add(1))?))
     }
 
     /// Whether a lookaround holds. What its groups took is kept only if it matched and should.
@@ -135,26 +153,30 @@ impl<'p, 't> Machine<'p, 't> {
             return false;
         }
         // JavaScript doesn't go back into a lookaround that matched, so only its slots matter.
-        let kept: Vec<Undo> = self.undo.drain(base..).filter(|undo| matches!(undo, Undo::Restore { .. })).collect();
-        self.undo.extend(kept);
+        let inside = self.undo.split_off(base.min(self.undo.len()));
+        for undo in inside {
+            if matches!(undo, Undo::Restore { .. }) {
+                self.undo.push(undo);
+            }
+        }
         true
     }
 
     /// The position past one character that `fits`.
-    fn take<F: Fn(char, bool) -> bool>(&self, at: usize, is_back: bool, fits: F) -> Option<usize> {
+    fn take<F: Fn(char, bool) -> bool + Drop + Unconditional>(&self, at: usize, is_back: bool, fits: F) -> Option<usize> {
         let found = if is_back { self.before(at)? } else { self.after(at)? };
         if !fits(found, self.program.options.ignores_case) {
             return None;
         }
-        Some(if is_back { at - found.len_utf8() } else { at + found.len_utf8() })
+        Some(if is_back { at.saturating_sub(found.len_utf8()) } else { at.saturating_add(found.len_utf8()) })
     }
 
     fn after(&self, at: usize) -> Option<char> {
-        self.text[at..].chars().next()
+        part(self.text, at, self.text.len()).chars().next()
     }
 
     fn before(&self, at: usize) -> Option<char> {
-        self.text[..at].chars().next_back()
+        part(self.text, 0, at).chars().next_back()
     }
 
     fn is_start(&self, at: usize) -> bool {
@@ -171,14 +193,15 @@ impl<'p, 't> Machine<'p, 't> {
 
     /// The position past another copy of what a group took; a group that took nothing always fits.
     fn repeat_group(&self, group: usize, at: usize, is_back: bool) -> Option<usize> {
-        let (from, to) = match (self.slots[group * 2], self.slots[group * 2 + 1]) {
-            (Some(from), Some(to)) => (from, to),
-            _ => return Some(at),
+        let Some((from, to)) = self.group(group) else {
+            return Some(at);
         };
-        let wanted: Vec<char> = self.text[from..to].chars().collect();
+        let mut wanted: Vec<char> = part(self.text, from, to).chars().collect();
+        if is_back {
+            wanted.reverse();
+        }
         let mut position = at;
-        for i in 0..wanted.len() {
-            let c = if is_back { wanted[wanted.len() - 1 - i] } else { wanted[i] };
+        for c in wanted {
             position = self.take(position, is_back, |found, ignores_case| {
                 if ignores_case { folded(found) == folded(c) } else { found == c }
             })?;

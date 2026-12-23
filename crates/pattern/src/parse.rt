@@ -1,13 +1,13 @@
 //! A pattern's text as a tree.
 
 /// A set of characters, as ranges that include both ends.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Drop)]
 pub struct Class {
     pub ranges: Vec<(u32, u32)>,
     pub is_negated: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub enum Node {
     Empty,
     Char(char),
@@ -25,6 +25,7 @@ pub enum Node {
     Repeat { inner: Box<Node>, min: usize, max: Option<usize>, is_lazy: bool },
 }
 
+#[derive(Drop)]
 pub struct Parsed {
     pub root: Node,
     /// How many groups there are, not counting the whole match.
@@ -99,6 +100,7 @@ fn highest_reference(node: &Node) -> usize {
     }
 }
 
+#[derive(Drop)]
 struct Parser {
     chars: Vec<char>,
     at: usize,
@@ -113,16 +115,25 @@ impl Parser {
 
     fn next(&mut self) -> Option<char> {
         let c = self.peek()?;
-        self.at += 1;
+        self.skip(1);
         Some(c)
+    }
+
+    fn skip(&mut self, count: usize) {
+        self.at = self.at.saturating_add(count);
+    }
+
+    /// What's still to be read.
+    fn rest(&self) -> &[char] {
+        self.chars.get(self.at..).unwrap_or(&[])
     }
 
     fn takes(&mut self, text: &str) -> bool {
         let wanted: Vec<char> = text.chars().collect();
-        if !self.chars[self.at..].starts_with(&wanted) {
+        if !self.rest().starts_with(&wanted) {
             return false;
         }
-        self.at += wanted.len();
+        self.skip(wanted.len());
         true
     }
 
@@ -183,7 +194,7 @@ impl Parser {
         }
         if self.takes("?<") {
             while self.peek().is_some_and(|c| c != '>') {
-                self.at += 1;
+                self.skip(1);
             }
             if !self.takes(">") {
                 return Err("a group's name that doesn't end".to_string());
@@ -191,7 +202,7 @@ impl Parser {
         } else if self.peek() == Some('?') {
             return Err("a kind of group it doesn't know".to_string());
         }
-        self.groups += 1;
+        self.groups = self.groups.saturating_add(1);
         let number = self.groups;
         let inner = Box::new(self.choice()?);
         self.close()?;
@@ -247,11 +258,8 @@ impl Parser {
     }
 
     fn count(&mut self) -> Option<usize> {
-        let start = self.at;
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            self.at += 1;
-        }
-        let digits: String = self.chars[start..self.at].iter().collect();
+        let digits: String = self.rest().iter().take_while(|c| c.is_ascii_digit()).collect();
+        self.skip(digits.len());
         digits.parse::<usize>().ok()
     }
 
@@ -264,7 +272,7 @@ impl Parser {
             'b' => return Ok(Node::WordEdge { is_negated: false }),
             'B' => return Ok(Node::WordEdge { is_negated: true }),
             '1'..='9' => {
-                self.at -= 1;
+                self.at = self.at.saturating_sub(1);
                 return match self.count() {
                     Some(number) => Ok(Node::BackReference(number)),
                     None => Err("a reference that isn't a number".to_string()),
@@ -283,8 +291,8 @@ impl Parser {
         if !self.takes("<") {
             return Err("\\k with no name".to_string());
         }
-        let name: String = self.chars[self.at..].iter().take_while(|c| **c != '>').collect();
-        self.at += name.chars().count();
+        let name: String = self.rest().iter().take_while(|c| **c != '>').collect();
+        self.skip(name.chars().count());
         if !self.takes(">") {
             return Err("\\k with a name that doesn't end".to_string());
         }
@@ -314,7 +322,7 @@ impl Parser {
         let mut code = 0u32;
         for _ in 0..digits {
             match self.next().and_then(|c| c.to_digit(16)) {
-                Some(digit) => code = code * 16 + digit,
+                Some(digit) => code = code.wrapping_mul(16) | digit,
                 None => return Err("a character's code that isn't hexadecimal".to_string()),
             }
         }
@@ -337,12 +345,12 @@ impl Parser {
                 }
                 Member::One(c) => c as u32,
             };
-            let is_range = self.peek() == Some('-') && self.chars.get(self.at + 1).is_some_and(|c| *c != ']');
+            let is_range = self.peek() == Some('-') && self.rest().get(1).is_some_and(|c| *c != ']');
             if !is_range {
                 ranges.push((start, start));
                 continue;
             }
-            self.at += 1;
+            self.skip(1);
             let after_dash = self.next().ok_or("a [ with no ]".to_string())?;
             match self.class_member(after_dash)? {
                 // As in `[\w-\s]`, where the dash stands for itself.
@@ -376,6 +384,7 @@ impl Parser {
     }
 }
 
+#[derive(Drop)]
 enum Member {
     One(char),
     Set(Vec<(u32, u32)>),
@@ -403,7 +412,7 @@ fn positive(class: &Class) -> Vec<(u32, u32)> {
         if *start > next {
             out.push((next, *start - 1));
         }
-        next = *end + 1;
+        next = end.saturating_add(1);
     }
     if next <= MAX_CODE {
         out.push((next, MAX_CODE));
