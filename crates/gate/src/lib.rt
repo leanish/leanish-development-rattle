@@ -22,6 +22,7 @@ pub mod exceptions;
 mod fake;
 pub mod findings;
 pub mod floors;
+pub mod gate;
 pub mod git;
 pub mod github;
 pub mod gradle;

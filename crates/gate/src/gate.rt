@@ -1,0 +1,357 @@
+//! The gate's two runs:
+//!
+//! - `compare`, for a pull request: the inventories of base and head, one advisory snapshot for both, and the checks on
+//!   what head adds or changes; and
+//! - `scan`, for the default branch: every finding in one tree fails unless it's excepted, or only the package's own
+//!   repository reports it, which warns.
+//!
+//! The configuration and the exceptions are the head's: they're part of what would land. The Gradle inventories come in
+//! as data, from whoever ran the builds; actions are read from the workflows and resolved with GitHub.
+
+use data::failure::{fail, Outcome};
+use data::order::sorted;
+use data::ordered::{distinct, Ordered};
+use platform::machine::Machine;
+
+use crate::actions_changes::{self, ActionsCatalog, Resolutions};
+use crate::actions_github::ActionsGitHub;
+use crate::catalogs::{MavenCatalog, NpmCatalog};
+use crate::changes::ChangedVersion;
+use crate::config::Config;
+use crate::cooldown::Cooldown;
+use crate::exceptions::Exceptions;
+use crate::findings::{self, findings_of, Finding, Located};
+use crate::floors::{self, Floor, FLOORS_PATH};
+use crate::github::GitHub;
+use crate::gradle::{resolution_problems, GradleInventory};
+use crate::inventory::{self, sources_of, Inventory, MissingLockfile, Shadowed, TreeSources};
+use crate::maven_changes::{self, MavenDates};
+use crate::npm_bundles::BundleReader;
+use crate::npm_changes::{self, NpmContext};
+use crate::npm_lock::source_problems;
+use crate::npm_registry::NpmRegistry;
+use crate::osv_scanner::scanner_version;
+use crate::package::PackageVersion;
+use crate::policy;
+use crate::shape::parsed;
+use crate::snapshot::Snapshot;
+use crate::source_repos::Sources;
+use crate::take_snapshot::{self, AdvisorySources};
+use crate::tree::Tree;
+use crate::young_fixes::Catalogs;
+use crate::young_versions::{self, YoungVersionInputs};
+
+pub const CONFIG_PATH: &str = ".github/supply-chain.json";
+pub const EXCEPTIONS_PATH: &str = ".github/supply-chain-exceptions.json";
+
+/// What a run works with. The reader is one for the whole run, so its budget of downloads is too.
+#[derive(Clone, Copy)]
+pub struct GateEnvironment<'a> {
+    pub machine: &'a dyn Machine,
+    /// OSV-Scanner's program.
+    pub scanner: &'a str,
+    pub github_token: Option<&'a str>,
+    pub bundles: &'a BundleReader<'a>,
+}
+
+impl<'a> GateEnvironment<'a> {
+    pub fn github(&self) -> GitHub<'a> {
+        GitHub { machine: self.machine, token: self.github_token.map(|token| token.to_string()) }
+    }
+
+    pub fn advisory_sources(&self, config: &'a Config, github: &'a GitHub<'a>, actions: &'a ActionsGitHub<'a>) -> AdvisorySources<'a> {
+        AdvisorySources {
+            machine: self.machine,
+            scanner: self.scanner,
+            repositories: Sources { machine: self.machine, overrides: &config.repositories, maven_repositories: &config.maven_repositories },
+            github,
+            actions,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct Settings {
+    pub config: Config,
+    pub config_text: Option<String>,
+    pub exceptions: Exceptions,
+    pub floors: Vec<Floor>,
+}
+
+impl Settings {
+    pub fn read(tree: &dyn Tree) -> Outcome<Settings> {
+        let config_text = tree.read(CONFIG_PATH)?;
+        let exceptions = tree.read(EXCEPTIONS_PATH)?;
+        let floors = tree.read(FLOORS_PATH)?;
+        Ok(Settings {
+            config: config_in(config_text.as_deref())?,
+            config_text,
+            exceptions: match exceptions {
+                Some(text) => Exceptions::read(&parsed(&text, EXCEPTIONS_PATH)?)?,
+                None => Exceptions::default(),
+            },
+            floors: match floors {
+                Some(text) => floors::read(&parsed(&text, FLOORS_PATH)?)?,
+                None => Vec::new(),
+            },
+        })
+    }
+}
+
+fn config_in(text: Option<&str>) -> Outcome<Config> {
+    match text {
+        Some(text) => Config::read(&parsed(text, CONFIG_PATH)?),
+        None => Ok(Config::default_one()),
+    }
+}
+
+/// What base has, by its own settings, and the lockfiles that either side lists.
+pub fn base_sources(base: &dyn Tree, head: &TreeSources) -> Outcome<TreeSources> {
+    let own = lenient_sources(base)?;
+    let lockfiles = distinct(head.lockfiles.iter().cloned().chain(own.lockfiles).collect());
+    Ok(TreeSources { lockfiles, gradle_builds: own.gradle_builds })
+}
+
+/// What a baseline has, or a tree that only its Gradle builds matter of. Settings that can't be read count as the
+/// default ones, so a pull request that fixes them isn't blocked by them.
+pub fn lenient_sources(tree: &dyn Tree) -> Outcome<TreeSources> {
+    let config = Settings::read(tree).map_or_else(|_| Config::default_one(), |settings| settings.config);
+    sources_of(tree, &config, Shadowed::Allowed)
+}
+
+/// The inventories that running each side's builds gave.
+#[derive(Clone, Copy, Default)]
+pub struct GradleInputs<'a> {
+    pub base: Option<&'a GradleInventory>,
+    pub head: Option<&'a GradleInventory>,
+}
+
+/// What a run found.
+#[derive(Drop)]
+pub struct GateOutcome {
+    pub failures: Vec<String>,
+    pub warnings: Vec<String>,
+    pub notes: Vec<String>,
+    pub gaps: Vec<String>,
+    pub scanner_version: String,
+    pub config_text: Option<String>,
+}
+
+#[derive(Drop)]
+pub struct CompareOutcome {
+    pub outcome: GateOutcome,
+    /// All of head's findings, the inherited and the excepted ones too.
+    pub head_findings: Vec<Finding>,
+    pub cooldown: Cooldown,
+    /// What judged the comparison.
+    pub snapshot: Snapshot,
+}
+
+fn checkable(tree: &dyn Tree, inventory: Inventory) -> Outcome<Inventory> {
+    if inventory.is_empty() {
+        return fail(format!("{} has no lockfile, Gradle build or workflow for the gate to check", tree.id()));
+    }
+    Ok(inventory)
+}
+
+fn located_in(inventory: &Inventory, resolutions: &Resolutions) -> Vec<Located> {
+    let mut located = inventory.located();
+    located.extend(actions_changes::located(&inventory.actions, resolutions));
+    located
+}
+
+#[unconfined]
+pub fn compare(base: &dyn Tree, head: &dyn Tree, environment: &GateEnvironment, gradle: &GradleInputs) -> Outcome<CompareOutcome> {
+    let machine = environment.machine;
+    let scanner_version = scanner_version(machine, environment.scanner)?;
+    let Settings { config, config_text, exceptions, floors } = Settings::read(head)?;
+    let config = &config;
+    let sources = sources_of(head, config, Shadowed::Refused)?;
+    let head_inventory = checkable(head, inventory::read(head, &sources, MissingLockfile::Failure, gradle.head)?)?;
+    let base_inventory = inventory::read(base, &base_sources(base, &sources)?, MissingLockfile::Empty, gradle.base)?;
+    let github = environment.github();
+    let actions = ActionsGitHub::new(environment.github());
+    let resolutions = Resolutions::of(&[&base_inventory.actions, &head_inventory.actions], &actions)?;
+    let (base_located, head_located) = (located_in(&base_inventory, &resolutions), located_in(&head_inventory, &resolutions));
+    let now = machine.now();
+
+    // What head adds or changes comes before the snapshot, which also covers what a young version could have been.
+    let registry = NpmRegistry::new(machine);
+    let dates = MavenDates::new(machine, &config.maven_repositories);
+    let mut problems = bundle_failures(&head_inventory);
+    problems.extend(resolution_failures(&base_inventory, config).into_iter().map(|problem| format!("base: {}", problem)));
+    problems.extend(resolution_failures(&head_inventory, config));
+    let mut changes = Vec::new();
+    let mut trusted_roots = Vec::new();
+    let context = NpmContext { registry: &registry, exceptions: &exceptions, config, now };
+    for lockfile in &head_inventory.npm {
+        let before = base_inventory.npm.iter().find(|own| own.path == lockfile.path).map_or(&[][..], |own| own.packages.as_slice());
+        let npm = npm_changes::between(before, &lockfile.packages, &context)?;
+        problems.extend(npm.problems.iter().map(|problem| prefixed(&head_inventory, &lockfile.path, problem)));
+        changes.extend(npm.changes);
+        trusted_roots.extend(npm.trusted);
+    }
+    let maven = maven_changes::between(&base_located, &head_located, config, &dates)?;
+    problems.extend(maven.problems);
+    changes.extend(maven.changes);
+    let used = actions_changes::between(&base_inventory.actions, &head_inventory.actions, &resolutions, &actions, config)?;
+    problems.extend(used.problems);
+    changes.extend(used.changes);
+
+    let packages: Vec<PackageVersion> = base_located.iter().chain(&head_located).map(|located| located.version.clone()).collect();
+    let young = young_versions::review(&YoungVersionInputs {
+        base,
+        head,
+        base_inventory: &base_inventory,
+        head_inventory: &head_inventory,
+        packages: &packages,
+        changes: &merged(changes),
+        trusted_roots: &trusted_roots,
+        config,
+        exceptions: &exceptions,
+        now,
+        catalogs: Catalogs {
+            npm: &NpmCatalog { registry: &registry },
+            maven: &MavenCatalog { machine, repositories: &config.maven_repositories, dates: &dates },
+            actions: &ActionsCatalog { github: &actions },
+        },
+        registry: &registry,
+        reader: environment.bundles,
+        scanner: &environment.advisory_sources(config, &github, &actions),
+    })?;
+    let snapshot = young.snapshot;
+    problems.extend(young.problems);
+    let head_findings = findings_of(&head_located, &snapshot)?;
+    let comparison = findings::compare(&findings_of(&base_located, &snapshot)?, &head_findings);
+    let verdict = policy::of_comparison(&comparison, &exceptions, &snapshot, &now.day());
+    let floors = floors::check(&floors, &head_inventory, head)?;
+    let mut notes = verdict.notes;
+    notes.extend(snapshot.notes.iter().cloned());
+    notes.extend(floors.notes);
+    notes.extend(young.notes);
+    notes.extend(policy_note(base, config, config_text.is_some()));
+    let outcome = GateOutcome {
+        failures: verdict.failures.into_iter().chain(problems).chain(floors.failures).collect(),
+        warnings: verdict.warnings,
+        notes: distinct(notes),
+        gaps: snapshot.gaps.iter().cloned().chain(used.gaps).collect(),
+        scanner_version,
+        config_text,
+    };
+    Ok(CompareOutcome { outcome, head_findings, cooldown: Cooldown { release_age_days: config.release_age_days, held: young.held }, snapshot })
+}
+
+/// Each version once, with all that it replaces in any lockfile.
+fn merged(changes: Vec<ChangedVersion>) -> Vec<ChangedVersion> {
+    let mut by_version: Ordered<ChangedVersion> = Ordered::new();
+    for change in changes {
+        let known = by_version.get_or_add(&change.version.key(), || ChangedVersion { replaced: Vec::new(), ..change.clone() });
+        for replaced in change.replaced {
+            if !known.replaced.contains(&replaced) {
+                known.replaced.push(replaced);
+            }
+        }
+    }
+    by_version.into_values()
+}
+
+/// A note when the pull request changes the policy that judges it. The base's is read for nothing else.
+fn policy_note(base: &dyn Tree, config: &Config, has_config: bool) -> Option<String> {
+    let before = base.read(CONFIG_PATH).and_then(|text| Ok((config_in(text.as_deref())?, text.is_some())));
+    let Ok((before, had_config)) = before else {
+        return Some("The comparison couldn't tell whether the release-age, trust or source policy changed because base's .github/supply-chain.json couldn't be read or parsed; head's policy applies.".to_string());
+    };
+    let is_same = before.release_age_days == config.release_age_days
+        && trust_in(&before) == trust_in(config)
+        // The first Maven repository with the POM counts, so their order does. npm's registries are a set.
+        && before.maven_repositories == config.maven_repositories
+        && as_set(&before.registries) == as_set(&config.registries);
+    if is_same && (has_config || !had_config) {
+        return None;
+    }
+    Some("This PR changes the release-age, trust or source policy in .github/supply-chain.json; head's policy applies to this comparison.".to_string())
+}
+
+fn trust_in(config: &Config) -> [Vec<String>; 4] {
+    let trusted = &config.trusted;
+    let owners: Vec<String> = trusted.action_owners.iter().map(|owner| owner.to_lowercase()).collect();
+    [as_set(&trusted.npm_scopes), as_set(&trusted.maven_groups), as_set(&trusted.plugin_id_prefixes), as_set(&owners)]
+}
+
+fn as_set(texts: &[String]) -> Vec<String> {
+    sorted(distinct(texts.to_vec()))
+}
+
+/// What a scan reads before it judges: a tree's settings and inventory, and a snapshot of every version in it.
+#[derive(Drop)]
+pub struct ScanState<'a> {
+    pub settings: Settings,
+    pub inventory: Inventory,
+    pub resolutions: Resolutions,
+    pub packages: Vec<Located>,
+    pub actions: ActionsGitHub<'a>,
+    pub snapshot: Snapshot,
+    pub scanner_version: String,
+}
+
+#[unconfined]
+pub fn scan_state<'a>(head: &dyn Tree, environment: &GateEnvironment<'a>, gradle: Option<&GradleInventory>) -> Outcome<ScanState<'a>> {
+    let scanner_version = scanner_version(environment.machine, environment.scanner)?;
+    let settings = Settings::read(head)?;
+    let sources = sources_of(head, &settings.config, Shadowed::Refused)?;
+    let inventory = checkable(head, inventory::read(head, &sources, MissingLockfile::Failure, gradle)?)?;
+    let actions = ActionsGitHub::new(environment.github());
+    let resolutions = Resolutions::of(&[&inventory.actions], &actions)?;
+    let packages = located_in(&inventory, &resolutions);
+    let versions: Vec<PackageVersion> = packages.iter().map(|located| located.version.clone()).collect();
+    let snapshot = take_snapshot::take(&versions, &[], &environment.advisory_sources(&settings.config, &environment.github(), &actions))?;
+    Ok(ScanState { settings, inventory, resolutions, packages, actions, snapshot, scanner_version })
+}
+
+#[unconfined]
+pub fn scan(head: &dyn Tree, environment: &GateEnvironment, gradle: Option<&GradleInventory>) -> Outcome<GateOutcome> {
+    let state = scan_state(head, environment, gradle)?;
+    let (settings, inventory, snapshot) = (&state.settings, &state.inventory, &state.snapshot);
+    let today = environment.machine.now().day();
+    let verdict = policy::of_scan(&findings_of(&state.packages, snapshot)?, &settings.exceptions, snapshot, &today);
+    let floors = floors::check(&settings.floors, inventory, head)?;
+    let mut failures = verdict.failures;
+    failures.extend(bundle_failures(inventory));
+    for lockfile in &inventory.npm {
+        failures.extend(source_problems(&lockfile.packages, &settings.config.registries).iter().map(|problem| prefixed(inventory, &lockfile.path, problem)));
+    }
+    failures.extend(resolution_failures(inventory, &settings.config));
+    failures.extend(floors.failures);
+    Ok(GateOutcome {
+        failures,
+        warnings: verdict.warnings,
+        notes: verdict.notes.into_iter().chain(snapshot.notes.iter().cloned()).chain(floors.notes).collect(),
+        gaps: snapshot.gaps.iter().cloned().chain(actions_changes::gaps(&inventory.actions, &state.resolutions)).collect(),
+        scanner_version: state.scanner_version.clone(),
+        config_text: settings.config_text.clone(),
+    })
+}
+
+/// What makes an inventory incomplete: bundles that a lockfile doesn't record, and configurations that didn't resolve.
+pub fn inventory_problems(inventory: &Inventory, config: &Config) -> Vec<String> {
+    let mut problems = bundle_failures(inventory);
+    problems.extend(resolution_failures(inventory, config));
+    problems
+}
+
+fn bundle_failures(inventory: &Inventory) -> Vec<String> {
+    let mut failures = Vec::new();
+    for lockfile in &inventory.npm {
+        failures.extend(lockfile.bundle_problems.iter().map(|problem| prefixed(inventory, &lockfile.path, problem)));
+    }
+    failures
+}
+
+fn resolution_failures(inventory: &Inventory, config: &Config) -> Vec<String> {
+    inventory.gradle.as_ref().map_or(Vec::new(), |gradle| resolution_problems(gradle, &config.ignored_configurations))
+}
+
+/// Names the lockfile when there are several.
+fn prefixed(inventory: &Inventory, lockfile: &str, problem: &str) -> String {
+    if inventory.npm.len() > 1 { format!("{}: {}", lockfile, problem) } else { problem.to_string() }
+}

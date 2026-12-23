@@ -21,7 +21,7 @@ use crate::github::GitHub;
 use crate::osv_scanner::{self, OsvRecord};
 use crate::package::{distinct_versions, PackageVersion};
 use crate::repository_advisories::{self, RepositoryAdvisory};
-use crate::snapshot::{alias_groups, is_malware, Advisory, Aliases, Gathered, Snapshot, Source};
+use crate::snapshot::{alias_groups, is_malware, Advisory, Aliases, Gathered, Scanner, Snapshot, Source};
 use crate::source_repos::Sources;
 
 const AT_ONCE: usize = 8;
@@ -36,6 +36,13 @@ pub struct AdvisorySources<'a> {
     pub repositories: Sources<'a>,
     pub github: &'a GitHub<'a>,
     pub actions: &'a ActionsGitHub<'a>,
+}
+
+impl Scanner for AdvisorySources<'_> {
+    #[unconfined]
+    fn scan(&self, versions: &[PackageVersion], candidates: &[PackageVersion]) -> Outcome<Snapshot> {
+        take(versions, candidates, self)
+    }
 }
 
 /// `candidates` for a fix join the scan. Their repository is that of another version of the package in

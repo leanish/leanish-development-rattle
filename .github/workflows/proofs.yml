@@ -86,4 +86,5 @@ jobs:
           CRATE: ${{ matrix.crate }}
         run: |
           bazel build --disk_cache="$HOME/bazel-disk" "//crates/$CRATE"
-          bazel test --disk_cache="$HOME/bazel-disk" "//crates/$CRATE/..."
+          # Bazel ends with 4 when there are no tests, which is so for a crate that has none.
+          bazel test --disk_cache="$HOME/bazel-disk" "//crates/$CRATE/..." || [ $? -eq 4 ]
