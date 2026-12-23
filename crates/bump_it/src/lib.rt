@@ -18,6 +18,7 @@ pub mod override_raises;
 pub mod peers;
 pub mod plan;
 pub mod rehoists;
+pub mod tool;
 pub mod units;
 pub mod verify;
 pub mod wrapper_files;
