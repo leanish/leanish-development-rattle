@@ -10,6 +10,7 @@ pub mod advisory_records;
 pub mod age;
 #[cfg(test)]
 mod archives;
+pub mod bundle_fix_proof;
 pub mod carrier_fixes;
 pub mod catalogs;
 pub mod changes;
@@ -46,3 +47,4 @@ pub mod source_repos;
 pub mod take_snapshot;
 pub mod tree;
 pub mod young_fixes;
+pub mod young_versions;

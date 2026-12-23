@@ -104,7 +104,7 @@ pub fn moves_from(package: &Package, from: &str, all: &[String], direction: Dire
 }
 
 /// The versions the proof weighs for replacing `from` with `to`, ascending.
-fn candidate_versions(config: &Config, package: &Package, from: &str, to: &str, all: &[String]) -> Outcome<Vec<String>> {
+pub fn candidate_versions(config: &Config, package: &Package, from: &str, to: &str, all: &[String]) -> Outcome<Vec<String>> {
     let (from_line, to_line) = (compatible_line(config, package, from)?, compatible_line(config, package, to)?);
     let mut candidates = Vec::new();
     for version in moves_from(package, from, all, Direction::Above)? {

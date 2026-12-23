@@ -1,0 +1,259 @@
+//! The proof that a young version of an npm carrier is the fix for something it bundles. It's worked out from the
+//! comparison's own trees, never from what a pull request says. Where the base had the carrier at R and the head has it
+//! at V, at the same path of a lockfile:
+//!
+//! 1. both archives come from the registry and match the integrity that each lockfile records (the head's has to be the
+//!    registry's too), and what each lockfile records under that path is exactly what the archive ships;
+//! 2. the targets are the bundled advisories that R has and V doesn't, and one of them at least is reviewed; and
+//! 3. V is what the rule for carriers picks for those targets (`carrier_fixes`).
+//!
+//! Whatever can't be established leaves V unjustified, with the reason. Every copy of V in the head has to pass, since
+//! one can't vouch for another. The carrier's own reviewed advisories that V fixes are targets too, so a version that
+//! fixes both is proved as the tools chose it; fixing only those needs the ordinary proof or an exception.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use data::failure::{fail, Outcome};
+use data::moment::Moment;
+use data::order::sorted;
+use data::ordered::distinct;
+use versions::scheme::Ecosystem;
+
+use crate::carrier_fixes::{choose_carrier, describe, registry_integrity, removed_targets, CarriedTarget, CarrierChoice, CarrierSearch, CarrierServices, RegistryBundles};
+use crate::changes::{ChangedVersion, VersionCatalog};
+use crate::config::Config;
+use crate::inventory::Inventory;
+use crate::npm_bundles::{bundle_mismatches, BundleContents, BundleReader, BundledPackage};
+use crate::npm_lock::LockedPackage;
+use crate::npm_registry::NpmRegistry;
+use crate::package::{Package, PackageVersion};
+use crate::release_age::{held_groups, merged_targets, BundleFixProof, HeldTarget};
+use crate::snapshot::{Scanner, Snapshot};
+use crate::young_fixes::{candidate_versions, groups_of, reviewed_groups, targets_of, veto_note};
+
+#[derive(Clone, Copy)]
+pub struct BundleFixInputs<'a> {
+    pub base: &'a Inventory,
+    pub head: &'a Inventory,
+    pub reader: &'a BundleReader<'a>,
+    pub registry: &'a NpmRegistry<'a>,
+    pub catalog: &'a dyn VersionCatalog,
+    pub config: &'a Config,
+    pub now: Moment,
+    pub scanner: &'a dyn Scanner,
+}
+
+/// By key, the proof of each young npm version that replaces a carrier in place.
+#[unconfined]
+pub fn bundle_fix_proofs(young: &[ChangedVersion], inputs: &BundleFixInputs) -> BTreeMap<String, BundleFixProof> {
+    let mut proofs = BTreeMap::new();
+    for change in young.iter().filter(|change| change.version.ecosystem() == Ecosystem::Npm && !change.replaced.is_empty()) {
+        let found = occurrences(change, inputs);
+        if found.iter().any(|occurrence| occurrence.is_some()) {
+            proofs.insert(change.version.key(), proof_of(&change.version, &found, inputs));
+        }
+    }
+    proofs
+}
+
+#[unconfined]
+fn proof_of(version: &PackageVersion, found: &[Option<Occurrence>], inputs: &BundleFixInputs) -> BundleFixProof {
+    let mut reasons = Vec::new();
+    let mut targets = Vec::new();
+    for occurrence in found {
+        let Some(occurrence) = occurrence else {
+            return BundleFixProof { problem: Some(format!("{} is also where it replaces no carrier copy in place", version.label())), targets: Vec::new() };
+        };
+        let place = format!("{}: {}", occurrence.lockfile, occurrence.path);
+        match occurrence_proof(version, occurrence, inputs) {
+            Ok(Ok(proved)) => targets.extend(proved),
+            Ok(Err(reason)) => reasons.push(format!("{}: {}", place, reason)),
+            Err(failure) => reasons.push(format!("{}: the bundle-fix justification could not be established: {}", place, failure.message())),
+        }
+    }
+    if reasons.is_empty() {
+        BundleFixProof { problem: None, targets: merged_targets(&targets) }
+    } else {
+        BundleFixProof { problem: Some(reasons.join("; ")), targets: Vec::new() }
+    }
+}
+
+/// A copy of the young version that took a carrier's place.
+#[derive(Drop)]
+struct Occurrence {
+    lockfile: String,
+    path: String,
+    from: String,
+    from_integrity: Option<String>,
+    to_integrity: Option<String>,
+}
+
+/// Every copy of the version in the head. It's nothing for a copy that replaces no version in place, or that bundles
+/// nothing on either side.
+fn occurrences(change: &ChangedVersion, inputs: &BundleFixInputs) -> Vec<Option<Occurrence>> {
+    let version = &change.version;
+    let mut found = Vec::new();
+    for lockfile in &inputs.head.npm {
+        let before = inputs.base.npm.iter().find(|own| own.path == lockfile.path).map_or(&[][..], |own| own.packages.as_slice());
+        for copy in lockfile.packages.iter().filter(|copy| !copy.is_bundled && copy.name == version.name() && copy.version == version.version) {
+            let old = before.iter().find(|old| old.path == copy.path && !old.is_bundled && old.name == copy.name && change.replaced.contains(&old.version));
+            let within = format!("{}/node_modules/", copy.path);
+            let bundles = |packages: &[LockedPackage]| packages.iter().any(|package| package.is_bundled && package.path.starts_with(&within));
+            found.push(old.filter(|_| bundles(before) || bundles(&lockfile.packages)).map(|old| Occurrence {
+                lockfile: lockfile.path.clone(),
+                path: copy.path.clone(),
+                from: old.version.clone(),
+                from_integrity: old.integrity.clone(),
+                to_integrity: copy.integrity.clone(),
+            }));
+        }
+    }
+    found
+}
+
+/// What the copy's bundle fixes, or why it isn't the fix that the rule picks.
+#[unconfined]
+fn occurrence_proof(version: &PackageVersion, occurrence: &Occurrence, inputs: &BundleFixInputs) -> Outcome<Result<Vec<HeldTarget>, String>> {
+    let (name, label) = (version.name(), version.label());
+    let from = version.package.at(&occurrence.from);
+    let published = registry_integrity(inputs.registry, name, &version.version)?;
+    if published.is_none() || published != occurrence.to_integrity {
+        return Ok(Err(format!("the locked {} isn't the registry's archive", label)));
+    }
+    let from_contents = inputs.reader.read(name, &occurrence.from, occurrence.from_integrity.as_deref())?;
+    let to_contents = inputs.reader.read(name, &version.version, occurrence.to_integrity.as_deref())?;
+    let (from_bundle, to_bundle) = match (from_contents.as_ref(), to_contents.as_ref()) {
+        (BundleContents::Complete(from), BundleContents::Complete(to)) => (from, to),
+        (BundleContents::Unknown(reason), _) | (_, BundleContents::Unknown(reason)) => return Ok(Err(reason.clone())),
+    };
+    let mut mismatches = bundle_mismatches(packages_at(inputs.base, &occurrence.lockfile)?, &occurrence.path, from_bundle);
+    mismatches.extend(bundle_mismatches(packages_at(inputs.head, &occurrence.lockfile)?, &occurrence.path, to_bundle));
+    if !mismatches.is_empty() {
+        return Ok(Err(mismatches.join("; ")));
+    }
+    let mut covered = vec![from.clone(), version.clone()];
+    covered.extend(from_bundle.iter().chain(to_bundle).map(|package| package.package_version()));
+    let snapshot = inputs.scanner.scan(&covered, &[])?;
+
+    let removed = removed_targets(from_bundle, to_bundle, &snapshot)?;
+    let mut carried = Vec::new();
+    for target in &removed {
+        if is_reviewed_in(from_bundle, target, &snapshot)? {
+            carried.push(target.clone());
+        }
+    }
+    if carried.is_empty() {
+        return Ok(Err(if removed.is_empty() {
+            format!(
+                "{}'s bundle fixes no reviewed bundled advisory affecting {}; fixes of the carrier's own advisories need the ordinary young-fix rule or a release-age exception",
+                label, occurrence.from
+            )
+        } else {
+            format!(
+                "{}'s bundle fixes no reviewed advisory {}'s had ({} only in the project's repository advisories, not corroborated by the sources this decision used)",
+                label,
+                occurrence.from,
+                describe(&removed)
+            )
+        }));
+    }
+    let after = groups_of(&snapshot, version)?;
+    let reviewed = reviewed_groups(&snapshot, &from)?;
+    let own: Vec<String> = targets_of(&snapshot, &from)?.into_iter().filter(|group| !after.contains(group) && reviewed.contains(group)).collect();
+    let Some(mut listed) = inputs.catalog.versions(&version.package)? else {
+        return Ok(Err(format!("the registry doesn't list {}'s versions, so the rule can't be checked", name)));
+    };
+    listed.push(version.version.clone());
+
+    let search = CarrierSearch {
+        carrier: version.package.clone(),
+        from: &occurrence.from,
+        from_bundle,
+        carried: carried.clone(),
+        own: own.clone(),
+        is_malicious: false,
+        versions: candidate_versions(inputs.config, &version.package, &occurrence.from, &version.version, &listed)?,
+    };
+    let bundles = RegistryBundles { name, reader: inputs.reader, registry: inputs.registry };
+    let services = CarrierServices { bundles: &bundles, scanner: inputs.scanner, catalog: inputs.catalog, config: inputs.config, now: inputs.now };
+    let chosen = match choose_carrier(&search, &services)? {
+        CarrierChoice::Chosen(chosen) => chosen,
+        CarrierChoice::None { reason, vetoed } => return Ok(Err(format!("the bundle-fix justification could not be established: {}{}", reason, veto_note(&vetoed)))),
+        CarrierChoice::Undecided(reason) => return Ok(Err(format!("the bundle-fix justification could not be established: {}", reason))),
+    };
+    if chosen.version != version.version {
+        let why = if chosen.has_waited {
+            format!("ships a bundle without {} too and is at least {} days old", describe(&carried), inputs.config.release_age_days)
+        } else {
+            format!("is the lowest version whose bundle drops {}", describe(&carried))
+        };
+        return Ok(Err(format!("{} {} (line {})", chosen.version, why, chosen.line)));
+    }
+    // The search's last snapshot covers all that was read here, and may know more aliases, so the groups are its own.
+    let snapshot = chosen.snapshot.as_ref();
+    let mut targets = own_target(version, &from, &own, snapshot)?;
+    let names: BTreeSet<&str> = carried.iter().map(|target| target.name.as_str()).collect();
+    for name in names {
+        targets.push(bundled_target(name, &carried, from_bundle, to_bundle, snapshot)?);
+    }
+    Ok(Ok(targets))
+}
+
+/// Whether a reviewed source reports the target for any copy of its package.
+fn is_reviewed_in(bundle: &[BundledPackage], target: &CarriedTarget, snapshot: &Snapshot) -> Outcome<bool> {
+    for package in bundle.iter().filter(|package| package.name == target.name) {
+        if reviewed_groups(snapshot, &package.package_version())?.contains(&target.advisory) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The carrier's own advisories that it fixes too, if any.
+fn own_target(version: &PackageVersion, from: &PackageVersion, own: &[String], snapshot: &Snapshot) -> Outcome<Vec<HeldTarget>> {
+    if own.is_empty() {
+        return Ok(Vec::new());
+    }
+    let groups: Vec<String> = own.iter().map(|group| snapshot.group(group)).collect();
+    Ok(vec![HeldTarget {
+        name: version.name().to_string(),
+        is_bundled: false,
+        replaced: vec![from.version.clone()],
+        proposed: vec![version.version.clone()],
+        groups: held_groups(snapshot, &[from.clone()], |group: &str, _: &PackageVersion| Ok(groups.iter().any(|own| own == group)))?,
+    }])
+}
+
+fn bundled_target(name: &str, carried: &[CarriedTarget], from: &[BundledPackage], to: &[BundledPackage], snapshot: &Snapshot) -> Outcome<HeldTarget> {
+    let versions = |bundle: &[BundledPackage]| sorted(distinct(bundle.iter().filter(|package| package.name == name).map(|package| package.version.clone()).collect()));
+    let groups: Vec<String> = carried.iter().filter(|target| target.name == name).map(|target| snapshot.group(&target.advisory)).collect();
+    let replaced = affected_versions(snapshot, name, &versions(from), &groups)?;
+    let package = Package::new(Ecosystem::Npm, name);
+    let old: Vec<PackageVersion> = replaced.iter().map(|version| package.at(version)).collect();
+    Ok(HeldTarget {
+        name: name.to_string(),
+        is_bundled: true,
+        replaced,
+        proposed: versions(to),
+        groups: held_groups(snapshot, &old, |group: &str, _: &PackageVersion| Ok(groups.iter().any(|own| own == group)))?,
+    })
+}
+
+/// Those of `versions` that some of `groups` affect. Another copy in the bundle isn't what the fix replaced.
+pub fn affected_versions(snapshot: &Snapshot, name: &str, versions: &[String], groups: &[String]) -> Outcome<Vec<String>> {
+    let package = Package::new(Ecosystem::Npm, name);
+    let mut affected = Vec::new();
+    for version in versions {
+        if groups_of(snapshot, &package.at(version))?.iter().any(|group| groups.contains(group)) {
+            affected.push(version.clone());
+        }
+    }
+    Ok(affected)
+}
+
+fn packages_at<'i>(inventory: &'i Inventory, path: &str) -> Outcome<&'i [LockedPackage]> {
+    match inventory.npm.iter().find(|lockfile| lockfile.path == path) {
+        Some(lockfile) => Ok(&lockfile.packages),
+        None => fail(format!("no lockfile {} in the tree", path)),
+    }
+}
