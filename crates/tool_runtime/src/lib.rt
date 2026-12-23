@@ -3,10 +3,14 @@
 //! change npm's files.
 
 pub mod branches;
+pub mod ci_state;
 pub mod config;
 pub mod git_copies;
+pub mod github_requests;
 pub mod local_files;
 pub mod manifests;
+pub mod npm_exact;
+pub mod npm_files;
 pub mod npm_graph;
 pub mod npm_overrides;
 pub mod npm_pins;

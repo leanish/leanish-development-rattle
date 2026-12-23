@@ -12,7 +12,7 @@ use platform::http::{Redirects, Request, Response};
 use platform::machine::Machine;
 
 const API: &str = "https://api.github.com";
-const PAGE_SIZE: usize = 100;
+pub(crate) const PAGE_SIZE: usize = 100;
 /// Far more than what a pull request's head has.
 const MOST_PAGES: u32 = 10;
 const TIME_LIMIT: Duration = Duration::from_secs(15);
@@ -34,7 +34,7 @@ pub struct GitHubFailure {
 }
 
 impl GitHubFailure {
-    fn new(operation: &'static str, reason: &str) -> GitHubFailure {
+    pub(crate) fn new(operation: &'static str, reason: &str) -> GitHubFailure {
         GitHubFailure { operation, reason: reason.to_string(), status: None }
     }
 
@@ -170,13 +170,19 @@ struct Change {
 
 impl GitHubApi<'_> {
     #[unconfined]
-    fn read(&self, operation: &'static str, path: &str) -> Answer<Json> {
+    pub(crate) fn read(&self, operation: &'static str, path: &str) -> Answer<Json> {
         self.ask(operation, path, Change { method: "GET", body: None })
     }
 
     #[unconfined]
-    fn send(&self, operation: &'static str, path: &str, method: &'static str, fields: Vec<(&str, Json)>) -> Answer<Json> {
+    pub(crate) fn send(&self, operation: &'static str, path: &str, method: &'static str, fields: Vec<(&str, Json)>) -> Answer<Json> {
         self.ask(operation, path, Change { method, body: Some(Json::Object(Object::of(fields))) })
+    }
+
+    #[unconfined]
+    pub(crate) fn remove(&self, operation: &'static str, path: &str) -> Answer<()> {
+        self.ask(operation, path, Change { method: "DELETE", body: None })?;
+        Ok(())
     }
 
     /// Asks once: repeating a change could make it twice.
@@ -451,12 +457,15 @@ fn refusal(response: &Response) -> &'static str {
     match response.status {
         403 | 429 if is_limited => "rate limited",
         403 => FORBIDDEN,
+        300..=399 => "moved",
         _ => "unexpected response",
     }
 }
 
-fn check_repo(operation: &'static str, repo: &str) -> Answer<()> {
-    if REPOSITORY.test(repo) { Ok(()) } else { Err(GitHubFailure::new(operation, "invalid repo")) }
+pub(crate) fn check_repo(operation: &'static str, repo: &str) -> Answer<()> {
+    // `.` and `..` would lead the address away from the repository.
+    let is_plain = REPOSITORY.test(repo) && !repo.split('/').any(|part| matches!(part, "." | ".."));
+    if is_plain { Ok(()) } else { Err(GitHubFailure::new(operation, "invalid repo")) }
 }
 
 fn check_numbered(operation: &'static str, repo: &str, number: u64) -> Answer<()> {
@@ -481,16 +490,16 @@ fn check_texts(operation: &'static str, title: &str, body: &str) -> Answer<()> {
     Ok(())
 }
 
-fn record(operation: &'static str, value: &Json) -> Answer<()> {
+pub(crate) fn record(operation: &'static str, value: &Json) -> Answer<()> {
     if value.as_object().is_some() { Ok(()) } else { Err(GitHubFailure::new(operation, "malformed response")) }
 }
 
-fn text(value: &Json, field: &str) -> Option<String> {
+pub(crate) fn text(value: &Json, field: &str) -> Option<String> {
     value.get(field).and_then(|text| text.as_text()).map(|text| text.to_string())
 }
 
 /// A text that GitHub gives as null when there's none. Nothing when it's anything else.
-fn text_or_null(value: Option<&Json>) -> Option<Option<String>> {
+pub(crate) fn text_or_null(value: Option<&Json>) -> Option<Option<String>> {
     match value {
         Some(Json::Null) => Some(None),
         Some(Json::Text(text)) => Some(Some(text.clone())),

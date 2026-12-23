@@ -271,7 +271,7 @@ mod tests {
     }
 
     fn collected(root: &str, folder: &str, into: &mut Vec<(String, String)>) {
-        for name in files::names(&paths::join(&[root, folder])).unwrap() {
+        for name in data::order::sorted(files::names(&paths::join(&[root, folder])).unwrap()) {
             let path = paths::join(&[folder, &name]);
             match files::read_text(&paths::join(&[root, &path])) {
                 Ok(text) => into.push((path, text)),

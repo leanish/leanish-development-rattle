@@ -1,0 +1,167 @@
+//! What CI says of a pull request's head.
+
+use agent::github::{CheckRun, HeadChecks, RequiredCheck};
+use data::order::sorted;
+
+const FAILED: [&str; 6] = ["failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"];
+const PASSED: [&str; 3] = ["success", "neutral", "skipped"];
+const FAILED_STATUSES: [&str; 2] = ["failure", "error"];
+const RUNNING: [&str; 5] = ["queued", "in_progress", "waiting", "requested", "pending"];
+/// GitHub Actions itself. A required check that's bound to it is one of its jobs, which can be read.
+const ACTIONS: u64 = 15_368;
+
+/// The steps of the workflow's `cooldown` job. When versions are held, the first passes and the second fails.
+pub const EVALUATE_STEP: &str = "Evaluate the cooldown";
+pub const HOLD_STEP: &str = "Hold the young versions";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ci {
+    Success,
+    Failure,
+    Pending,
+    /// There's nothing to go by: no checks, none that ran, or something that isn't known, which never counts as success.
+    Nothing,
+}
+
+/// A failure counts even while others run, since the agent is needed now. Success needs one that really succeeded. It's
+/// about the checks that were reported: `unreported` names those that are required and never started.
+pub fn ci_of(checks: &HeadChecks) -> Ci {
+    let (runs, statuses) = (&checks.runs, &checks.statuses);
+    if !failing(checks).is_empty() {
+        return Ci::Failure;
+    }
+    // It isn't worth waiting for one that isn't known, even next to others that run.
+    if runs.iter().any(|run| run.status != "completed" && !RUNNING.contains(&run.status.as_str())) {
+        return Ci::Nothing;
+    }
+    if runs.iter().any(|run| run.status != "completed") || statuses.iter().any(|status| status.state == "pending") {
+        return Ci::Pending;
+    }
+    let conclusions: Vec<&str> = runs.iter().map(|run| run.conclusion.as_deref().unwrap_or("")).chain(statuses.iter().map(|status| status.state.as_str())).collect();
+    let all_passed = runs.iter().all(|run| PASSED.contains(&run.conclusion.as_deref().unwrap_or(""))) && statuses.iter().all(|status| status.state == "success");
+    if all_passed && conclusions.contains(&"success") { Ci::Success } else { Ci::Nothing }
+}
+
+fn has_failed(run: &CheckRun) -> bool {
+    run.status == "completed" && FAILED.contains(&run.conclusion.as_deref().unwrap_or(""))
+}
+
+/// The names of what failed.
+pub fn failing(checks: &HeadChecks) -> Vec<String> {
+    let runs = checks.runs.iter().filter(|run| has_failed(run)).map(|run| run.name.clone());
+    let statuses = checks.statuses.iter().filter(|status| FAILED_STATUSES.contains(&status.state.as_str())).map(|status| status.context.clone());
+    unique(runs.chain(statuses).collect())
+}
+
+fn unique(names: Vec<String>) -> Vec<String> {
+    let mut names = sorted(names);
+    names.dedup();
+    names
+}
+
+/// The required checks that the head doesn't have.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Unreported {
+    /// Jobs of Actions, so it's known that they didn't run.
+    pub missing: Vec<String>,
+    /// Of another app, or of any, which may have reported a check that the tool's token can't read.
+    pub unobservable: Vec<String>,
+}
+
+pub fn unreported(checks: &HeadChecks, required: &[RequiredCheck]) -> Unreported {
+    let is_reported = |name: &str| checks.runs.iter().any(|run| run.name == name) || checks.statuses.iter().any(|status| status.context == name);
+    let (missing, unobservable): (Vec<&RequiredCheck>, Vec<&RequiredCheck>) = required.iter().filter(|check| !is_reported(&check.context)).partition(|check| check.integration == Some(ACTIONS));
+    let names = |checks: Vec<&RequiredCheck>| unique(checks.iter().map(|check| check.context.clone()).collect());
+    Unreported { missing: names(missing), unobservable: names(unobservable) }
+}
+
+/// A job's name, by itself or after that of the job that calls the workflow.
+fn is_job(name: &str, job: &str) -> bool {
+    name == job || name.ends_with(&format!(" / {}", job))
+}
+
+/// Whether nothing failed but the gate's hold on young versions, after a comparison that passed: it waits, and isn't
+/// broken. Versions before 0.4.0 held with a status, which stays on a head that nothing was pushed to since. If the
+/// cooldown failed in any other way, or something else did, it's a failure like any other.
+pub fn is_only_held(checks: &HeadChecks) -> bool {
+    let runs: Vec<&CheckRun> = checks.runs.iter().filter(|run| has_failed(run)).collect();
+    let mut statuses = checks.statuses.iter().filter(|status| FAILED_STATUSES.contains(&status.state.as_str()));
+    !failing(checks).is_empty()
+        && runs.iter().all(|run| is_hold(run))
+        && statuses.all(|status| status.state == "failure" && is_job(&status.context, "cooldown"))
+        && checks.runs.iter().any(|run| is_job(&run.name, "supply-chain") && run.status == "completed" && run.conclusion.as_deref() == Some("success"))
+}
+
+fn is_hold(run: &CheckRun) -> bool {
+    let concluded = |name: &str| run.steps.as_ref().and_then(|steps| steps.iter().find(|step| step.name == name)).and_then(|step| step.conclusion.as_deref());
+    is_job(&run.name, "cooldown") && run.conclusion.as_deref() == Some("failure") && concluded(EVALUATE_STEP) == Some("success") && concluded(HOLD_STEP) == Some("failure")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::texts;
+    use agent::github::{CheckStep, CommitStatus};
+
+    /// Runs as `name=conclusion`, or `name~status` for one that hasn't ended, and statuses as `name:state`.
+    fn checks(all: &[&str]) -> HeadChecks {
+        let mut checks = HeadChecks { are_jobs: true, runs: Vec::new(), statuses: Vec::new() };
+        for one in all {
+            if let Some((name, state)) = one.split_once(':') {
+                checks.statuses.push(CommitStatus { context: name.to_string(), state: state.to_string() });
+            } else if let Some((name, status)) = one.split_once('~') {
+                checks.runs.push(CheckRun { name: name.to_string(), status: status.to_string(), conclusion: None, steps: None });
+            } else if let Some((name, conclusion)) = one.split_once('=') {
+                checks.runs.push(CheckRun { name: name.to_string(), status: "completed".to_string(), conclusion: Some(conclusion.to_string()), steps: None });
+            }
+        }
+        checks
+    }
+
+    #[test]
+    fn classifies_a_head() {
+        for (all, ci) in [
+            (&["a=failure", "b~queued"][..], Ci::Failure),
+            (&["a=success", "s:error"], Ci::Failure),
+            (&["a=cancelled"], Ci::Failure),
+            (&["a=success", "b~in_progress"], Ci::Pending),
+            (&["s:pending"], Ci::Pending),
+            (&["a~queued", "b~new_state"], Ci::Nothing),
+            (&["a=success", "b=skipped"], Ci::Success),
+            (&["s:success", "b=neutral"], Ci::Success),
+            (&["a=skipped"], Ci::Nothing),
+            (&["a=success", "b=new_conclusion"], Ci::Nothing),
+            (&["a=success", "s:other"], Ci::Nothing),
+            (&[], Ci::Nothing),
+        ] {
+            assert_eq!(ci_of(&checks(all)), ci);
+        }
+        assert_eq!(failing(&checks(&["b=failure", "a:error", "b=stale", "c=success"])), texts(&["a", "b"]));
+    }
+
+    #[test]
+    fn names_what_wasnt_reported() {
+        let required = |context: &str, integration: Option<u64>| RequiredCheck { context: context.to_string(), integration };
+        let all = [required("b", Some(ACTIONS)), required("a", Some(ACTIONS)), required("a", Some(ACTIONS)), required("x", None), required("y", Some(1)), required("s", None), required("r", Some(ACTIONS))];
+        assert_eq!(unreported(&checks(&["r=success", "s:success"]), &all), Unreported { missing: texts(&["a", "b"]), unobservable: texts(&["x", "y"]) });
+    }
+
+    #[test]
+    fn tells_a_hold_from_a_failure() {
+        let held = |all: &[&str], evaluated: &str, hold: &str| {
+            let mut checks = checks(all);
+            let step = |name: &str, conclusion: &str| CheckStep { name: name.to_string(), status: "completed".to_string(), conclusion: Some(conclusion.to_string()) };
+            checks.runs.push(CheckRun { name: "gate / cooldown".to_string(), status: "completed".to_string(), conclusion: Some("failure".to_string()), steps: Some(vec![step(EVALUATE_STEP, evaluated), step(HOLD_STEP, hold)]) });
+            is_only_held(&checks)
+        };
+        assert!(held(&["gate / supply-chain=success"], "success", "failure"));
+        assert!(!held(&["gate / supply-chain=success"], "failure", "skipped"));
+        assert!(!held(&["gate / supply-chain=success", "build=failure"], "success", "failure"));
+        assert!(!held(&["gate / supply-chain=failure"], "success", "failure"));
+        assert!(!held(&["build=success"], "success", "failure"));
+        assert!(is_only_held(&checks(&["supply-chain=success", "x / cooldown:failure"])));
+        assert!(!is_only_held(&checks(&["supply-chain=success", "cooldown:error"])));
+        assert!(!is_only_held(&checks(&["supply-chain=success", "cooldown=failure"])));
+        assert!(!is_only_held(&checks(&["supply-chain=success"])));
+    }
+}

@@ -10,9 +10,11 @@ tested_library(
         "//crates/platform",
         "@rattle//library/std",
     ],
+    foreign = True,
     test_modules = [
         "fake",
         "github-tests",
+        "issues-tests",
         "log-tests",
         "workspace-tests",
     ],

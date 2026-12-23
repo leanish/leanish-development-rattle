@@ -1,0 +1,141 @@
+//! How many requests a run makes to GitHub, with every new try. What it keeps has no names, commits or numbers.
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use data::failure::Outcome;
+use data::json::{Json, Object};
+use data::moment::Moment;
+use data::order::by_locale;
+use pattern::pattern;
+use platform::http::{Request, Response, Unanswered};
+use platform::machine::Machine;
+use platform::process::{Command, Environment, Finished};
+
+const API: &str = "https://api.github.com";
+const REPOSITORY: &str = "/repos/{owner}/{repo}";
+
+pattern!(NUMBER_OR_COMMIT, r"^(?:\d+|[a-f0-9]{40})$", "i");
+
+/// The machine, counting what it asks GitHub for.
+#[derive(Drop)]
+pub struct CountingMachine<'a> {
+    machine: &'a dyn Machine,
+    kinds: Mutex<Vec<(String, u64)>>,
+}
+
+impl<'a> CountingMachine<'a> {
+    pub fn new(machine: &'a dyn Machine) -> CountingMachine<'a> {
+        CountingMachine { machine, kinds: Mutex::new(Vec::new()) }
+    }
+
+    /// The `total` and the count `byKind`.
+    pub fn summary(&self) -> Vec<(&'static str, Json)> {
+        let mut kinds = self.kinds.lock().clone();
+        kinds.sort_by(|(left, _), (right, _)| by_locale(left, right));
+        let total = kinds.iter().fold(0u64, |total, (_, count)| total.saturating_add(*count));
+        let by_kind = kinds.iter().map(|(kind, count)| (kind.as_str(), Json::whole(*count))).collect();
+        vec![("total", Json::whole(total)), ("byKind", Json::Object(Object::of(by_kind)))]
+    }
+
+    fn count(&self, request: &Request) {
+        let Some(path) = request.url.strip_prefix(API).filter(|path| path.starts_with('/')) else { return };
+        let kind = format!("{} {}", request.method.to_uppercase(), kind_of(path.split(['?', '#']).next().unwrap_or("")));
+        let mut kinds = self.kinds.lock();
+        match kinds.iter_mut().find(|(known, _)| *known == kind) {
+            Some((_, count)) => *count = count.saturating_add(1),
+            None => kinds.push((kind, 1)),
+        }
+    }
+}
+
+impl Machine for CountingMachine<'_> {
+    fn environment(&self) -> &Environment {
+        self.machine.environment()
+    }
+
+    fn run(&self, command: &Command) -> Outcome<Finished> {
+        self.machine.run(command)
+    }
+
+    fn request(&self, request: &Request) -> Result<Response, Unanswered> {
+        self.count(request);
+        self.machine.request(request)
+    }
+
+    fn now(&self) -> Moment {
+        self.machine.now()
+    }
+
+    fn pause(&self, duration: Duration) {
+        self.machine.pause(duration);
+    }
+}
+
+/// The address without what identifies anything. People's logins and labels do, as much as a repository's name.
+fn kind_of(path: &str) -> String {
+    if path == "/graphql" || path == "/user" {
+        return path.to_string();
+    }
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let resource = match parts.as_slice() {
+        ["advisories"] => return "/advisories".to_string(),
+        ["advisories", ..] => return "/advisories/{id}".to_string(),
+        ["repos", _, _, resource @ ..] => resource,
+        _ => return "/other".to_string(),
+    };
+    let mut kinds = vec![REPOSITORY];
+    let mut before = "";
+    for part in resource {
+        let is_id = NUMBER_OR_COMMIT.test(part) || matches!(before, "pulls" | "issues" | "commits" | "statuses" | "check-runs" | "check-suites");
+        kinds.push(if is_id { "{id}" } else { part });
+        before = part;
+    }
+    let shown = match resource {
+        ["git", refs @ ("ref" | "refs"), kind, _, ..] => vec![REPOSITORY, "git", refs, kind, "{ref}"],
+        ["releases", "tags", _, ..] => vec![REPOSITORY, "releases", "tags", "{tag}"],
+        ["collaborators", _, rest @ ..] => [&[REPOSITORY, "collaborators", "{login}"], rest].concat(),
+        ["issues", _, "labels", _, rest @ ..] => [&[REPOSITORY, "issues", "{id}", "labels", "{label}"], rest].concat(),
+        ["labels", _, rest @ ..] => [&[REPOSITORY, "labels", "{label}"], rest].concat(),
+        _ => kinds,
+    };
+    shown.join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::FakeMachine;
+
+    #[test]
+    fn counts_without_names() {
+        let machine = FakeMachine::new();
+        let counting = CountingMachine::new(&machine);
+        for url in ["https://api.github.com/repos/acme/widget/pulls?page=1", "https://api.github.com/repos/acme/widget/pulls?page=2", "https://api.github.com/user", "https://registry.npmjs.org/x"] {
+            assert!(counting.request(&Request::get(url)).is_err());
+        }
+        assert_eq!(Json::Object(Object::of(counting.summary())).compact(), r#"{"total":3,"byKind":{"GET /repos/{owner}/{repo}/pulls":2,"GET /user":1}}"#);
+    }
+
+    #[test]
+    fn names_kinds() {
+        for (path, kind) in [
+            ("/repos/a/b", "/repos/{owner}/{repo}"),
+            ("/repos/a/b/pulls/7", "/repos/{owner}/{repo}/pulls/{id}"),
+            ("/repos/a/b/issues/7/labels/secret", "/repos/{owner}/{repo}/issues/{id}/labels/{label}"),
+            ("/repos/a/b/issues/7/labels", "/repos/{owner}/{repo}/issues/{id}/labels"),
+            ("/repos/a/b/commits/main/check-runs", "/repos/{owner}/{repo}/commits/{id}/check-runs"),
+            ("/repos/a/b/git/refs/heads/x/y", "/repos/{owner}/{repo}/git/refs/heads/{ref}"),
+            ("/repos/a/b/git/ref/tags/v1", "/repos/{owner}/{repo}/git/ref/tags/{ref}"),
+            ("/repos/a/b/releases/tags/v1", "/repos/{owner}/{repo}/releases/tags/{tag}"),
+            ("/repos/a/b/collaborators/me/permission", "/repos/{owner}/{repo}/collaborators/{login}/permission"),
+            ("/repos/a/b/actions/runs/12/jobs", "/repos/{owner}/{repo}/actions/runs/{id}/jobs"),
+            ("/advisories/GHSA-x", "/advisories/{id}"),
+            ("/advisories", "/advisories"),
+            ("/graphql", "/graphql"),
+            ("/users/me", "/other"),
+        ] {
+            assert_eq!(kind_of(path), kind);
+        }
+    }
+}
