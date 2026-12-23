@@ -2,6 +2,7 @@
 //! lockfile has them. The whole set is chosen at once: by package name, versions that have waited before
 //! young ones, and the lowest first, but the locked one when it would do.
 
+use std::marker::Unconditional;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,6 +33,7 @@ pub struct Limits {
 
 pub const LIMITS: Limits = Limits { nodes: 128, versions: 2048, tries: 4096 };
 
+#[derive(Drop)]
 struct Peer {
     key: String,
     range: String,
@@ -39,6 +41,7 @@ struct Peer {
 }
 
 /// A direct dependency, with its locked version's peers.
+#[derive(Drop)]
 struct Direct {
     dependency: DirectDependency,
     locked: Vec<Peer>,
@@ -58,6 +61,7 @@ impl Direct {
 type Options = Ordered<Vec<Peer>>;
 
 /// The fix, its peers, and the packages as they'd be with it.
+#[derive(Drop)]
 struct Root<'a> {
     node: &'a RequiredNode,
     peers: Vec<Peer>,
@@ -65,6 +69,7 @@ struct Root<'a> {
 }
 
 /// `chosen` has the packages as they stand with what was chosen before.
+#[unconfined]
 pub fn peer_targets(
     root: &RequiredNode,
     base: &Object,
@@ -112,18 +117,18 @@ pub fn peer_targets(
     }
     let selected = set.choose(&ranked, &aged)?;
     let mut targets = Vec::new();
-    for (index, version) in selected.iter().enumerate() {
-        let dependency = &set.group[index].dependency;
+    for ((direct, waited), version) in set.group.iter().zip(&aged).zip(&selected) {
+        let dependency = &direct.dependency;
         if *version == dependency.version {
             continue;
         }
-        let is_exempt = !aged[index].contains(version);
+        let is_exempt = !waited.contains(version);
         let requirement = format!("{} requires a compatible {} peer consumer", root.node.label(), dependency.name);
         let reason = if is_exempt {
             let days = config.release_age_days;
             format!("{}; no version compatible with the selected peer set is at least {} days old; {}@{} is the lowest satisfying version", requirement, days, dependency.name, version)
         } else {
-            let kind = if config.trusts(&set.group[index].package()) { "trusted-package" } else { "aged" };
+            let kind = if config.trusts(&direct.package()) { "trusted-package" } else { "aged" };
             format!("{}; {} {}@{} anchors its required-dependency proof", requirement, kind, dependency.name, version)
         };
         targets.push(RequiredTarget {
@@ -153,6 +158,7 @@ fn peers_of(manifest: &Object) -> Outcome<Vec<Peer>> {
 }
 
 /// Every direct dependency that may move: all but the root and the other fixes.
+#[unconfined]
 fn directs(base: &Object, registry: &NpmRegistry, root: &RequiredNode, fixes: &Fixes) -> Outcome<Vec<Direct>> {
     let by_path: BTreeMap<String, DirectDependency> = direct_dependencies(base)?.into_iter().map(|direct| (direct.path.clone(), direct)).collect();
     let mut dependencies: Vec<DirectDependency> = by_path.into_values().filter(|direct| direct.path != root.path && !fixes.contains_key(&direct.path)).collect();
@@ -170,6 +176,7 @@ fn directs(base: &Object, registry: &NpmRegistry, root: &RequiredNode, fixes: &F
 
 /// The direct dependencies that the fix breaks, and those that any version of these needs or breaks, each
 /// with the versions it could move to.
+#[unconfined]
 fn connected<'d>(directs: &'d [Direct], root: &Root, registry: &NpmRegistry, config: &Config, limits: Limits) -> Outcome<(Vec<&'d Direct>, Vec<Options>)> {
     let node = root.node;
     let path_from = |owner: &str, key: &str| required_path(&root.packages, owner, key, true);
@@ -178,15 +185,15 @@ fn connected<'d>(directs: &'d [Direct], root: &Root, registry: &NpmRegistry, con
         let refuses = direct.locked.iter().any(|peer| path_from(direct.path(), &peer.key).as_deref() == Some(node.path.as_str()) && !npm::satisfies(&node.version, &peer.range));
         is_refused || refuses
     };
-    let mut active: BTreeSet<usize> = (0..directs.len()).filter(|index| is_broken(&directs[*index])).collect();
+    let mut active: BTreeSet<usize> = directs.iter().enumerate().filter(|(_, direct)| is_broken(direct)).map(|(index, _)| index).collect();
     let mut options: BTreeMap<usize, Options> = BTreeMap::new();
     loop {
         if active.len() > limits.nodes {
             return fail("required peer node bound reached".to_string());
         }
-        for index in &active {
-            if !options.contains_key(index) {
-                options.insert(*index, options_of(&directs[*index], registry, config, limits)?);
+        for (index, direct) in directs.iter().enumerate() {
+            if active.contains(&index) && !options.contains_key(&index) {
+                options.insert(index, options_of(direct, registry, config, limits)?);
             }
         }
         let size = active.len();
@@ -209,12 +216,13 @@ fn connected<'d>(directs: &'d [Direct], root: &Root, registry: &NpmRegistry, con
             break;
         }
     }
-    let mut group: Vec<(&Direct, Options)> = options.into_iter().map(|(index, options)| (&directs[index], options)).collect();
+    let mut group: Vec<(&Direct, Options)> = options.into_iter().filter_map(|(index, options)| Some((directs.get(index)?, options))).collect();
     group.sort_by(|(left, _), (right, _)| by_locale(&left.dependency.name, &right.dependency.name).then(by_locale(left.path(), right.path())));
     Ok(group.into_iter().unzip())
 }
 
 /// The stable versions in the dependency's own line that aren't deprecated.
+#[unconfined]
 fn options_of(direct: &Direct, registry: &NpmRegistry, config: &Config, limits: Limits) -> Outcome<Options> {
     let name = &direct.dependency.name;
     let package = direct.package();
@@ -236,6 +244,7 @@ fn options_of(direct: &Direct, registry: &NpmRegistry, config: &Config, limits: 
 }
 
 /// The dependencies that move together, with the options of each at its position.
+#[derive(Drop)]
 struct PeerSet<'a> {
     root: &'a Root<'a>,
     group: Vec<&'a Direct>,
@@ -248,7 +257,7 @@ impl PeerSet<'_> {
     fn viable(&self) -> Outcome<Vec<Vec<String>>> {
         let all: Vec<Vec<String>> = self.options.iter().map(|options| options.entries().iter().map(|(version, _)| version.clone()).collect()).collect();
         let mut viable: Vec<BTreeSet<String>> = all.iter().map(|_| BTreeSet::new()).collect();
-        self.search(&all, &mut |chosen: &[&str]| {
+        self.search(&all, |chosen: &[&str]| {
             for (versions, version) in viable.iter_mut().zip(chosen) {
                 versions.insert(version.to_string());
             }
@@ -263,8 +272,9 @@ impl PeerSet<'_> {
     /// The first set, in the order of `ranked`, whose young versions are all necessary.
     fn choose(&self, ranked: &[Vec<String>], aged: &[BTreeSet<String>]) -> Outcome<Vec<String>> {
         let mut found = None;
-        self.search(ranked, &mut |chosen: &[&str]| {
-            let is_found = (0..chosen.len()).all(|index| aged[index].contains(chosen[index]) || self.is_necessary(index, chosen, &ranked[index], &aged[index]));
+        self.search(ranked, |chosen: &[&str]| {
+            let mut each = chosen.iter().zip(ranked).zip(aged).enumerate();
+            let is_found = each.all(|(index, ((version, versions), aged))| aged.contains(*version) || self.is_necessary(index, chosen, versions, aged));
             if is_found {
                 found = Some(chosen.iter().map(|version| version.to_string()).collect());
             }
@@ -281,7 +291,7 @@ impl PeerSet<'_> {
         let mut other = chosen.to_vec();
         let mut lowest: Option<&str> = None;
         for version in versions {
-            other[index] = version;
+            *other.get_mut(index).expect("it is one of the chosen") = version;
             if !self.is_consistent(&other) {
                 continue;
             }
@@ -292,22 +302,22 @@ impl PeerSet<'_> {
                 lowest = Some(version);
             }
         }
-        lowest == Some(chosen[index])
+        lowest == chosen.get(index).copied()
     }
 
     /// Goes through the compatible sets in order until `accept` takes one.
-    fn search(&self, versions: &[Vec<String>], accept: &mut dyn FnMut(&[&str]) -> bool) -> Outcome<()> {
+    fn search<A: FnMut(&[&str]) -> bool + Drop + Unconditional>(&self, versions: &[Vec<String>], mut accept: A) -> Outcome<()> {
         let mut tries = 0;
-        self.extend(versions, &mut Vec::new(), &mut tries, accept)?;
+        self.extend(versions, &mut Vec::new(), &mut tries, &mut accept)?;
         Ok(())
     }
 
-    fn extend<'v>(&self, versions: &'v [Vec<String>], chosen: &mut Vec<&'v str>, tries: &mut usize, accept: &mut dyn FnMut(&[&str]) -> bool) -> Outcome<bool> {
+    fn extend<'v, A: FnMut(&[&str]) -> bool + Drop + Unconditional>(&self, versions: &'v [Vec<String>], chosen: &mut Vec<&'v str>, tries: &mut usize, accept: &mut A) -> Outcome<bool> {
         let Some(candidates) = versions.get(chosen.len()) else {
             return Ok(accept(chosen));
         };
         for version in candidates {
-            *tries += 1;
+            *tries = tries.saturating_add(1);
             if *tries > self.limits.tries {
                 return fail("required peer search bound reached".to_string());
             }
@@ -327,9 +337,8 @@ impl PeerSet<'_> {
         if !self.accepts(&self.root.node.path, &self.root.peers, false, chosen) {
             return false;
         }
-        chosen.iter().enumerate().all(|(index, version)| {
-            let direct = self.group[index];
-            let peers = self.options[index].get(version);
+        chosen.iter().zip(self.group.iter().zip(&self.options)).all(|(version, (direct, options))| {
+            let peers = options.get(version);
             peers.is_some_and(|peers| self.accepts(direct.path(), peers, *version == direct.dependency.version, chosen))
         })
     }
@@ -341,7 +350,7 @@ impl PeerSet<'_> {
             let version = match index {
                 Some(index) => match chosen.get(index) {
                     None => return true,
-                    Some(version) if is_unchanged && *version == self.group[index].dependency.version => return true,
+                    Some(version) if is_unchanged && self.group.get(index).is_some_and(|direct| *version == direct.dependency.version) => return true,
                     Some(version) => Some(*version),
                 },
                 None => path.as_ref().and_then(|path| self.root.packages.get(path)).and_then(|entry| dug_text(entry, &["version"])),
@@ -354,7 +363,7 @@ impl PeerSet<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{FakeMachine, Reply};
+    use crate::fake::{FakeMachine, Reply, texts};
     use crate::npm_required::tests::{object, packument};
 
     const OLD: &str = "2025-01-01";
@@ -380,8 +389,8 @@ mod tests {
         let strict = r#","peerDependencies":{"core":"1.0.0"}"#;
         let open = r#","peerDependencies":{"core":"^1.5.0"}"#;
         assert_eq!(targets(packument(&[("1.0.0", OLD, r#","peerDependencies":{"core":"^1.0.0"}"#)])).unwrap().len(), 0);
-        assert_eq!(targets(packument(&[("1.0.0", OLD, strict), ("1.1.0", YOUNG, open), ("1.2.0", OLD, open), ("1.3.0", OLD, open)])).unwrap(), ["plugin@1.2.0 false"]);
-        assert_eq!(targets(packument(&[("1.0.0", OLD, strict), ("1.1.0", YOUNG, open), ("1.2.0", YOUNG, open)])).unwrap(), ["plugin@1.1.0 true"]);
+        assert_eq!(targets(packument(&[("1.0.0", OLD, strict), ("1.1.0", YOUNG, open), ("1.2.0", OLD, open), ("1.3.0", OLD, open)])).unwrap(), texts(&["plugin@1.2.0 false"]));
+        assert_eq!(targets(packument(&[("1.0.0", OLD, strict), ("1.1.0", YOUNG, open), ("1.2.0", YOUNG, open)])).unwrap(), texts(&["plugin@1.1.0 true"]));
         assert_eq!(targets(packument(&[("1.0.0", OLD, strict), ("2.0.0", OLD, open)])).unwrap_err().message(), "no compatible version accepts the security fix's peer set");
     }
 }

@@ -1,4 +1,4 @@
-#![dialect(Rust)]
+#![targets("x86_64-linux")]
 //! The CI gate: what a repository uses, which of it has known problems, and whether what a change adds
 //! may be taken yet.
 

@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, VecDeque};
 use data::failure::{fail, Outcome};
 use data::json::Json;
 use data::yaml::{Aliases, Content, Document, Node};
-use pattern::{pattern, trim, Match};
+use pattern::{Parts, pattern, trim, Match};
 use platform::paths;
 
 use crate::actions_github::ActionsGitHub;
@@ -18,7 +18,7 @@ use crate::package::normalized_action;
 use crate::source_repos::is_dot_segment;
 use crate::tree::Tree;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct ActionUse {
     /// `owner/repo`, in lower case.
     pub repository: String,
@@ -31,7 +31,7 @@ pub struct ActionUse {
     pub file: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
 pub struct ActionsInventory {
     pub uses: Vec<ActionUse>,
     /// `docker://` uses, which no advisory source covers.
@@ -110,6 +110,7 @@ enum Place {
 }
 
 /// Collects the `uses:` of one file, one per occurrence: a step and its alias are two.
+#[derive(Drop)]
 struct Walk<'w, 'n> {
     file: &'w str,
     aliases: Aliases<'n>,
@@ -128,7 +129,7 @@ impl<'n> Walk<'_, 'n> {
         if ancestors.contains(&node.id) {
             return Ok(());
         }
-        self.nodes += 1;
+        self.nodes = self.nodes.saturating_add(1);
         if self.nodes > MOST_NODES {
             return fail(format!("{}: too many YAML nodes once aliases are followed", self.file));
         }
@@ -180,7 +181,7 @@ impl<'n> Walk<'_, 'n> {
             let comment = own.or(node.and_then(|node| node.comment.as_deref())).map(trim).filter(|comment| !comment.is_empty());
             self.uses.push(ActionUse {
                 repository: format!("{}/{}", action.group_or_empty(1), action.group_or_empty(2)).to_lowercase(),
-                path: action.group(3).map(|path| path[1..].to_string()),
+                path: action.group(3).map(|path| path.rest(1).to_string()),
                 reference: action.group_or_empty(4).to_string(),
                 comment: comment.map(|comment| comment.to_string()),
                 file: self.file.to_string(),
@@ -193,7 +194,7 @@ impl<'n> Walk<'_, 'n> {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Drop)]
 struct FileUses {
     uses: Vec<ActionUse>,
     local: Vec<String>,
@@ -213,6 +214,7 @@ fn uses_in(text: &str, file: &str) -> Outcome<FileUses> {
 }
 
 /// A file to read, under the first of its names that's there.
+#[derive(Drop)]
 struct Wanted {
     names: Vec<String>,
     /// The gap when it isn't there, for one that a `uses:` points at.
@@ -273,7 +275,7 @@ fn local_use(local: &str, file: &str) -> Outcome<Wanted> {
     Ok(Wanted { names: vec![paths::join(&[&path, "action.yml"]), paths::join(&[&path, "action.yaml"])], gap: Some(gap) })
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub enum Resolution {
     /// To this version.
     Pinned(String),
@@ -283,6 +285,7 @@ pub enum Resolution {
 }
 
 /// Whether a use is pinned to a commit whose comment names a tag that points at it.
+#[unconfined]
 pub fn resolve(action: &ActionUse, github: &ActionsGitHub) -> Outcome<Resolution> {
     if !COMMIT.test(&action.reference) {
         return Ok(Resolution::Unpinned);
@@ -303,7 +306,7 @@ pub fn resolve(action: &ActionUse, github: &ActionsGitHub) -> Outcome<Resolution
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::FakeTree;
+    use crate::fake::{FakeTree, texts};
 
     fn labels(text: &str) -> Vec<String> {
         uses_in(text, "f").unwrap().uses.iter().map(|action| format!("{}@{} {}", action.name(), action.reference, action.comment.as_deref().unwrap_or("-"))).collect()
@@ -312,12 +315,12 @@ mod tests {
     #[test]
     fn finds_uses_wherever_they_are() {
         let text = "jobs:\n  a:\n    steps:\n      - &s\n        uses: Acme/One/Sub@abc # v1.2.3\n      - *s\n  b:\n    uses: acme/two/.github/workflows/w.yml@v2\nenv:\n  uses: not an action\n  x:\n    uses: acme/three@v3\n";
-        assert_eq!(labels(text), ["acme/one/Sub@abc v1.2.3", "acme/one/Sub@abc v1.2.3", "acme/two/.github/workflows/w.yml@v2 -", "acme/three@v3 -"]);
+        assert_eq!(labels(text), texts(&["acme/one/Sub@abc v1.2.3", "acme/one/Sub@abc v1.2.3", "acme/two/.github/workflows/w.yml@v2 -", "acme/three@v3 -"]));
     }
 
     #[test]
     fn follows_aliases_of_keys_and_values() {
-        assert_eq!(labels("x: [&k uses, &v acme/a@v1]\ny:\n  *k : *v # v1.0.0\n"), ["acme/a@v1 v1.0.0"]);
+        assert_eq!(labels("x: [&k uses, &v acme/a@v1]\ny:\n  *k : *v # v1.0.0\n"), texts(&["acme/a@v1 v1.0.0"]));
     }
 
     #[test]
@@ -346,12 +349,12 @@ mod tests {
             ("tools/x/action.yaml", "runs:\n  steps:\n    - uses: acme/a@v1\n"),
         ]);
         let inventory = read(&tree).unwrap();
-        assert_eq!(inventory.files, [".github/workflows/ci.yml", "tools/x/action.yaml"]);
+        assert_eq!(inventory.files, texts(&[".github/workflows/ci.yml", "tools/x/action.yaml"]));
         assert_eq!((inventory.uses.len(), inventory.docker.as_slice()), (1, ["docker://alpine (.github/workflows/ci.yml)".to_string()].as_slice()));
-        assert_eq!(inventory.gaps, [
+        assert_eq!(inventory.gaps, texts(&[
             "GitHub Actions local action ./gone (.github/workflows/ci.yml) has no action.yml, so what it uses isn't read",
             "GitHub Actions local workflow ./.github/workflows/missing.yml (.github/workflows/ci.yml) doesn't exist, so what it uses isn't read",
-        ]);
+        ]));
         let outside = FakeTree::new(&[("action.yml", "runs:\n  steps:\n    - uses: ./../x\n")]);
         assert_eq!(read(&outside).unwrap_err().message(), "action.yml: `uses: ./../x` points outside the repository");
     }

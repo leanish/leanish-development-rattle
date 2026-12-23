@@ -15,6 +15,7 @@ use crate::npm_lock::{changed_packages, is_from_registry, replaced_artifacts, so
 use crate::npm_registry::{identity_baseline, NpmRegistry};
 use crate::package::PackageVersion;
 
+#[derive(Drop)]
 pub struct NpmContext<'a> {
     pub registry: &'a NpmRegistry<'a>,
     pub exceptions: &'a Exceptions,
@@ -22,7 +23,7 @@ pub struct NpmContext<'a> {
     pub now: Moment,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq, Drop)]
 pub struct NpmChanges {
     pub problems: Vec<String>,
     pub changes: Vec<ChangedVersion>,
@@ -31,6 +32,7 @@ pub struct NpmChanges {
     pub trusted: Vec<ChangedVersion>,
 }
 
+#[unconfined]
 pub fn between(base: &[LockedPackage], head: &[LockedPackage], context: &NpmContext) -> Outcome<NpmChanges> {
     let config = context.config;
     let mut found = NpmChanges { problems: source_problems(head, &config.registries), ..NpmChanges::default() };
@@ -88,7 +90,7 @@ fn replaced_entries(name: &str, base: &[LockedPackage], head: &[LockedPackage]) 
 mod tests {
     use super::*;
     use crate::config::TrustedPackages;
-    use crate::fake::{FakeMachine, Reply};
+    use crate::fake::{FakeMachine, Reply, texts};
     use crate::npm_registry::tests::locked;
 
     const PACKUMENT: &str = r#"{"time":{"1.0.0":"2025-01-01T00:00:00Z","1.1.0":"2026-01-30T00:00:00Z"},
@@ -106,7 +108,7 @@ mod tests {
         let kept = LockedPackage { path: "node_modules/b/node_modules/a".to_string(), ..locked("a", "1.0.0") };
         let found_changes = found(&[locked("a", "1.0.0"), kept.clone()], &[locked("a", "1.1.0"), kept.clone()], &Config::default_one());
         assert_eq!((found_changes.problems.len(), found_changes.changes[0].published.day()), (0, "2026-01-30".to_string()));
-        assert_eq!(found_changes.changes[0].replaced, ["1.0.0"]);
+        assert_eq!(found_changes.changes[0].replaced, texts(&["1.0.0"]));
         let added = LockedPackage { path: "node_modules/c/node_modules/a".to_string(), ..locked("a", "1.1.0") };
         assert_eq!(found(&[kept.clone()], &[kept, added], &Config::default_one()).changes[0].replaced.len(), 0);
     }
@@ -116,7 +118,7 @@ mod tests {
         let other = LockedPackage { integrity: Some("sha512-AAAA".to_string()), ..locked("a", "1.0.0") };
         assert_eq!(
             found(&[locked("a", "1.0.0")], &[other], &Config::default_one()).problems,
-            ["a@1.0.0 at node_modules/a changed its source or bytes without changing version: the gate can't tell the new artifact is the same package"]
+            texts(&["a@1.0.0 at node_modules/a changed its source or bytes without changing version: the gate can't tell the new artifact is the same package"])
         );
     }
 
@@ -127,7 +129,7 @@ mod tests {
         let config = Config { registries: vec![registry], ..Config::default_one() };
         assert_eq!(
             found(&[], &[package.clone()], &config).problems,
-            ["@s/a@1.1.0 comes from https://npm.example.com/@s/a/-/a-1.1.0.tgz, where the gate can't check its release age or publisher identity"]
+            texts(&["@s/a@1.1.0 comes from https://npm.example.com/@s/a/-/a-1.1.0.tgz, where the gate can't check its release age or publisher identity"])
         );
         let trusting = Config { trusted: TrustedPackages { npm_scopes: vec!["@s".to_string()], ..config.trusted.clone() }, ..config };
         assert!(found(&[], &[package], &trusting).problems[0].ends_with("; an identity exception records the review"));

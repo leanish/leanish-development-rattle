@@ -33,11 +33,13 @@ pub struct Sources<'a> {
 
 impl Sources<'_> {
     /// Each version's `owner/repo`, in lower case, by its key.
+    #[unconfined]
     pub fn repositories(&self, versions: &[PackageVersion]) -> Outcome<BTreeMap<String, Option<String>>> {
         let repositories = map_limited(versions, AT_ONCE, |version: &PackageVersion| self.repository(version))?;
         Ok(versions.iter().map(|version| version.key()).zip(repositories).collect())
     }
 
+    #[unconfined]
     pub fn repository(&self, version: &PackageVersion) -> Outcome<Option<String>> {
         if let Some(repository) = self.overrides.get(&version.package.key()) {
             return Ok(Some(repository.to_lowercase()));
@@ -57,6 +59,7 @@ impl Sources<'_> {
         }
     }
 
+    #[unconfined]
     fn npm_repository(&self, version: &PackageVersion) -> Outcome<Option<String>> {
         let url = format!("{}/{}", npm_package_url(version.name())?, url_component(&version.version)?);
         let response = fetch(self.machine, &Request::get(&url).with_header("accept", "application/json"))?;
@@ -66,6 +69,7 @@ impl Sources<'_> {
         Ok(response.json()?.get("repository").and_then(github_repository))
     }
 
+    #[unconfined]
     fn maven_repository(&self, version: &PackageVersion, depth: usize) -> Outcome<Option<String>> {
         let Some(pom) = self.pom(version)? else {
             return Ok(None);
@@ -81,6 +85,7 @@ impl Sources<'_> {
     }
 
     /// The version's POM from the first repository that has it.
+    #[unconfined]
     fn pom(&self, version: &PackageVersion) -> Outcome<Option<String>> {
         for repository in self.maven_repositories {
             let response = fetch(self.machine, &Request::get(&pom_url(repository, version)?))?;

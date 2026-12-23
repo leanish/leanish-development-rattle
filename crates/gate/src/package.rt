@@ -2,9 +2,10 @@
 
 use std::collections::BTreeSet;
 
+use pattern::Parts;
 use versions::scheme::Ecosystem;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Package {
     pub ecosystem: Ecosystem,
     /// npm: the package name; Maven: `group:artifact`; Actions: `owner/repo[/path]`.
@@ -34,7 +35,7 @@ impl Package {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct PackageVersion {
     pub package: Package,
     pub version: String,
@@ -72,7 +73,7 @@ pub fn distinct_versions(versions: Vec<PackageVersion>) -> Vec<PackageVersion> {
 /// The repository that supplies an action's tags, releases and repository advisories.
 pub fn action_repository(name: &str) -> &str {
     match name.match_indices('/').nth(1) {
-        Some((second_slash, _)) => &name[..second_slash],
+        Some((second_slash, _)) => name.part(0, second_slash),
         None => name,
     }
 }
@@ -80,7 +81,7 @@ pub fn action_repository(name: &str) -> &str {
 /// GitHub repository names ignore case; paths in a repository keep it.
 pub fn normalized_action(name: &str) -> String {
     let repository = action_repository(name);
-    format!("{}{}", repository.to_lowercase(), &name[repository.len()..])
+    format!("{}{}", repository.to_lowercase(), name.rest(repository.len()))
 }
 
 /// The names an advisory can use for this action: the whole repository and the exact action.
@@ -93,13 +94,14 @@ pub fn action_advisory_names(name: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::texts;
 
     #[test]
     fn names_actions_by_repository_and_path() {
         assert_eq!(action_repository("Acme/Tools/setup/java"), "Acme/Tools");
         assert_eq!(normalized_action("Acme/Tools/Setup"), "acme/tools/Setup");
-        assert_eq!(action_advisory_names("Acme/Tools/Setup"), ["acme/tools", "acme/tools/Setup"]);
-        assert_eq!(action_advisory_names("Acme/Tools"), ["acme/tools"]);
+        assert_eq!(action_advisory_names("Acme/Tools/Setup"), texts(&["acme/tools", "acme/tools/Setup"]));
+        assert_eq!(action_advisory_names("Acme/Tools"), texts(&["acme/tools"]));
     }
 
     #[test]

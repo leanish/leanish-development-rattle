@@ -29,7 +29,7 @@ use crate::package::Package;
 use crate::shape;
 use crate::source_repos::{is_dot_segment, MAVEN_CENTRAL};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Config {
     /// npm lockfiles to read, from the repository's root, each of which must exist. When it isn't
     /// configured, `package-lock.json` if the tree has one.
@@ -56,7 +56,7 @@ pub struct Config {
     pub compatible_lines: Vec<(String, usize)>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
 pub struct TrustedPackages {
     /// With the `@`.
     pub npm_scopes: Vec<String>,
@@ -200,8 +200,10 @@ fn texts(record: &Object, field: &str, place: &str) -> Outcome<Option<Vec<String
 fn release_age_days(value: Option<&Json>) -> Outcome<u64> {
     match value {
         None | Some(Json::Null) => Ok(DEFAULT_RELEASE_AGE_DAYS),
-        Some(Json::Number(days)) if *days >= 0.0 && days.fract() == 0.0 => Ok(*days as u64),
-        Some(_) => fail(format!("{}: releaseAgeDays must be a nonnegative integer", FILE)),
+        Some(days) => match days.as_whole() {
+            Some(days) => Ok(days),
+            None => fail(format!("{}: releaseAgeDays must be a nonnegative integer", FILE)),
+        },
     }
 }
 
@@ -242,8 +244,8 @@ fn compatible_lines(value: Option<&Json>) -> Outcome<Vec<(String, usize)>> {
         if !names_package {
             return fail(format!("{}: {} isn't <ecosystem>:<package> (a trailing * matches a prefix)", place, pattern));
         }
-        match segments {
-            Json::Number(segments) if *segments >= 1.0 && segments.fract() == 0.0 => lines.push((pattern.clone(), *segments as usize)),
+        match segments.as_whole() {
+            Some(segments) if segments >= 1 => lines.push((pattern.clone(), usize::try_from(segments).unwrap_or(usize::MAX))),
             _ => return fail(format!("{}: {} must map to a positive number of segments", place, pattern)),
         }
     }
@@ -261,6 +263,7 @@ fn entries<'j>(value: Option<&'j Json>, place: &str) -> Outcome<&'j [(String, Js
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::texts;
 
     fn read(text: &str) -> Outcome<Config> {
         Config::read(&Json::parse(text).unwrap())
@@ -285,7 +288,7 @@ mod tests {
             "compatibleLines": { "npm:b*": 2, "npm:a": 1 }
         }"#.replace(", \"/\"]", "]").as_str()).unwrap();
         assert_eq!(config.lockfiles, Some(vec!["a/package-lock.json".to_string()]));
-        assert_eq!(config.registries, ["https://npm.acme.test"]);
+        assert_eq!(config.registries, texts(&["https://npm.acme.test"]));
         assert_eq!(config.gradle_builds, Some(vec![".".to_string(), "sub".to_string()]));
         assert_eq!(config.release_age_days, 3);
         assert_eq!(config.repositories.get("Maven|g:a").map(|name| name.as_str()), Some("Acme/tools"));

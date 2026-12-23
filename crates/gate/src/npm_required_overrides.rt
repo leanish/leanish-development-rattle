@@ -2,6 +2,7 @@
 //! dependency stays in. Overrides that a change adds aren't read, since they could make a version look
 //! necessary.
 
+use pattern::Parts;
 use data::failure::{fail, Outcome};
 use data::json::{Json, Object};
 use platform::paths;
@@ -31,6 +32,7 @@ pub fn overriding_manifest(base: &dyn Tree, lockfile: &str) -> Outcome<Option<Js
 
 /// A copy in the chain from the root to the one that's constrained. One that isn't installed yet has no
 /// version.
+#[derive(Drop)]
 struct Copy<'a> {
     name: &'a str,
     version: Option<&'a str>,
@@ -53,7 +55,7 @@ fn apply(rules: &Object, manifest: &Json, chain: &[Copy], name: &str, ranges: &m
             if !is_selected(selector, copy)? {
                 continue;
             }
-            let below = &chain[index + 1..];
+            let below = chain.rest(index).split_first().map_or(&[][..], |(_, below)| below);
             let value = if rule.as_object().is_some() { rule.get(".") } else { Some(rule) };
             if let Some(value) = value.filter(|_| below.is_empty()) {
                 ranges.push(override_range(value, manifest, name)?);
@@ -130,7 +132,7 @@ pub fn direct_line(packages: &Object, path: &str, name: &str, config: &Config) -
         return fail(format!("{}: unreadable compatible line", name));
     };
     let bound = |raise: u64| {
-        let part = |index: usize| numbers.get(index).map_or(0, |number| if index + 1 == numbers.len() { number + raise } else { *number });
+        let part = |index: usize| numbers.get(index).map_or(0, |number| if index.saturating_add(1) == numbers.len() { number.saturating_add(raise) } else { *number });
         format!("{}.{}.{}", part(0), part(1), part(2))
     };
     Ok(Some(format!(">={} <{}", bound(0), bound(1))))
@@ -139,6 +141,7 @@ pub fn direct_line(packages: &Object, path: &str, name: &str, config: &Config) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::texts;
     use crate::npm_required::tests::object;
 
     const PACKAGES: &str = r#"{"":{"dependencies":{"a":"^1.2.0","z":"^0.4.0"}},"node_modules/a":{"version":"1.2.3"},"node_modules/a/node_modules/b":{"version":"2.0.0"},"node_modules/z":{"version":"0.4.2"}}"#;
@@ -151,10 +154,10 @@ mod tests {
     #[test]
     fn overrides_reach_what_they_select() {
         let nested = "node_modules/a/node_modules/b";
-        assert_eq!(ranges(r#"{"b":"^2","a":{"b":"~2.0","c":"1"},"a@^2":{"b":"9"},"a@^1":{"b":{".":"2.x"}}}"#, nested, "b").unwrap(), ["^2", "~2.0", "2.x"]);
-        assert_eq!(ranges(r#"{"a":"$a"}"#, "node_modules/a", "a").unwrap(), ["^1.2.0"]);
+        assert_eq!(ranges(r#"{"b":"^2","a":{"b":"~2.0","c":"1"},"a@^2":{"b":"9"},"a@^1":{"b":{".":"2.x"}}}"#, nested, "b").unwrap(), texts(&["^2", "~2.0", "2.x"]));
+        assert_eq!(ranges(r#"{"a":"$a"}"#, "node_modules/a", "a").unwrap(), texts(&["^1.2.0"]));
         assert_eq!(ranges(r#"{"a":"$x"}"#, "node_modules/a", "a").unwrap_err().message(), "a: unresolved override reference $x");
-        assert_eq!(ranges(r#"{"n":"1"}"#, "node_modules/n", "n").unwrap(), ["1"]);
+        assert_eq!(ranges(r#"{"n":"1"}"#, "node_modules/n", "n").unwrap(), texts(&["1"]));
         assert!(ranges(r#"{"n@1":"1"}"#, "node_modules/n", "n").is_err());
     }
 

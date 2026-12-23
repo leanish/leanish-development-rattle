@@ -12,6 +12,7 @@
 
 use std::collections::BTreeSet;
 
+use pattern::Parts;
 use data::failure::{fail, Outcome};
 use data::json::Json;
 use data::toml;
@@ -19,6 +20,7 @@ use data::toml;
 use crate::shape::dug_text;
 use crate::tree::Tree;
 
+#[derive(Drop)]
 pub struct GradleSources {
     texts: Vec<String>,
     /// `group:name`
@@ -67,8 +69,9 @@ impl GradleSources {
 /// stray apostrophe can't hide it.
 fn is_quoted(text: &str, value: &str, may_continue: bool) -> bool {
     text.match_indices(value).any(|(at, _)| {
-        let after = &text[at + value.len()..];
-        text[..at].ends_with(['"', '\'']) && (after.starts_with(['"', '\'']) || may_continue && after.starts_with(':'))
+        let (before, found) = (text.part(0, at), text.rest(at));
+        let after = found.strip_prefix(value).unwrap_or("");
+        before.ends_with(['"', '\'']) && (after.starts_with(['"', '\'']) || may_continue && after.starts_with(':'))
     })
 }
 

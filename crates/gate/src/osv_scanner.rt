@@ -19,7 +19,7 @@ use crate::package::{distinct_versions, PackageVersion};
 use crate::shape::{optional_text, text_list};
 
 /// What the gate reads from an OSV record.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct OsvRecord {
     pub id: String,
     pub aliases: Vec<String>,
@@ -51,6 +51,7 @@ pub fn scanner_version(machine: &dyn Machine, program: &str) -> Outcome<String> 
 }
 
 /// The OSV records affecting each version, by its key. Withdrawn ones are left out.
+#[unconfined]
 pub fn scan(machine: &dyn Machine, program: &str, versions: &[PackageVersion]) -> Outcome<BTreeMap<String, Vec<OsvRecord>>> {
     let versions = distinct_versions(versions.to_vec());
     let mut affecting: BTreeMap<String, Vec<OsvRecord>> = BTreeMap::new();
@@ -159,6 +160,7 @@ fn last_line(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::texts;
 
     #[test]
     fn reads_the_scanners_report() {
@@ -170,7 +172,7 @@ mod tests {
         let scanned = scanned(report).unwrap();
         assert_eq!(scanned[0].0.label(), "a@1");
         assert_eq!(scanned[0].1[0].severity, Some("HIGH".to_string()));
-        assert_eq!(scanned[0].1[0].cwe_ids, ["CWE-1"]);
+        assert_eq!(scanned[0].1[0].cwe_ids, texts(&["CWE-1"]));
         assert!(scanned[0].1[1].is_withdrawn);
         assert_eq!(scanned[1], (PackageVersion::new(Ecosystem::Maven, "g:a", "2"), vec![]));
     }

@@ -40,7 +40,7 @@ impl RangeVerdict {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub struct Record {
     pub id: String,
     pub aliases: Vec<String>,
@@ -68,12 +68,14 @@ impl Record {
 }
 
 /// A reviewed database's own record.
+#[derive(Drop)]
 pub struct ReviewedRecord {
     pub record: Record,
     pub is_malicious: bool,
 }
 
 /// Each id is asked for once per source, whatever comes back.
+#[derive(Drop)]
 pub struct Records<'a> {
     github: GitHub<'a>,
     from_github: Memo<Option<Arc<Json>>>,
@@ -85,6 +87,7 @@ impl<'a> Records<'a> {
         Records { github, from_github: Memo::new(), from_osv: Memo::new() }
     }
 
+    #[unconfined]
     pub fn github(&self, id: &str, package: &Package, versions: &[String]) -> Outcome<Option<Record>> {
         match self.raw_github(id)? {
             Some(raw) => Ok(Some(github_record(&raw, id, package, versions)?)),
@@ -92,6 +95,7 @@ impl<'a> Records<'a> {
         }
     }
 
+    #[unconfined]
     pub fn osv(&self, id: &str, package: &Package, versions: &[String]) -> Outcome<Option<Record>> {
         match self.raw_osv(id)? {
             Some(raw) => Ok(Some(osv_record(&raw, id, package, versions)?)),
@@ -102,6 +106,7 @@ impl<'a> Records<'a> {
     /// The reviewed record that may overrule a repository's: GitHub's for actions, by GHSA ids alone, and
     /// OSV's for the rest, by any id. It's checked whole first. GitHub's malware records count only when
     /// they confirm the version or can't say: they never clear one.
+    #[unconfined]
     pub fn reviewed(&self, id: &str, version: &PackageVersion) -> Outcome<Option<ReviewedRecord>> {
         let versions = [version.version.clone()];
         if version.ecosystem() != Ecosystem::Actions {
@@ -143,10 +148,12 @@ impl<'a> Records<'a> {
         Ok(Some(ReviewedRecord { record, is_malicious }))
     }
 
+    #[unconfined]
     fn raw_github(&self, id: &str) -> Outcome<Option<Arc<Json>>> {
         self.from_github.get(id, || answer(self.github.get(&format!("{}/advisories/{}", API, encoded(id)))?, &format!("GitHub advisory {}", id)))
     }
 
+    #[unconfined]
     fn raw_osv(&self, id: &str) -> Outcome<Option<Arc<Json>>> {
         let request = Request::get(&format!("{}/vulns/{}", OSV_API, encoded(id)));
         self.from_osv.get(id, || answer(fetch(self.github.machine, &request)?, &format!("OSV record {}", id)))
@@ -379,6 +386,7 @@ fn osv_record(raw: &Json, id: &str, package: &Package, versions: &[String]) -> O
     })
 }
 
+#[derive(Drop)]
 struct OsvRange {
     kind: String,
     /// None when they can't be read, which never counts as not affected.
@@ -393,6 +401,7 @@ enum EventKind {
     Limit,
 }
 
+#[derive(Drop)]
 struct Event {
     kind: EventKind,
     at: String,
@@ -470,6 +479,7 @@ fn osv_verdict(entries: &[&Json], ecosystem: Ecosystem, version: &str) -> RangeV
 }
 
 /// The highest event that a version has reached.
+#[derive(Drop)]
 struct Reached<'e> {
     event: &'e Event,
     starts: bool,

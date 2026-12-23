@@ -38,7 +38,7 @@ pub struct Limits {
 pub const LIMITS: Limits = Limits { depth: 8, nodes: 128, versions: 2048 };
 
 /// A version at a path of the lockfile.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct RequiredNode {
     pub name: String,
     pub version: String,
@@ -51,7 +51,7 @@ impl RequiredNode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct RequiredTarget {
     pub node: RequiredNode,
     pub parent: RequiredNode,
@@ -63,7 +63,7 @@ pub struct RequiredTarget {
     pub is_exempt: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct RequiredProof {
     pub root: RequiredNode,
     pub targets: Vec<RequiredTarget>,
@@ -74,6 +74,7 @@ pub struct RequiredProof {
 pub type Fixes = BTreeMap<String, (String, String)>;
 
 /// What one proof is made with. A root must be known to be the fix that the rule picks.
+#[derive(Drop)]
 pub struct Prover<'a> {
     pub registry: &'a NpmRegistry<'a>,
     pub config: &'a Config,
@@ -92,6 +93,7 @@ pub struct Prover<'a> {
 }
 
 impl Prover<'_> {
+    #[unconfined]
     pub fn prove(mut self, root: &RequiredNode) -> RequiredProof {
         let mut proof = RequiredProof { root: root.clone(), targets: Vec::new(), problems: Vec::new() };
         if let Err(problem) = self.visit(root, 0, &mut BTreeSet::new(), &mut proof.targets) {
@@ -100,6 +102,7 @@ impl Prover<'_> {
         proof
     }
 
+    #[unconfined]
     fn visit(&mut self, node: &RequiredNode, depth: usize, seen: &mut BTreeSet<String>, targets: &mut Vec<RequiredTarget>) -> Outcome<()> {
         let id = format!("{}|{}", node.path, node.label());
         if seen.contains(&id) {
@@ -138,14 +141,15 @@ impl Prover<'_> {
     }
 
     /// Visits a target, which joins the proof if it's exempt or if something it requires is.
+    #[unconfined]
     fn follow(&mut self, target: RequiredTarget, depth: usize, seen: &mut BTreeSet<String>, targets: &mut Vec<RequiredTarget>) -> Outcome<()> {
         let before = targets.len();
         let node = target.node.clone();
         if target.is_exempt {
             targets.push(target);
-            return self.visit(&node, depth + 1, seen, targets);
+            return self.visit(&node, depth.saturating_add(1), seen, targets);
         }
-        self.visit(&node, depth + 1, seen, targets)?;
+        self.visit(&node, depth.saturating_add(1), seen, targets)?;
         if targets.len() > before {
             targets.insert(before, target);
         }
@@ -174,6 +178,7 @@ impl Prover<'_> {
         self.chosen.set(&node.path, Json::Object(entry));
     }
 
+    #[unconfined]
     fn target(&self, parent: &RequiredNode, edge: Requirement, path: String) -> Outcome<RequiredTarget> {
         let (name, range) = requirement_spec(&edge.key, &edge.spec)?;
         let mut ranges = vec![range];
@@ -273,7 +278,7 @@ pub fn requirement_spec(key: &str, spec: &str) -> Outcome<(String, String)> {
     Ok((name.to_string(), range.to_string()))
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Requirement {
     pub key: String,
     pub spec: String,
@@ -332,6 +337,7 @@ pub fn required_path(packages: &Object, parent: &str, key: &str, is_peer: bool) 
 
 /// The ranges in which installed packages require the copy of `name` at `path`, by their registry manifests.
 /// What the repository declares doesn't count: a pull request could narrow it at will.
+#[unconfined]
 fn registry_ranges(packages: &Object, registry: &NpmRegistry, path: &str, name: &str) -> Outcome<Vec<String>> {
     let mut ranges = Vec::new();
     for (owner, entry) in packages.entries() {
@@ -372,7 +378,7 @@ pub fn installed_name(path: &str) -> &str {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::fake::{FakeMachine, Reply};
+    use crate::fake::{FakeMachine, Reply, texts};
 
     /// A registry's document: each version with its publish day and the rest of its manifest.
     pub fn packument(versions: &[(&str, &str, &str)]) -> Reply {
@@ -448,7 +454,7 @@ pub mod tests {
         ];
         let overridden = proof(replies(), BASE, Some(r#"{"overrides":{"b":"1.2.0"}}"#));
         assert_eq!(overridden.targets[0].node.version, "1.2.0");
-        assert_eq!(proof(replies(), BASE, Some(r#"{"overrides":{"b":"1.0.0"}}"#)).problems, ["a@1.1.0: b: no stable non-deprecated version satisfies ^1.1.0 & 1.0.0 & ^1.1.0"]);
+        assert_eq!(proof(replies(), BASE, Some(r#"{"overrides":{"b":"1.0.0"}}"#)).problems, texts(&["a@1.1.0: b: no stable non-deprecated version satisfies ^1.1.0 & 1.0.0 & ^1.1.0"]));
     }
 
     #[test]
@@ -467,7 +473,7 @@ pub mod tests {
     fn optional_dependencies_replace_ordinary_ones() {
         let manifest = object(r#"{"dependencies":{"b":"1","c":"1"},"optionalDependencies":{"b":"2"},"peerDependencies":{"p":"*"},"peerDependenciesMeta":{"p":{"optional":true}}}"#);
         let found: Vec<String> = requirements(&manifest).unwrap().iter().map(|edge| format!("{} {} {} {}", edge.key, edge.spec, edge.is_peer, edge.is_optional)).collect();
-        assert_eq!(found, ["p * true true", "b 2 false true", "c 1 false false"]);
+        assert_eq!(found, texts(&["p * true true", "b 2 false true", "c 1 false false"]));
         assert!(requirements(&object(r#"{"dependencies":{"b":1}}"#)).is_err());
         assert_eq!(requirement_spec("x", "npm:@s/y@^1"), Ok(("@s/y".to_string(), "^1".to_string())));
         assert!(requirement_spec("x", "latest-tag").is_err());

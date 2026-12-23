@@ -12,6 +12,7 @@
 //! V passes only if it's that version. If an older fix ends its wait before CI runs, the proof fails on
 //! purpose: that one is safer. All of it is read from the comparison's snapshot, which has every candidate.
 
+use std::marker::Unconditional;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -118,7 +119,7 @@ fn candidate_versions(config: &Config, package: &Package, from: &str, to: &str, 
 // ---- Advisory groups on a version ----
 
 /// The groups of the version's advisories that `keep` keeps.
-fn groups_where<K: Fn(&Advisory) -> bool>(snapshot: &Snapshot, version: &PackageVersion, keep: K) -> Outcome<Vec<String>> {
+fn groups_where<K: Fn(&Advisory) -> bool + Drop + Unconditional>(snapshot: &Snapshot, version: &PackageVersion, keep: K) -> Outcome<Vec<String>> {
     let advisories = snapshot.advisories(version)?;
     Ok(distinct(advisories.iter().filter(|advisory| keep(advisory)).map(|advisory| snapshot.group(&advisory.id)).collect()))
 }
@@ -174,7 +175,7 @@ pub fn fixes(snapshot: &Snapshot, package: &Package, from: &str, targets: &[Stri
 // ---- Vetoes ----
 
 /// A candidate that advisories no reviewed source reports ruled out by themselves.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Veto {
     pub version: String,
     /// Every id of the groups that ruled it out.
@@ -231,7 +232,7 @@ pub fn without_veto_note(text: &str) -> &str {
 }
 
 /// The vetoes recorded with a choice: the nearest ones, and how many were left out.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
 pub struct RecordedVetoes {
     pub vetoed: Vec<Veto>,
     pub left_out: usize,
@@ -254,7 +255,7 @@ pub fn nearest_vetoes(vetoes: &[Veto], order: &[String], chosen: &str) -> Outcom
 
 // ---- The rule ----
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub enum Choice {
     Version { version: String, line: String, has_waited: bool },
     /// Fixes in the line whose publish time isn't known, so an older one that has waited can't be ruled
@@ -291,7 +292,7 @@ pub fn choose(package: &Package, fixing: &[String], catalog: &dyn VersionCatalog
 /// By replaced version, its candidates, ascending.
 pub type CandidatesByReplaced = BTreeMap<String, Vec<String>>;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Drop)]
 pub struct Candidates {
     /// Every one, to scan with the rest.
     pub versions: Vec<PackageVersion>,
@@ -386,10 +387,12 @@ pub fn problem_with(
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::fake::texts;
     use crate::snapshot::tests::{advisory, npm, snapshot_of};
     use crate::snapshot::Source;
 
     /// A registry with these versions of anything, each with its publish day.
+    #[derive(Drop)]
     pub struct FakeCatalog {
         pub days: Vec<(&'static str, Option<&'static str>)>,
     }
@@ -407,10 +410,6 @@ pub mod tests {
 
     pub fn now() -> Moment {
         Moment::read("2026-01-31T00:00:00Z").unwrap()
-    }
-
-    fn texts(texts: &[&str]) -> Vec<String> {
-        texts.iter().map(|text| text.to_string()).collect()
     }
 
     fn problem(young: &str, replaced: &[&str], days: Vec<(&'static str, Option<&'static str>)>, snapshot: &Snapshot) -> Option<String> {
@@ -480,11 +479,11 @@ pub mod tests {
     fn moves_keep_prereleases_and_flavors_apart() {
         let maven = Package::new(Ecosystem::Maven, "g:a");
         let all = texts(&["2.0-jre", "2.0-android", "1.5-jre", "3.0-rc1-jre", "1.0-jre"]);
-        assert_eq!(moves_from(&maven, "1.0-jre", &all, Direction::Above).unwrap(), ["1.5-jre", "2.0-jre"]);
+        assert_eq!(moves_from(&maven, "1.0-jre", &all, Direction::Above).unwrap(), texts(&["1.5-jre", "2.0-jre"]));
         let npm = Package::new(Ecosystem::Npm, "a");
         let all = texts(&["2.0.0", "nonsense", "1.0.0", "3.0.0-rc.1", "0.9.0"]);
-        assert_eq!(moves_from(&npm, "1.0.0", &all, Direction::Any).unwrap(), ["0.9.0", "2.0.0"]);
-        assert_eq!(moves_from(&npm, "1.0.0-rc.1", &all, Direction::Above).unwrap(), ["1.0.0", "2.0.0", "3.0.0-rc.1"]);
+        assert_eq!(moves_from(&npm, "1.0.0", &all, Direction::Any).unwrap(), texts(&["0.9.0", "2.0.0"]));
+        assert_eq!(moves_from(&npm, "1.0.0-rc.1", &all, Direction::Above).unwrap(), texts(&["1.0.0", "2.0.0", "3.0.0-rc.1"]));
     }
 
     #[test]

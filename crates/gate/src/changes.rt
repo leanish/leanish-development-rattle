@@ -6,7 +6,7 @@ use data::moment::Moment;
 use crate::package::{Package, PackageVersion};
 
 /// A version that a change adds.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct ChangedVersion {
     pub version: PackageVersion,
     pub published: Moment,

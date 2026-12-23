@@ -24,7 +24,7 @@ const PAGE: usize = 100;
 /// Tags of tags that are followed.
 const TAG_DEPTH: usize = 5;
 
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 pub struct Releases {
     pub by_tag: Ordered<Moment>,
     /// Tags whose release is immutable: GitHub keeps them on the released commit.
@@ -33,6 +33,7 @@ pub struct Releases {
     pub is_complete: bool,
 }
 
+#[derive(Drop)]
 pub struct ActionsGitHub<'a> {
     github: GitHub<'a>,
     tag_commits: Memo<Option<String>>,
@@ -45,11 +46,13 @@ impl<'a> ActionsGitHub<'a> {
     }
 
     /// The commit that `tag` points at in the action's repository; nothing when there's no such tag.
+    #[unconfined]
     pub fn tag_commit(&self, action: &str, tag: &str) -> Outcome<Option<String>> {
         let repository = action_repository(action);
         self.tag_commits.get(&format!("{}@{}", repository, tag), || self.resolve_tag(repository, tag))
     }
 
+    #[unconfined]
     fn resolve_tag(&self, repository: &str, tag: &str) -> Outcome<Option<String>> {
         let Some(mut found) = self.get(&format!("/repos/{}/git/ref/tags/{}", repository, encoded(tag)))? else {
             return Ok(None);
@@ -68,11 +71,13 @@ impl<'a> ActionsGitHub<'a> {
     }
 
     /// The published releases of the action's repository.
+    #[unconfined]
     pub fn releases_of(&self, action: &str) -> Outcome<Arc<Releases>> {
         let repository = action_repository(action);
         self.releases.get(repository, || Ok(Arc::new(self.list_releases(repository)?)))
     }
 
+    #[unconfined]
     fn list_releases(&self, repository: &str) -> Outcome<Releases> {
         let mut releases = Releases { by_tag: Ordered::new(), immutable: BTreeSet::new(), is_complete: false };
         for page in 1..=RELEASE_PAGES {
@@ -101,6 +106,7 @@ impl<'a> ActionsGitHub<'a> {
 
     /// When the release of `tag` was published. Nothing when there's none, or only a mutable one: its tag
     /// can be moved to newer code, which would then inherit the release's age.
+    #[unconfined]
     pub fn release_published(&self, action: &str, tag: &str) -> Outcome<Option<Moment>> {
         let repository = action_repository(action);
         let releases = self.releases_of(repository)?;
@@ -112,6 +118,7 @@ impl<'a> ActionsGitHub<'a> {
     }
 
     /// GitHub's advisories, malware included, that affect the action's version under any of its names.
+    #[unconfined]
     pub fn advisories(&self, action: &str, version: &str) -> Outcome<Vec<Advisory>> {
         let names = action_advisory_names(action);
         // One parameter for each keeps any comma in a path from separating two.
@@ -136,10 +143,12 @@ impl<'a> ActionsGitHub<'a> {
         Ok(found)
     }
 
+    #[unconfined]
     fn get(&self, path: &str) -> Outcome<Option<Json>> {
         Ok(self.page(&format!("{}{}", API, path))?.map(|page| page.body))
     }
 
+    #[unconfined]
     fn page(&self, url: &str) -> Outcome<Option<Page>> {
         self.github.page(url, &format!("GitHub API {}", url.strip_prefix(API).unwrap_or(url)))
     }
@@ -191,7 +200,7 @@ fn advisory(entry: &Json, is_from_malware: bool) -> Outcome<Option<Advisory>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{FakeMachine, Reply};
+    use crate::fake::{FakeMachine, Reply, texts};
 
     #[test]
     fn follows_a_tag_to_its_commit() {
@@ -237,7 +246,7 @@ mod tests {
         let actions = ActionsGitHub::new(GitHub { machine: &machine, token: None });
         let found = actions.advisories("Acme/a", "v1").unwrap();
         assert_eq!(found.iter().map(|advisory| (advisory.id.as_str(), advisory.is_malicious)).collect::<Vec<_>>(), [("GHSA-1", false), ("GHSA-3", true)]);
-        assert_eq!(found[0].ids, ["GHSA-1", "CVE-1"]);
+        assert_eq!(found[0].ids, texts(&["GHSA-1", "CVE-1"]));
         assert!(actions.advisories("acme/b", "v1").is_err());
     }
 }

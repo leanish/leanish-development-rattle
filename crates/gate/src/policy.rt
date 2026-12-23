@@ -11,7 +11,7 @@ use crate::exceptions::Exceptions;
 use crate::findings::{Comparison, Finding};
 use crate::snapshot::Snapshot;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
 pub struct Verdict {
     pub failures: Vec<String>,
     pub warnings: Vec<String>,
@@ -77,6 +77,7 @@ pub fn describe(finding: &Finding) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::texts;
     use crate::findings::tests::located;
     use crate::findings::{compare, findings_of};
     use crate::snapshot::tests::{advisory, snapshot_of};
@@ -96,10 +97,10 @@ mod tests {
         let snapshot = sample();
         let findings = |label: &str| findings_of(&[located(label, &["x"])], &snapshot).unwrap();
         let verdict = |base: &str, head: &str| of_comparison(&compare(&findings(base), &findings(head)), &Exceptions::default(), &snapshot, TODAY);
-        assert_eq!(verdict("a@2", "a@1").failures, ["new: a@1: GHSA-a has no exception"]);
-        assert_eq!(verdict("a@1", "a@1").warnings, ["inherited: a@1: GHSA-a (HIGH; CVE-1) Bad"]);
-        assert_eq!(verdict("a@1", "a@2").notes, ["fixed: a@1: GHSA-a (HIGH; CVE-1) Bad"]);
-        assert_eq!(verdict("m@1", "m@1").failures, ["inherited: m@1: MAL-1 is a known-malicious package (no exception can cover it)"]);
+        assert_eq!(verdict("a@2", "a@1").failures, texts(&["new: a@1: GHSA-a has no exception"]));
+        assert_eq!(verdict("a@1", "a@1").warnings, texts(&["inherited: a@1: GHSA-a (HIGH; CVE-1) Bad"]));
+        assert_eq!(verdict("a@1", "a@2").notes, texts(&["fixed: a@1: GHSA-a (HIGH; CVE-1) Bad"]));
+        assert_eq!(verdict("m@1", "m@1").failures, texts(&["inherited: m@1: MAL-1 is a known-malicious package (no exception can cover it)"]));
     }
 
     #[test]

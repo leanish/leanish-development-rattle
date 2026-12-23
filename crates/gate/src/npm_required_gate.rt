@@ -23,6 +23,7 @@ use crate::tree::Tree;
 use crate::young_fixes::{problem_with, Candidates};
 
 /// Every publish time as long ago as can be, for a trusted package, which doesn't wait.
+#[derive(Drop)]
 struct WaitedCatalog<'a> {
     catalog: &'a dyn VersionCatalog,
 }
@@ -53,6 +54,7 @@ pub fn security_roots(changes: &[&ChangedVersion], candidates: &Candidates, snap
 }
 
 /// What `roots`, all of them known security fixes, force in each of head's lockfiles.
+#[unconfined]
 pub fn prove(roots: &[ChangedVersion], base: &dyn Tree, head: &dyn Tree, inventory: &Inventory, registry: &NpmRegistry, config: &Config, now: Moment) -> Outcome<Vec<RequiredProof>> {
     let mut proofs = Vec::new();
     let roots: Vec<&ChangedVersion> = roots.iter().filter(|root| root.version.ecosystem() == Ecosystem::Npm && !root.replaced.is_empty()).collect();
@@ -107,7 +109,7 @@ fn packages_in(lockfile: &str) -> Outcome<Object> {
 }
 
 /// What the proofs let through.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq, Drop)]
 pub struct Proved {
     /// The exempt versions' keys.
     pub versions: BTreeSet<String>,
@@ -137,7 +139,7 @@ pub fn proved(proofs: &[RequiredProof]) -> Proved {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{FakeMachine, FakeTree};
+    use crate::fake::{FakeMachine, FakeTree, texts};
     use crate::inventory::{self, MissingLockfile, TreeSources};
     use crate::npm_required::tests::packument;
     use crate::snapshot::tests::npm;
@@ -163,10 +165,10 @@ mod tests {
     #[test]
     fn exempts_only_what_landed_as_required() {
         let landed = proofs("1.1.0");
-        assert_eq!(landed.versions.iter().collect::<Vec<_>>(), ["npm|b|1.1.0"]);
+        assert_eq!(landed.versions.iter().cloned().collect::<Vec<_>>(), texts(&["npm|b|1.1.0"]));
         assert_eq!((landed.problems.len(), landed.notes.len()), (0, 1));
         let higher = proofs("1.2.0");
-        assert_eq!(higher.problems, ["b at node_modules/b must land at required version 1.1.0"]);
+        assert_eq!(higher.problems, texts(&["b at node_modules/b must land at required version 1.1.0"]));
         assert_eq!((higher.versions.len(), higher.notes.len()), (0, 0));
     }
 }

@@ -32,7 +32,7 @@ use versions::scheme::Ecosystem;
 const SLSA_PROVENANCE: &str = "https://slsa.dev/provenance/";
 
 /// What the gate reads of a package's registry document.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub struct Packument {
     name: String,
     times: Object,
@@ -59,6 +59,7 @@ pub fn identity_baseline(replaced: &[LockedPackage]) -> Baseline {
 }
 
 /// The registry, each document and statement asked for once.
+#[derive(Drop)]
 pub struct NpmRegistry<'a> {
     machine: &'a dyn Machine,
     packuments: Memo<Arc<Packument>>,
@@ -70,6 +71,7 @@ impl<'a> NpmRegistry<'a> {
         NpmRegistry { machine, packuments: Memo::new(), statements: Memo::new() }
     }
 
+    #[unconfined]
     pub fn packument(&self, name: &str) -> Outcome<Arc<Packument>> {
         self.packuments.get(name, || {
             let response = fetch(self.machine, &Request::get(&npm_package_url(name)?).with_header("accept", "application/json"))?;
@@ -86,6 +88,7 @@ impl<'a> NpmRegistry<'a> {
     }
 
     /// The breaks of `package`'s identity with what it replaces, unless an exception accepts them.
+    #[unconfined]
     pub fn identity_problems(&self, package: &LockedPackage, shipped: &Baseline, exceptions: &Exceptions, today: &str) -> Outcome<Vec<String>> {
         let packument = self.packument(&package.name)?;
         let candidate = match packument.provenance_url(&package.version)? {
@@ -109,6 +112,7 @@ impl<'a> NpmRegistry<'a> {
         })
     }
 
+    #[unconfined]
     fn breaks(&self, package: &LockedPackage, packument: &Packument, candidate: Option<BuildSource>, baseline: &[&(String, Option<String>)]) -> Outcome<Vec<String>> {
         let label = package.label();
         let mut breaks = Vec::new();
@@ -154,6 +158,7 @@ impl<'a> NpmRegistry<'a> {
 
     /// What the statement at `url` says it was built from, once it's known to describe exactly this version
     /// with the locked sha512.
+    #[unconfined]
     fn provenance(&self, url: &str, name: &str, version: &str, integrity: Option<&str>) -> Outcome<BuildSource> {
         let statement = self.statements.get(url, || self.statement(url))?;
         let Some(digest) = integrity.and_then(sha512_hex) else {
@@ -166,6 +171,7 @@ impl<'a> NpmRegistry<'a> {
         Ok(statement.source)
     }
 
+    #[unconfined]
     fn statement(&self, url: &str) -> Outcome<Statement> {
         let response = fetch(self.machine, &Request::get(url).with_header("accept", "application/json"))?;
         if !response.is_ok() {
@@ -290,7 +296,7 @@ impl Packument {
 // ---- Provenance ----
 
 /// The repository and workflow a statement names.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 struct BuildSource {
     repository: String,
     workflow: String,
@@ -302,7 +308,7 @@ impl BuildSource {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 struct Statement {
     /// Its only subject, such as `pkg:npm/%40scope/name@1.0.0`.
     subject: String,
@@ -382,7 +388,7 @@ fn github_repository(text: &str) -> Option<String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::fake::{FakeMachine, Reply};
+    use crate::fake::{FakeMachine, Reply, texts};
 
     pub fn locked(name: &str, version: &str) -> LockedPackage {
         LockedPackage {
@@ -424,10 +430,10 @@ pub mod tests {
     fn a_publisher_needs_history() {
         assert_eq!(problems(&PLAIN.replace("USER", "eve"), vec![], "{}"), Ok(vec![]));
         let broken = PLAIN.replace("USER", "mallory");
-        assert_eq!(problems(&broken, vec![], "{}").unwrap(), ["a@1.1.0 has no provenance and its publisher mallory hadn't published any version up to the one it replaces"]);
+        assert_eq!(problems(&broken, vec![], "{}").unwrap(), texts(&["a@1.1.0 has no provenance and its publisher mallory hadn't published any version up to the one it replaces"]));
         let exception = |expires: &str| format!(r#"{{"identity":[{{"package":"a","version":"1.1.0","reason":"r","expires":"{}"}}]}}"#, expires);
         assert_eq!(problems(&broken, vec![], &exception("2026-01-31")), Ok(vec![]));
-        assert_eq!(problems(&broken, vec![], &exception("2026-01-30")).unwrap(), ["a@1.1.0: its identity exception expired on 2026-01-30"]);
+        assert_eq!(problems(&broken, vec![], &exception("2026-01-30")).unwrap(), texts(&["a@1.1.0: its identity exception expired on 2026-01-30"]));
         assert!(problems(&broken.replace("2024-01-01T00:00:00Z", "x"), vec![], "{}").is_err());
     }
 
@@ -441,19 +447,19 @@ pub mod tests {
         assert_eq!(problems(&both, vec![(old, statement("1.0.0", ours, "ABCD")), (new, statement("1.1.0", ours, "abcd"))], "{}"), Ok(vec![]));
         assert_eq!(
             problems(&both, vec![(old, statement("1.0.0", ours, "abcd")), (new, statement("1.1.0", "https://github.com/x/a", "abcd"))], "{}").unwrap(),
-            ["a@1.1.0 was built from https://github.com/x/a (.github/w.yml), but the version it replaces (1.0.0) from https://github.com/o/a (.github/w.yml)"]
+            texts(&["a@1.1.0 was built from https://github.com/x/a (.github/w.yml), but the version it replaces (1.0.0) from https://github.com/o/a (.github/w.yml)"])
         );
         assert_eq!(
             problems(&both, vec![(new, statement("1.1.0", ours, "ffff"))], "{}").unwrap_err().message(),
             "provenance at https://registry.npmjs.org/-/npm/v1/attestations/a@1.1.0 doesn't describe a@1.1.0 as locked"
         );
         let lost = format!(r#"{{{},"versions":{{"1.0.0":{},"1.1.0":{{"dist":{{}}}}}}}}"#, times, attested("a@1.0.0"));
-        assert_eq!(problems(&lost, vec![], "{}").unwrap(), ["a@1.1.0 has no provenance, but the version it replaces (1.0.0) had it"]);
+        assert_eq!(problems(&lost, vec![], "{}").unwrap(), texts(&["a@1.1.0 has no provenance, but the version it replaces (1.0.0) had it"]));
         let gained = format!(r#"{{{},"versions":{{"1.0.0":{{"dist":{{}},"repository":"o/a"}},"1.1.0":{}}}}}"#, times, attested("a@1.1.0"));
         assert_eq!(problems(&gained, vec![(new, statement("1.1.0", ours, "abcd"))], "{}"), Ok(vec![]));
         assert_eq!(
             problems(&gained, vec![(new, statement("1.1.0", "https://github.com/x/a", "abcd"))], "{}").unwrap(),
-            ["a@1.1.0 was built from https://github.com/x/a (.github/w.yml), a repository the version it replaces (1.0.0) doesn't declare"]
+            texts(&["a@1.1.0 was built from https://github.com/x/a (.github/w.yml), a repository the version it replaces (1.0.0) doesn't declare"])
         );
     }
 
@@ -472,9 +478,9 @@ pub mod tests {
     fn tells_what_a_person_may_want_to_know() {
         let machine = FakeMachine::new(vec![("https://registry.npmjs.org/a", Reply::json(&PLAIN.replace("USER", "eve")))]);
         let packument = NpmRegistry::new(&machine).packument("a").unwrap();
-        assert_eq!(packument.release_signals("1.1.0", &["1.0.0".to_string()]), ["no provenance", "publisher changed: eve (before: ann)", "adds or changes install scripts: install"]);
-        assert_eq!(packument.release_signals("1.1.0", &[]), ["no provenance", "published by eve", "install scripts: install"]);
-        assert_eq!(packument.release_signals("9.0.0", &[]), ["provenance unknown", "publisher unknown", "install scripts unknown"]);
+        assert_eq!(packument.release_signals("1.1.0", &["1.0.0".to_string()]), texts(&["no provenance", "publisher changed: eve (before: ann)", "adds or changes install scripts: install"]));
+        assert_eq!(packument.release_signals("1.1.0", &[]), texts(&["no provenance", "published by eve", "install scripts: install"]));
+        assert_eq!(packument.release_signals("9.0.0", &[]), texts(&["provenance unknown", "publisher unknown", "install scripts unknown"]));
     }
 
     #[test]

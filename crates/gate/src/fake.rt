@@ -10,6 +10,12 @@ use platform::process::{Command, Environment, Finished};
 
 use crate::tree::Tree;
 
+/// What a list of texts is compared with.
+pub fn texts(texts: &[&str]) -> Vec<String> {
+    texts.iter().map(|text| text.to_string()).collect()
+}
+
+#[derive(Drop)]
 pub struct Reply {
     status: u16,
     headers: Vec<(String, String)>,
@@ -31,6 +37,7 @@ impl Reply {
     }
 }
 
+#[derive(Drop)]
 pub struct FakeMachine {
     replies: Vec<(String, Reply)>,
     /// Each program's exit code and output, by the end of its path.
@@ -80,6 +87,7 @@ impl Machine for FakeMachine {
     fn pause(&self, _duration: Duration) {}
 }
 
+#[derive(Drop)]
 pub struct FakeTree {
     files: Vec<(String, String)>,
 }

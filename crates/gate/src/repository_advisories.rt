@@ -23,7 +23,7 @@ use crate::shape::{dug_text, optional_text, text_list};
 const MOST_PAGES: usize = 20;
 const AT_ONCE: usize = 8;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Vulnerability {
     pub ecosystem: String,
     pub name: String,
@@ -32,7 +32,7 @@ pub struct Vulnerability {
     pub patched: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct RepositoryAdvisory {
     pub ghsa_id: String,
     pub cve_id: Option<String>,
@@ -51,7 +51,7 @@ impl RepositoryAdvisory {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Drop)]
 pub struct Matches {
     /// By `PackageVersion::key`.
     pub affecting: BTreeMap<String, Vec<RepositoryAdvisory>>,
@@ -60,6 +60,7 @@ pub struct Matches {
 
 /// Matches each version against its source repository's advisories. `repositories` has the `owner/repo` of
 /// each by key, and `quiet` the keys whose gaps aren't reported.
+#[unconfined]
 pub fn matching(versions: &[PackageVersion], repositories: &BTreeMap<String, Option<String>>, quiet: &BTreeSet<String>, github: &GitHub) -> Outcome<Matches> {
     let repository_of = |version: &PackageVersion| repositories.get(&version.key()).cloned().flatten();
     let wanted: Vec<String> = versions.iter().filter_map(repository_of).collect::<BTreeSet<String>>().into_iter().collect();
@@ -138,6 +139,7 @@ impl Vulnerability {
 }
 
 /// The advisories `owner/repo` publishes and hasn't withdrawn; nothing when it isn't there.
+#[unconfined]
 fn published(repository: &str, github: &GitHub) -> Outcome<Option<Vec<RepositoryAdvisory>>> {
     let Some(entries) = entries(repository, "state=published&per_page=100", github)? else {
         return Ok(None);
@@ -156,6 +158,7 @@ fn published(repository: &str, github: &GitHub) -> Outcome<Option<Vec<Repository
 }
 
 /// Every advisory `owner/repo` published, withdrawn ones included: they're evidence too.
+#[unconfined]
 pub fn all_of(repository: &str, github: &GitHub) -> Outcome<Option<Vec<RepositoryAdvisory>>> {
     let Some(entries) = entries(repository, "per_page=100", github)? else {
         return Ok(None);
@@ -170,6 +173,7 @@ pub fn all_of(repository: &str, github: &GitHub) -> Outcome<Option<Vec<Repositor
     Ok(Some(advisories))
 }
 
+#[unconfined]
 fn entries(repository: &str, query: &str, github: &GitHub) -> Outcome<Option<Vec<Json>>> {
     let what = format!("GitHub repository advisories of {}", repository);
     let mut url = format!("{}/repos/{}/security-advisories?{}", API, repository, query);
@@ -239,7 +243,7 @@ fn vulnerability(entry: &Json, place: &str) -> Outcome<Vulnerability> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{FakeMachine, Reply};
+    use crate::fake::{FakeMachine, Reply, texts};
 
     fn vulnerable(ecosystem: &str, name: &str, range: Option<&str>, patched: Option<&str>) -> Vulnerability {
         let owned = |text: Option<&str>| text.map(|text| text.to_string());
@@ -283,11 +287,11 @@ mod tests {
         ]);
         let matches = matching(&versions, &repositories, &BTreeSet::new(), &github).unwrap();
         assert_eq!(matches.affecting[&versions[0].key()].iter().map(|advisory| advisory.ghsa_id.as_str()).collect::<Vec<_>>(), ["GHSA-1"]);
-        assert_eq!(matches.gaps, [
+        assert_eq!(matches.gaps, texts(&[
             "GHSA-3 (acme/a) has a range the gate can't read for a@1.0.0",
             "npm b@1.0.0: no GitHub source repository found, so its repository advisories aren't read",
             "npm c@1.0.0: source repository acme/gone isn't readable (renamed, deleted or private)",
-        ]);
+        ]));
         let quiet = versions.iter().map(|version| version.key()).collect();
         assert_eq!(matching(&versions, &repositories, &quiet, &github).unwrap().gaps.len(), 0);
     }

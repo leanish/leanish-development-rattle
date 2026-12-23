@@ -19,7 +19,7 @@ use crate::npm_lock::{bundle_problems, locked_packages, LockedPackage};
 use crate::package::PackageVersion;
 use crate::tree::Tree;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub struct NpmLockfile {
     pub path: String,
     pub packages: Vec<LockedPackage>,
@@ -27,7 +27,7 @@ pub struct NpmLockfile {
     pub bundle_problems: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub struct Inventory {
     pub npm: Vec<NpmLockfile>,
     pub gradle: Option<GradleInventory>,
@@ -35,7 +35,7 @@ pub struct Inventory {
 }
 
 /// What to read from a tree.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct TreeSources {
     pub lockfiles: Vec<String>,
     pub gradle_builds: Vec<String>,
@@ -141,7 +141,7 @@ impl Inventory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::FakeTree;
+    use crate::fake::{FakeTree, texts};
 
     const LOCK: &str = r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/a":{"version":"1.0.0"}}}"#;
 
@@ -174,7 +174,7 @@ mod tests {
             gradle_builds: builds.iter().map(|path| path.to_string()).collect(),
         };
         let inventory = read(&tree, &wanted(&["package-lock.json", "tools/package-lock.json", "gone.json"], &[]), MissingLockfile::Empty, None).unwrap();
-        assert_eq!(inventory.located()[0].locations, ["node_modules/a", "tools/node_modules/a"]);
+        assert_eq!(inventory.located()[0].locations, texts(&["node_modules/a", "tools/node_modules/a"]));
         assert!(!inventory.is_empty());
         let failing = |sources: &TreeSources| read(&tree, sources, MissingLockfile::Failure, None).unwrap_err().message().to_string();
         assert_eq!(failing(&wanted(&["gone.json"], &[])), "gone.json isn't in tree, but supply-chain.json lists it");

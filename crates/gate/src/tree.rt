@@ -23,6 +23,7 @@ pub trait Tree: Sync {
 
 /// The files on disk under `root`. The repository may be untrusted, so a path that leads outside the
 /// root, through `..` or links, is refused: what's outside isn't its content.
+#[derive(Drop)]
 pub struct WorkingTree {
     root: String,
 }
@@ -32,6 +33,7 @@ impl WorkingTree {
         WorkingTree { root: root.to_string() }
     }
 
+    #[unconfined]
     fn add_files(&self, folder: &str, with_links: bool, files: &mut Vec<String>) -> Outcome<()> {
         let Some(names) = files::names_if_there(&paths::join(&[&self.root, folder]))? else {
             return Ok(());
@@ -51,6 +53,7 @@ impl WorkingTree {
 }
 
 /// A broken link leads nowhere, and so does a loop.
+#[unconfined]
 fn leads_to_file(link: &str) -> bool {
     matches!(files::entry(link), Ok(Some(Entry { kind: Kind::File, .. })))
 }
@@ -60,6 +63,7 @@ impl Tree for WorkingTree {
         WORKING_TREE
     }
 
+    #[unconfined]
     fn read(&self, path: &str) -> Outcome<Option<String>> {
         // Every link on the way is followed first, and only a path inside is read.
         let Some(real) = files::real_path_if_there(&paths::join(&[&self.root, path]))? else {
@@ -71,6 +75,7 @@ impl Tree for WorkingTree {
         files::read_text_if_there(&real)
     }
 
+    #[unconfined]
     fn list(&self, folder: &str, with_links: bool) -> Outcome<Vec<String>> {
         let mut files = Vec::new();
         self.add_files(folder, with_links, &mut files)?;
@@ -86,6 +91,7 @@ fn is_within(root: &str, path: &str) -> bool {
 }
 
 /// The files of one commit.
+#[derive(Drop)]
 pub struct Commit<'r> {
     repository: &'r Repository<'r>,
     sha: String,
@@ -136,6 +142,7 @@ impl Tree for Commit<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::texts;
     use platform::files::TemporaryFolder;
     use std::os::unix::fs::symlink;
 
@@ -158,7 +165,7 @@ mod tests {
         let tree = WorkingTree::new(&folder.file("repo"));
         assert_eq!(tree.list(".github/workflows", false), Ok(vec![".github/workflows/b.yml".to_string(), ".github/workflows/deep/a.yml".to_string()]));
         let with_links = tree.list(".github/workflows", true).unwrap();
-        assert_eq!(with_links, [".github/workflows/b.yml", ".github/workflows/deep/a.yml", ".github/workflows/link.yml", ".github/workflows/out.yml"]);
+        assert_eq!(with_links, texts(&[".github/workflows/b.yml", ".github/workflows/deep/a.yml", ".github/workflows/link.yml", ".github/workflows/out.yml"]));
         assert_eq!(tree.list("missing", true), Ok(vec![]));
         assert_eq!(tree.list(".github/workflows/b.yml", true), Ok(vec![]));
     }

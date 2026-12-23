@@ -4,6 +4,7 @@
 //! comparison only reads its JSON and checks that it names the commit it compares. A configuration that
 //! didn't resolve fails the run, since an inventory with holes would read as clean.
 
+use std::marker::Unconditional;
 use std::collections::{BTreeMap, BTreeSet};
 
 use data::failure::{fail, Outcome};
@@ -11,7 +12,7 @@ use data::json::{Json, Object};
 use data::order::by_code_units;
 use data::ordered::{distinct, Ordered};
 use data::url::file_path;
-use pattern::{escaped, is_space, pattern, trim, Match, Regex};
+use pattern::{Parts, escaped, is_space, pattern, trim, Match, Regex};
 use platform::files::{self, TemporaryFolder};
 use platform::machine::Machine;
 use platform::paths;
@@ -25,7 +26,7 @@ use crate::shape::{list_of, texts};
 const SCHEMA_VERSION: f64 = 3.0;
 const INIT_SCRIPT: &str = include_str!("inventory.init.gradle");
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Coordinates {
     pub group: String,
     pub name: String,
@@ -33,7 +34,7 @@ pub struct Coordinates {
 }
 
 /// Gradle's rich version. What it doesn't say is empty.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct VersionConstraint {
     pub strict: String,
     pub required: String,
@@ -43,7 +44,7 @@ pub struct VersionConstraint {
 }
 
 /// A constraint, or what a dependency's declaration has of one.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Constraint {
     pub group: String,
     pub name: String,
@@ -58,7 +59,7 @@ impl Constraint {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Declaration {
     pub constraint: Constraint,
     /// Gradle's `because(...)`.
@@ -69,14 +70,14 @@ pub struct Declaration {
     pub is_moved: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Unresolved {
     pub requested: String,
     pub failure: String,
 }
 
 /// Who brought what, as `group:name:version` for modules and Gradle's own name for the rest.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Edge {
     pub from: String,
     pub to: String,
@@ -84,7 +85,7 @@ pub struct Edge {
     pub is_constraint: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Configuration {
     /// With its project: `:sub:testRuntimeClasspath`, `:buildscript.classpath`, `settings.classpath`.
     pub id: String,
@@ -100,14 +101,14 @@ pub struct Configuration {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Build {
     /// Its folder, from the repository's root (`.` for the root build).
     pub path: String,
     pub configurations: Vec<Configuration>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct GradleInventory {
     /// The commit it was made from, or the working tree.
     pub tree: String,
@@ -117,6 +118,7 @@ pub struct GradleInventory {
 // ---- Reading ----
 
 /// Reads one configuration's fields, each failure saying where it is.
+#[derive(Drop)]
 struct Reader<'j> {
     place: String,
     id: &'j str,
@@ -130,14 +132,14 @@ fn fields(value: &Json) -> &Object {
 }
 
 impl Reader<'_> {
-    fn list<T, R: Fn(&Object) -> Outcome<T>>(&self, field: &str, read: R) -> Outcome<Vec<T>> {
+    fn list<T: Drop, R: Fn(&Object) -> Outcome<T> + Drop + Unconditional>(&self, field: &str, read: R) -> Outcome<Vec<T>> {
         match self.record.get(field).and_then(|value| value.as_list()) {
             Some(items) => items.iter().map(|item: &Json| read(fields(item))).collect(),
             None => fail(format!("Gradle inventory ({}): {}.{} must be a list", self.place, self.id, field)),
         }
     }
 
-    fn list_if_there<T, R: Fn(&Object) -> Outcome<T>>(&self, field: &str, read: R) -> Outcome<Option<Vec<T>>> {
+    fn list_if_there<T: Drop, R: Fn(&Object) -> Outcome<T> + Drop + Unconditional>(&self, field: &str, read: R) -> Outcome<Option<Vec<T>>> {
         if self.record.has(field) { Ok(Some(self.list(field, read)?)) } else { Ok(None) }
     }
 
@@ -373,7 +375,7 @@ fn write_configuration(configuration: &Configuration) -> Json {
 // ---- Running Gradle ----
 
 /// What the tools add to a run.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Drop)]
 pub struct Additions {
     /// Init scripts, before the inventory's own so that their hooks run first.
     pub init_scripts: Vec<String>,
@@ -384,6 +386,7 @@ pub struct Additions {
 /// build's manifest, from Gradle's own model, must be met: every project exported, and every nested build
 /// too (one that the run didn't configure has to be configured itself). `root` is the repository's absolute
 /// path, and becomes `<repository>` in failures.
+#[unconfined]
 pub fn run(machine: &dyn Machine, root: &str, builds: &[String], tree: &str, additions: &Additions) -> Outcome<GradleInventory> {
     let wrapper = paths::join(&[root, "gradlew"]);
     if files::entry(&wrapper)?.is_none() {
@@ -420,6 +423,7 @@ pub fn run(machine: &dyn Machine, root: &str, builds: &[String], tree: &str, add
     Ok(GradleInventory { tree: tree.to_string(), builds: builds.collect() })
 }
 
+#[unconfined]
 fn export(machine: &dyn Machine, root: &str, wrapper: &str, build: &str, additions: &Additions) -> Outcome<Vec<BuildOutput>> {
     let scripts = TemporaryFolder::new("supply-chain-gradle-script-")?;
     let script = scripts.file("supply-chain-inventory.init.gradle");
@@ -451,7 +455,7 @@ fn build_path(path: &str) -> String {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Drop)]
 struct BuildOutput {
     build: String,
     configurations: Vec<Configuration>,
@@ -459,7 +463,7 @@ struct BuildOutput {
 }
 
 /// What a build's files said so far.
-#[derive(Default)]
+#[derive(Default, Drop)]
 struct Written {
     configurations: Option<Vec<Configuration>>,
     projects: BTreeSet<String>,
@@ -469,6 +473,7 @@ struct Written {
 }
 
 /// What one run wrote, by build, each checked against its manifest.
+#[unconfined]
 fn read_output(folder: &str, requested: &str) -> Outcome<Vec<BuildOutput>> {
     let mut names: Vec<String> = files::names(folder)?.into_iter().filter(|name| name.ends_with(".json")).collect();
     names.sort_by(|left, right| by_code_units(left, right));
@@ -561,6 +566,7 @@ pattern!(PARENT, r"\/(?:\.|%2e){2}(?=\/|$)", "i");
 /// before the end of the text, a quote, a closing bracket or a `/`. A URI has it encoded, as Gradle prints
 /// it. What follows, up to a space, quote or closing bracket, can't go up with `..`. Anything else stays,
 /// so a failure that still differs fails.
+#[derive(Drop)]
 pub struct RepositoryRoot {
     pattern: Regex,
 }
@@ -585,12 +591,12 @@ impl RepositoryRoot {
             let end = found.end();
             // Each path is scanned once, even with several roots in it.
             if end >= path_end {
-                let rest = &text[end..];
-                let suffix = &rest[..rest.find(|c: char| is_space(c) || "\"')]".contains(c)).unwrap_or(rest.len())];
-                path_end = end + suffix.len();
+                let rest = text.rest(end);
+                let suffix = rest.part(0, rest.find(|c: char| is_space(c) || "\"')]".contains(c)).unwrap_or(rest.len()));
+                path_end = end.saturating_add(suffix.len());
                 (last_parent, last_uri_parent) = (None, None);
                 for parent in PARENT.all(suffix) {
-                    last_uri_parent = Some(end + parent.start());
+                    last_uri_parent = Some(end.saturating_add(parent.start()));
                     if parent.whole() == "/.." {
                         last_parent = last_uri_parent;
                     }
@@ -624,7 +630,7 @@ pub fn location(build: &str, configuration: &str) -> String {
 /// Where each `group:name` is pinned to a strict version. The tools never move such a pin, nor plan what
 /// would need it moved. Only the locations that a change touches count: Gradle itself pins its embedded
 /// Kotlin on every buildscript and settings classpath, which says nothing about the project's own.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Drop)]
 pub struct StrictPins {
     by_name: BTreeMap<String, BTreeSet<String>>,
 }
@@ -696,6 +702,7 @@ pub fn resolution_problems(inventory: &GradleInventory, ignored: &[String]) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::texts;
 
     const WHOLE: &str = r#"{"schemaVersion":3,"tree":"t","builds":[{"build":".","configurations":[{"id":":run","kind":"project","resolved":[{"group":"g","name":"a","version":"1"}],"unresolved":[{"requested":"g:b:2","failure":"gone"}],"declared":[{"group":"g","name":"a","version":"1","reason":"why","versionConstraint":{"strictVersion":"1","requiredVersion":"1","preferredVersion":"","rejectedVersions":["2"],"branch":null},"strict":true}],"constraints":[{"group":"g","name":"c"}],"edges":[{"from":"root","to":"g:a:1","constraint":false}],"error":"broken"}]}]}"#;
 
@@ -706,11 +713,11 @@ mod tests {
     #[test]
     fn writes_what_it_reads() {
         assert_eq!(whole().write().compact(), WHOLE);
-        assert_eq!(resolution_problems(&whole(), &[]), ["Gradle :run didn't resolve: broken", "Gradle :run couldn't resolve g:b:2: gone"]);
+        assert_eq!(resolution_problems(&whole(), &[]), texts(&["Gradle :run didn't resolve: broken", "Gradle :run couldn't resolve g:b:2: gone"]));
         assert_eq!(resolution_problems(&whole(), &[":run".to_string()]).len(), 0);
-        assert_eq!(located(&whole())[0].locations, [":run"]);
+        assert_eq!(located(&whole())[0].locations, texts(&[":run"]));
         let pins = StrictPins::of(Some(&whole()));
-        assert_eq!(pins.among("g:a", &[":test".to_string(), ":run".to_string()]), [":run"]);
+        assert_eq!(pins.among("g:a", &[":test".to_string(), ":run".to_string()]), texts(&[":run"]));
         assert_eq!(pins.among("g:c", &[":run".to_string()]).len(), 0);
     }
 

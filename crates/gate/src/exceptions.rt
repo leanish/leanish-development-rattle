@@ -22,7 +22,7 @@ use crate::shape;
 use crate::snapshot::Snapshot;
 
 /// The version an exception is about, and until when.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Subject {
     /// Any, when absent.
     ecosystem: Option<String>,
@@ -42,7 +42,7 @@ impl Subject {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct VulnerabilityException {
     pub subject: Subject,
     pub id: String,
@@ -50,14 +50,14 @@ pub struct VulnerabilityException {
     pub reason: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct ReleaseAgeException {
     pub subject: Subject,
     /// One that affects a version the change replaces and not this one.
     pub advisory: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
 pub struct Exceptions {
     pub vulnerabilities: Vec<VulnerabilityException>,
     pub release_age: Vec<ReleaseAgeException>,
@@ -139,7 +139,7 @@ fn records<'j>(raw: &'j Json, list: &str, fields: &[&str], has_paths: bool) -> O
     for (i, entry) in entries.iter().enumerate() {
         let place = format!("exceptions: {}[{}]", list, i);
         let Some(record) = entry.as_object() else {
-            return fail(format!("{}.{} is required (trimmed, nonempty)", place, fields[0]));
+            return fail(format!("{}.{} is required (trimmed, nonempty)", place, fields.first().copied().unwrap_or("")));
         };
         let mut expected = fields.to_vec();
         if record.has("ecosystem") {

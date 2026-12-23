@@ -17,7 +17,7 @@ pub enum Source {
     Repository,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Advisory {
     /// The id its source uses (`GHSA-…`, `MAL-…`, `CVE-…`).
     pub id: String,
@@ -45,14 +45,14 @@ pub fn is_malware(ids: &[String], cwe_ids: &[String]) -> bool {
 }
 
 /// Every id one advisory goes by.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Aliases {
     pub id: String,
     pub ids: Vec<String>,
 }
 
 /// What a snapshot is made from.
-#[derive(Default)]
+#[derive(Default, Drop)]
 pub struct Gathered {
     /// By `PackageVersion::key`. Every version asked about has an entry, empty when nothing affects it.
     pub affecting: BTreeMap<String, Vec<Advisory>>,
@@ -65,6 +65,7 @@ pub struct Gathered {
     pub notes: Vec<String>,
 }
 
+#[derive(Drop)]
 pub struct Snapshot {
     affecting: BTreeMap<String, Vec<Advisory>>,
     /// Each id's canonical one.
@@ -123,7 +124,7 @@ impl Snapshot {
 
 /// Joins the ids that name the same advisory. Each goes to its group's canonical one: the smallest GHSA
 /// id, or else the smallest, so that the choice doesn't depend on the order.
-pub fn alias_groups<'i, I: Iterator<Item = &'i [String]>>(advisories: I) -> BTreeMap<String, String> {
+pub fn alias_groups<'i, I: Iterator<Item = &'i [String]> + Drop>(advisories: I) -> BTreeMap<String, String> {
     let mut numbers: BTreeMap<&str, usize> = BTreeMap::new();
     let mut parents: Vec<usize> = Vec::new();
     for ids in advisories {
@@ -137,7 +138,7 @@ pub fn alias_groups<'i, I: Iterator<Item = &'i [String]>>(advisories: I) -> BTre
                 None => first = Some(number),
                 Some(first) => {
                     let (left, right) = (root_of(&mut parents, first), root_of(&mut parents, number));
-                    parents[left] = right;
+                    *parents.get_mut(left).expect("a root is an advisory") = right;
                 }
             }
         }
@@ -149,7 +150,9 @@ pub fn alias_groups<'i, I: Iterator<Item = &'i [String]>>(advisories: I) -> BTre
     let mut canonical = BTreeMap::new();
     for ids in members.values() {
         // They come sorted from the map.
-        let chosen = ids.iter().find(|id| id.starts_with("GHSA-")).unwrap_or(&ids[0]);
+        let Some(chosen) = ids.iter().find(|id| id.starts_with("GHSA-")).or(ids.first()) else {
+            continue;
+        };
         canonical.extend(ids.iter().map(|id| (id.to_string(), chosen.to_string())));
     }
     canonical
@@ -157,14 +160,17 @@ pub fn alias_groups<'i, I: Iterator<Item = &'i [String]>>(advisories: I) -> BTre
 
 fn root_of(parents: &mut [usize], number: usize) -> usize {
     let mut root = number;
-    while parents[root] != root {
-        root = parents[root];
+    loop {
+        let parent = *parents.get(root).expect("a parent is an advisory");
+        if parent == root {
+            break;
+        }
+        root = parent;
     }
     let mut current = number;
     while current != root {
-        let next = parents[current];
-        parents[current] = root;
-        current = next;
+        let parent = parents.get_mut(current).expect("a parent is an advisory");
+        current = std::mem::replace(parent, root);
     }
     root
 }
@@ -172,6 +178,7 @@ fn root_of(parents: &mut [usize], number: usize) -> usize {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::fake::texts;
     use versions::scheme::Ecosystem;
 
     pub fn advisory(ids: &[&str], source: Source) -> Advisory {
@@ -209,7 +216,7 @@ pub mod tests {
             assert_eq!(snapshot.group(id), "GHSA-a");
         }
         assert_eq!(snapshot.group("CVE-3"), "CVE-3");
-        assert_eq!(snapshot.aliases("CVE-2", &npm("a@9").package), ["CVE-1", "CVE-2", "GHSA-b"]);
+        assert_eq!(snapshot.aliases("CVE-2", &npm("a@9").package), texts(&["CVE-1", "CVE-2", "GHSA-b"]));
         assert_eq!(snapshot.advisories(&npm("b@2")), Ok(&vec![]));
     }
 

@@ -43,7 +43,7 @@ pub struct Node {
     pub start: usize,
     pub end: usize,
     /// Where what follows it on its line ends too.
-    full_end: usize,
+    pub full_end: usize,
 }
 
 #[derive(Drop)]

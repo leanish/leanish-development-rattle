@@ -43,6 +43,14 @@ impl Json {
         }
     }
 
+    /// Its value if it's a whole number that isn't negative. One too large for any use is the largest.
+    pub fn as_whole(&self) -> Option<u64> {
+        match self {
+            Json::Number(number) if *number >= 0.0 && number.fract() == 0.0 => Some(number.abs().to_string().parse().unwrap_or(u64::MAX)),
+            _ => None,
+        }
+    }
+
     pub fn as_list(&self) -> Option<&Vec<Json>> {
         match self {
             Json::List(value) => Some(value),
@@ -683,5 +691,15 @@ mod tests {
     #[test]
     fn refuses_values_nested_too_deep() {
         assert!(refused(&"[".repeat(100_000)));
+    }
+
+    #[test]
+    fn reads_whole_numbers() {
+        let whole = |text: &str| Json::parse(text).unwrap().as_whole();
+        assert_eq!(whole("14"), Some(14));
+        assert_eq!(whole("1e3"), Some(1000));
+        assert_eq!(whole("-0"), Some(0));
+        assert_eq!(whole("1e30"), Some(u64::MAX));
+        assert_eq!((whole("-1"), whole("1.5"), whole("\"1\"")), (None, None, None));
     }
 }

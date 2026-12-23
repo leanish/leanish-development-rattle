@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use data::failure::{fail, Outcome};
 use data::json::{Json, Object};
 use data::ordered::distinct;
-use pattern::{pattern, trim};
+use pattern::{Parts, pattern, trim};
 use platform::paths;
 use versions::scheme::Ecosystem;
 use versions::semver::is_semver;
@@ -38,7 +38,7 @@ const FILE: &str = "dependency-floors.json";
 const FIELDS: [&str; 9] = ["ecosystem", "package", "version", "declaredIn", "selector", "purpose", "advisories", "reason", "added"];
 
 /// Where a floor holds.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub enum Selector {
     /// Gradle configurations, such as `:checkstyle`.
     Configurations(Vec<String>),
@@ -46,7 +46,7 @@ pub enum Selector {
     Overrides(Vec<Vec<String>>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Floor {
     pub package: String,
     pub version: String,
@@ -163,7 +163,7 @@ fn read_selector(value: Option<&Json>, is_npm: bool, place: &str) -> Outcome<Sel
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
 pub struct FloorCheck {
     pub failures: Vec<String>,
     pub notes: Vec<String>,
@@ -307,7 +307,7 @@ fn npm_problems(floor: &Floor, override_paths: &[Vec<String>], inventory: &Inven
 fn override_target(path: &[String]) -> &str {
     let key = path.last().map_or("", |key| key.as_str());
     match key.char_indices().skip(1).find(|(_, c)| *c == '@') {
-        Some((at, _)) => &key[..at],
+        Some((at, _)) => key.part(0, at),
         None => key,
     }
 }
@@ -368,7 +368,7 @@ fn read_json(tree: &dyn Tree, path: &str) -> Outcome<Option<Json>> {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::fake::FakeTree;
+    use crate::fake::{FakeTree, texts};
     use crate::gradle::GradleInventory;
     use crate::inventory::{self, MissingLockfile, Shadowed};
 
@@ -418,12 +418,12 @@ mod tests {
         assert_eq!(npm_check(r#"{"overrides":{"b":"^2.0.0","a":{"b":">= 2.1.0"}}}"#, "2.0.0").len(), 0);
         assert_eq!(
             npm_check(r#"{"overrides":{"b":"1.9.0","a":{".":"1.0.0","b":"*"}}}"#, "1.9.0"),
-            [
+            texts(&[
                 "floor b 2.0.0 (package.json): the override b is \"1.9.0\", below the floor",
                 "floor b 2.0.0 (package.json): the override a > b is \"*\"; a floor needs x, ^x, ~x or >=x",
                 "floor b 2.0.0 (package.json): package-lock.json has b@1.9.0 at node_modules/b, below the floor",
                 "package.json overrides a without an entry in .github/dependency-floors.json",
-            ]
+            ])
         );
     }
 
@@ -448,6 +448,6 @@ mod tests {
         assert_eq!(checked(&because("other"), &at("1.9")).failures, [format!("{}: :run's because(...) doesn't name CVE-2026-1234", label), format!("{}: :run resolves g:b:1.9, below the floor", label)]);
         assert_eq!(checked(&at("1.0"), "").failures, [format!("{}: :run doesn't declare g:b:2.0.0 (declares 1.0)", label), format!("{}: :run doesn't resolve g:b", label)]);
         let elsewhere = r#"{"group":"g","name":"c","version":"1","reason":"why"}"#;
-        assert_eq!(checked(&format!("{},{}", because("CVE-2026-1234"), elsewhere), &at("2.0.0")).notes, ["g:c:1 is declared in :run because \"why\" without an entry in .github/dependency-floors.json"]);
+        assert_eq!(checked(&format!("{},{}", because("CVE-2026-1234"), elsewhere), &at("2.0.0")).notes, texts(&["g:c:1 is declared in :run because \"why\" without an entry in .github/dependency-floors.json"]));
     }
 }

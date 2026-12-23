@@ -15,16 +15,19 @@ use crate::npm_registry::NpmRegistry;
 use crate::package::{Package, PackageVersion};
 use crate::source_repos::maven_coordinates;
 
+#[derive(Drop)]
 pub struct NpmCatalog<'a> {
     pub registry: &'a NpmRegistry<'a>,
 }
 
 impl VersionCatalog for NpmCatalog<'_> {
+    #[unconfined]
     fn versions(&self, package: &Package) -> Outcome<Option<Vec<String>>> {
         let packument = self.registry.packument(&package.name)?;
         Ok(Some(packument.versions.entries().iter().filter(|(_, manifest)| !is_deprecated(manifest)).map(|(version, _)| version.clone()).collect()))
     }
 
+    #[unconfined]
     fn published(&self, version: &PackageVersion) -> Outcome<Option<Moment>> {
         // One without a valid time can't count as having waited.
         Ok(self.registry.packument(version.name())?.published(&version.version).ok())
@@ -36,6 +39,7 @@ fn is_deprecated(manifest: &Json) -> bool {
     manifest.get("deprecated").and_then(|message| message.as_text()).is_some_and(|message| !message.is_empty())
 }
 
+#[derive(Drop)]
 pub struct MavenCatalog<'a> {
     pub machine: &'a dyn Machine,
     pub repositories: &'a [String],
@@ -44,6 +48,7 @@ pub struct MavenCatalog<'a> {
 
 impl VersionCatalog for MavenCatalog<'_> {
     /// What every repository lists together, or nothing when none lists the package.
+    #[unconfined]
     fn versions(&self, package: &Package) -> Outcome<Option<Vec<String>>> {
         let (group, artifact) = maven_coordinates(&package.name)?;
         let mut found: Option<Vec<String>> = None;
@@ -66,6 +71,7 @@ impl VersionCatalog for MavenCatalog<'_> {
         Ok(found.map(distinct))
     }
 
+    #[unconfined]
     fn published(&self, version: &PackageVersion) -> Outcome<Option<Moment>> {
         self.dates.published(version)
     }
@@ -74,7 +80,7 @@ impl VersionCatalog for MavenCatalog<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{FakeMachine, Reply};
+    use crate::fake::{FakeMachine, Reply, texts};
     use versions::scheme::Ecosystem;
 
     #[test]
@@ -84,7 +90,7 @@ mod tests {
         let registry = NpmRegistry::new(&machine);
         let catalog = NpmCatalog { registry: &registry };
         let package = Package::new(Ecosystem::Npm, "a");
-        assert_eq!(catalog.versions(&package).unwrap().unwrap(), ["1.0.0", "1.2.0"]);
+        assert_eq!(catalog.versions(&package).unwrap().unwrap(), texts(&["1.0.0", "1.2.0"]));
         assert!(catalog.published(&package.at("1.0.0")).unwrap().is_some());
         assert_eq!(catalog.published(&package.at("1.2.0")), Ok(None));
     }
@@ -101,7 +107,7 @@ mod tests {
         let dates = MavenDates::new(&machine, &repositories);
         let catalog = MavenCatalog { machine: &machine, repositories: &repositories, dates: &dates };
         let versions = |name: &str| catalog.versions(&Package::new(Ecosystem::Maven, name));
-        assert_eq!(versions("g.h:a").unwrap().unwrap(), ["1.0", "1.1", "2.0"]);
+        assert_eq!(versions("g.h:a").unwrap().unwrap(), texts(&["1.0", "1.1", "2.0"]));
         assert_eq!(versions("g.h:c"), Ok(None));
         assert_eq!(versions("g.h:b").unwrap_err().message(), "Maven metadata https://two/g/h/b/maven-metadata.xml has no <versions>");
     }

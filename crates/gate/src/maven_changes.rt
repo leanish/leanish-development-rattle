@@ -19,6 +19,7 @@ use crate::package::PackageVersion;
 use crate::source_repos::pom_url;
 
 /// Publish times, each version's asked once.
+#[derive(Drop)]
 pub struct MavenDates<'a> {
     machine: &'a dyn Machine,
     repositories: &'a [String],
@@ -31,10 +32,12 @@ impl<'a> MavenDates<'a> {
     }
 
     /// Nothing when no repository has it.
+    #[unconfined]
     pub fn published(&self, version: &PackageVersion) -> Outcome<Option<Moment>> {
         self.known.get(&version.label(), || self.look_up(version))
     }
 
+    #[unconfined]
     fn look_up(&self, version: &PackageVersion) -> Outcome<Option<Moment>> {
         for repository in self.repositories {
             let url = pom_url(repository, version)?;
@@ -54,7 +57,7 @@ impl<'a> MavenDates<'a> {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Drop)]
 pub struct MavenChanges {
     /// Versions whose age no repository can tell.
     pub problems: Vec<String>,
@@ -62,6 +65,7 @@ pub struct MavenChanges {
 }
 
 /// The Maven versions that `head` has and `base` doesn't.
+#[unconfined]
 pub fn between(base: &[Located], head: &[Located], config: &Config, dates: &MavenDates) -> Outcome<MavenChanges> {
     let before = maven_keys(base);
     let after = maven_keys(head);
@@ -118,7 +122,7 @@ fn versions_at<'l>(version: &PackageVersion, side: &'l [Located]) -> BTreeMap<&'
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{FakeMachine, Reply};
+    use crate::fake::{FakeMachine, Reply, texts};
 
     fn maven(version: &str, locations: &[&str]) -> Located {
         Located { version: PackageVersion::new(Ecosystem::Maven, "g:a", version), locations: locations.iter().map(|location| location.to_string()).collect() }
@@ -137,12 +141,12 @@ mod tests {
         assert_eq!((found.changes.len(), found.changes[0].replaced.as_slice()), (1, ["1".to_string()].as_slice()));
         assert_eq!(found.changes[0].published.iso(), "2026-01-01T00:00:00.000Z");
         let elsewhere = compared(&[maven("1", &["run"]), maven("0", &["test"])], &[maven("3", &["new"]), maven("0", &["test"])]);
-        assert_eq!(elsewhere.changes[0].replaced, ["1"]);
+        assert_eq!(elsewhere.changes[0].replaced, texts(&["1"]));
     }
 
     #[test]
     fn a_version_nobody_has_is_a_problem() {
         let found = compared(&[], &[maven("9", &["run"])]);
-        assert_eq!(found.problems, ["g:a@9 isn't in https://repo1.maven.org/maven2 or https://plugins.gradle.org/m2, so the gate can't check its release age"]);
+        assert_eq!(found.problems, texts(&["g:a@9 isn't in https://repo1.maven.org/maven2 or https://plugins.gradle.org/m2, so the gate can't check its release age"]));
     }
 }

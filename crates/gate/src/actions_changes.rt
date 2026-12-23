@@ -27,11 +27,13 @@ use crate::package::{Package, PackageVersion};
 const AT_ONCE: usize = 8;
 
 /// How each use of some inventories resolves.
+#[derive(Drop)]
 pub struct Resolutions {
     by_key: BTreeMap<String, Resolution>,
 }
 
 impl Resolutions {
+    #[unconfined]
     pub fn of(inventories: &[&ActionsInventory], github: &ActionsGitHub) -> Outcome<Resolutions> {
         let mut uses: Ordered<&ActionUse> = Ordered::new();
         for action in inventories.iter().flat_map(|inventory| &inventory.uses) {
@@ -69,7 +71,7 @@ pub fn located(inventory: &ActionsInventory, resolutions: &Resolutions) -> Vec<L
     by_version.into_values()
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Drop)]
 pub struct ActionChanges {
     pub problems: Vec<String>,
     pub gaps: Vec<String>,
@@ -78,6 +80,7 @@ pub struct ActionChanges {
 
 /// Judges each occurrence that `base` doesn't have in the same file with the same action, ref and comment.
 /// So dropping a comment, moving a ref and copying an unpinned use to another workflow are all changes.
+#[unconfined]
 pub fn between(base: &ActionsInventory, head: &ActionsInventory, resolutions: &Resolutions, github: &ActionsGitHub, config: &Config) -> Outcome<ActionChanges> {
     // Counted, since a second one just like the first is new.
     let (before, after) = (occurrences(base), occurrences(head));
@@ -128,7 +131,8 @@ fn standing_gaps(inventory: &ActionsInventory) -> Vec<String> {
 fn occurrences(inventory: &ActionsInventory) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for action in &inventory.uses {
-        *counts.entry(action.occurrence_key()).or_insert(0) += 1;
+        let count: &mut usize = counts.entry(action.occurrence_key()).or_insert(0);
+        *count = count.saturating_add(1);
     }
     counts
 }
@@ -151,6 +155,7 @@ fn gap_of(action: &ActionUse, resolution: &Resolution) -> String {
 }
 
 /// An action's versions are its releases' tags.
+#[derive(Drop)]
 pub struct ActionsCatalog<'a> {
     pub github: &'a ActionsGitHub<'a>,
 }
@@ -158,6 +163,7 @@ pub struct ActionsCatalog<'a> {
 impl VersionCatalog for ActionsCatalog<'_> {
     /// Nothing when there are more releases than the gate reads, since an older fix could be past them.
     /// Only full release tags count: a pin's comment can't name another.
+    #[unconfined]
     fn versions(&self, package: &Package) -> Outcome<Option<Vec<String>>> {
         let releases = self.github.releases_of(&package.name)?;
         if !releases.is_complete {
@@ -166,6 +172,7 @@ impl VersionCatalog for ActionsCatalog<'_> {
         Ok(Some(releases.by_tag.entries().iter().map(|(tag, _)| tag.clone()).filter(|tag| is_full_tag(tag)).collect()))
     }
 
+    #[unconfined]
     fn published(&self, version: &PackageVersion) -> Outcome<Option<Moment>> {
         self.github.release_published(version.name(), &version.version)
     }
@@ -174,7 +181,7 @@ impl VersionCatalog for ActionsCatalog<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{FakeMachine, Reply};
+    use crate::fake::{FakeMachine, Reply, texts};
     use crate::github::GitHub;
 
     const OLD: &str = "1111111111111111111111111111111111111111";
@@ -219,7 +226,7 @@ mod tests {
 
     #[test]
     fn a_change_must_be_pinned_and_verified() {
-        assert_eq!(compared(&[], &[("v2", None)]).problems, ["acme/a@v2 (ci.yml) is new or changed, so it must be pinned to a full commit SHA with a `# vX.Y.Z` comment"]);
+        assert_eq!(compared(&[], &[("v2", None)]).problems, texts(&["acme/a@v2 (ci.yml) is new or changed, so it must be pinned to a full commit SHA with a `# vX.Y.Z` comment"]));
         assert_eq!(compared(&[(NEW, Some("v2.0.0"))], &[(NEW, None)]).problems, [format!("acme/a@{} (ci.yml): no `# vX.Y.Z` comment names its full version", NEW)]);
         assert_eq!(compared(&[], &[(NEW, Some("v1.0.0"))]).problems, [format!("acme/a@{} (ci.yml): tag v1.0.0 of acme/a points at 111111111111, not 222222222222", NEW)]);
         assert_eq!(compared(&[], &[(OLD, Some("v1.0.0"))]).problems, [format!("acme/a@{} (ci.yml): acme/a has no immutable GitHub release for v1.0.0, so the gate can't trust its age", OLD)]);

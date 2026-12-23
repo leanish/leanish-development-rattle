@@ -36,7 +36,7 @@ mod tests {
     #[test]
     fn writes_ages_with_one_decimal() {
         let age = |milliseconds: i64| days_text(Moment::at(0).unwrap(), Moment::at(milliseconds).unwrap());
-        assert_eq!([age(0), age(21_600_000), age(86_399_999), age(-129_600_000)], ["0.0", "0.3", "1.0", "-1.5"]);
+        assert_eq!([age(0), age(21_600_000), age(86_399_999), age(-129_600_000)].join(" "), "0.0 0.3 1.0 -1.5");
     }
 
     fn day(day: i64) -> Moment {

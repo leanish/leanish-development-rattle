@@ -6,6 +6,7 @@
 //! for once per source, and the aliases in an answer are followed up to a limit, so that a repository's CVE
 //! finds an OSV record that only knows the CVE.
 
+use std::marker::Unconditional;
 use data::failure::Outcome;
 use data::json::{Json, Object};
 use data::moment::Moment;
@@ -60,7 +61,7 @@ impl Lookup {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub struct SourceEvidence {
     pub source: EvidenceSource,
     pub lookup: Lookup,
@@ -71,7 +72,7 @@ pub struct SourceEvidence {
     pub records: Vec<Record>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub struct GroupEvidence {
     /// As the comparison knew them.
     pub ids: Vec<String>,
@@ -80,7 +81,7 @@ pub struct GroupEvidence {
     pub sources: Vec<SourceEvidence>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub struct TargetEvidence {
     pub package: Package,
     pub is_bundled: bool,
@@ -89,7 +90,7 @@ pub struct TargetEvidence {
     pub groups: Vec<GroupEvidence>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub struct AdvisoryEvidence {
     /// When the lookups started, as text: a plan that a person edited may have it written otherwise.
     pub collected_at: String,
@@ -106,6 +107,7 @@ pub fn backs_fix(record: &Record, group: &GroupEvidence, target: &TargetEvidence
 // ---- Collecting ----
 
 /// The evidence for what a held version fixes, or nothing when it fixes nothing known.
+#[unconfined]
 pub fn collect(held: &HeldVersion, machine: &dyn Machine, github: &GitHub, repositories: Sources) -> Option<AdvisoryEvidence> {
     if held.targets.is_empty() {
         return None;
@@ -117,11 +119,13 @@ pub fn collect(held: &HeldVersion, machine: &dyn Machine, github: &GitHub, repos
 }
 
 /// What reading a package's repository gave.
+#[derive(Drop)]
 enum Repository {
     Read { name: String, advisories: Vec<RepositoryAdvisory> },
     Unread { name: Option<String>, reason: String, lookup: Lookup },
 }
 
+#[derive(Drop)]
 struct Lookups<'a> {
     records: Records<'a>,
     github: &'a GitHub<'a>,
@@ -131,6 +135,7 @@ struct Lookups<'a> {
 }
 
 impl Lookups<'_> {
+    #[unconfined]
     fn target(&self, ecosystem: Ecosystem, target: &HeldTarget) -> TargetEvidence {
         let package = Package::new(ecosystem, &target.name);
         let version = target.replaced.first().or(target.proposed.first()).map_or("", |version| version.as_str());
@@ -144,6 +149,7 @@ impl Lookups<'_> {
         }
     }
 
+    #[unconfined]
     fn repository(&self, package: &Package, version: &str) -> Repository {
         let unread = |name: Option<String>, reason: String, lookup: Lookup| Repository::Unread { name, reason, lookup };
         let name = match self.sources.repository(&package.at(version)) {
@@ -161,6 +167,7 @@ impl Lookups<'_> {
         }
     }
 
+    #[unconfined]
     fn group(&self, package: &Package, proposed: &[String], held: &HeldGroup, repository: &Repository) -> GroupEvidence {
         // Only the versions the group is judged on: a package's groups can each affect hundreds.
         let versions = [held.replaced.as_slice(), proposed].concat();
@@ -219,6 +226,7 @@ fn learn(known: &mut Vec<String>, ids: &[String]) {
 }
 
 /// One source's lookups for a group.
+#[derive(Drop)]
 struct SourceLookup {
     source: EvidenceSource,
     asked: Vec<String>,
@@ -231,7 +239,7 @@ impl SourceLookup {
         SourceLookup { source, asked: Vec::new(), records: Ordered::new(), problems: Vec::new() }
     }
 
-    fn look_up<F: FnOnce() -> Outcome<Option<Record>>>(&mut self, id: &str, read: F, known: &mut Vec<String>) {
+    fn look_up<F: FnOnce() -> Outcome<Option<Record>> + Drop + Unconditional>(&mut self, id: &str, read: F, known: &mut Vec<String>) {
         if self.asked.iter().any(|asked| asked == id) {
             return;
         }
@@ -315,7 +323,7 @@ fn write_record(record: &Record) -> Json {
     object(entries)
 }
 
-fn read_list<T, R: Fn(&Json) -> Option<T>>(raw: &Json, field: &str, read: R) -> Option<Vec<T>> {
+fn read_list<T: Drop, R: Fn(&Json) -> Option<T> + Drop + Unconditional>(raw: &Json, field: &str, read: R) -> Option<Vec<T>> {
     raw.get(field)?.as_list()?.iter().map(read).collect()
 }
 

@@ -10,6 +10,7 @@
 //!
 //! Passing isn't trust: every young version, whatever justifies it, is also held by the cooldown.
 
+use std::marker::Unconditional;
 use std::collections::{BTreeMap, BTreeSet};
 
 use data::failure::Outcome;
@@ -25,6 +26,7 @@ use crate::package::PackageVersion;
 use crate::snapshot::{Advisory, Snapshot};
 use crate::young_fixes::{self, groups_of, reviewed_groups, targets_of, CandidatesByReplaced, Catalogs};
 
+#[derive(Drop)]
 pub struct AgeContext<'a> {
     pub snapshot: &'a Snapshot,
     pub exceptions: &'a Exceptions,
@@ -40,7 +42,7 @@ pub struct AgeContext<'a> {
 }
 
 /// Whether a young carrier is the one the rule picks for the bundled advisories it drops.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct BundleFixProof {
     /// Why it isn't.
     pub problem: Option<String>,
@@ -76,7 +78,7 @@ impl Justification {
 
 /// A package whose advisories a young version fixes: its own, or one its bundle carries. It's for people,
 /// and never part of the verdict.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct HeldTarget {
     pub name: String,
     pub is_bundled: bool,
@@ -87,14 +89,14 @@ pub struct HeldTarget {
 }
 
 /// An advisory group: every id the snapshot knows for it, and the replaced versions it affects.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct HeldGroup {
     pub ids: Vec<String>,
     pub replaced: Vec<String>,
 }
 
 /// A version the change adds that is still waiting.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct HeldVersion {
     pub version: PackageVersion,
     pub replaced: Vec<String>,
@@ -105,7 +107,7 @@ pub struct HeldVersion {
     pub targets: Vec<HeldTarget>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
 pub struct Review {
     pub problems: Vec<String>,
     /// Every young version, justified or not.
@@ -129,6 +131,7 @@ pub fn review(changes: &[ChangedVersion], context: &AgeContext) -> Outcome<Revie
     Ok(review)
 }
 
+#[derive(Drop)]
 struct Judged {
     justification: Justification,
     problem: Option<String>,
@@ -237,7 +240,7 @@ fn fixed_targets(change: &ChangedVersion, context: &AgeContext, named: Option<&s
     Ok(merged_targets(&targets))
 }
 
-fn own_target<K: Fn(&str, &PackageVersion) -> Outcome<bool>>(change: &ChangedVersion, snapshot: &Snapshot, keep: K) -> Outcome<HeldTarget> {
+fn own_target<K: Fn(&str, &PackageVersion) -> Outcome<bool> + Drop + Unconditional>(change: &ChangedVersion, snapshot: &Snapshot, keep: K) -> Outcome<HeldTarget> {
     let package = &change.version.package;
     let replaced: Vec<PackageVersion> = change.replaced.iter().map(|version| package.at(version)).collect();
     Ok(HeldTarget {
@@ -250,7 +253,7 @@ fn own_target<K: Fn(&str, &PackageVersion) -> Outcome<bool>>(change: &ChangedVer
 }
 
 /// The target groups of `versions` that `keep` keeps, in a stable order.
-pub fn held_groups<K: Fn(&str, &PackageVersion) -> Outcome<bool>>(snapshot: &Snapshot, versions: &[PackageVersion], keep: K) -> Outcome<Vec<HeldGroup>> {
+pub fn held_groups<K: Fn(&str, &PackageVersion) -> Outcome<bool> + Drop + Unconditional>(snapshot: &Snapshot, versions: &[PackageVersion], keep: K) -> Outcome<Vec<HeldGroup>> {
     let mut groups: Ordered<HeldGroup> = Ordered::new();
     for version in versions {
         for group in targets_of(snapshot, version)? {
@@ -307,6 +310,7 @@ pub fn merged_targets(targets: &[HeldTarget]) -> Vec<HeldTarget> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::texts;
     use crate::snapshot::tests::{advisory, npm, snapshot_of};
     use crate::snapshot::Source;
     use crate::young_fixes::tests::{now, FakeCatalog};
@@ -360,8 +364,8 @@ mod tests {
         let justified = at("GHSA-r", "2026-02-01");
         assert_eq!((justified.problems.len(), justified.held[0].justification), (0, Justification::Exception));
         assert_eq!(justified.held[0].targets[0].groups.len(), 2);
-        assert_eq!(at("GHSA-r", "2026-01-30").problems, ["a@1.0.2: its release-age exception expired on 2026-01-30"]);
-        assert_eq!(at("GHSA-x", "2026-02-01").problems, ["a@1.0.2: advisory GHSA-x doesn't affect the replaced version(s) 1.0.0"]);
+        assert_eq!(at("GHSA-r", "2026-01-30").problems, texts(&["a@1.0.2: its release-age exception expired on 2026-01-30"]));
+        assert_eq!(at("GHSA-x", "2026-02-01").problems, texts(&["a@1.0.2: advisory GHSA-x doesn't affect the replaced version(s) 1.0.0"]));
     }
 
     #[test]

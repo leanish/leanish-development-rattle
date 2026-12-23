@@ -22,7 +22,7 @@ use crate::package::PackageVersion;
 use crate::snapshot::Snapshot;
 use crate::young_fixes::fixes;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct PeerMove {
     pub name: String,
     pub from: String,
@@ -31,7 +31,7 @@ pub struct PeerMove {
 }
 
 /// A companion that has to move too.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct PeerAddition {
     pub movement: PeerMove,
     pub line: String,
@@ -41,7 +41,7 @@ pub struct PeerAddition {
 }
 
 /// Moves that no set of versions satisfies.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Blocked {
     pub moves: Vec<PeerMove>,
     pub reason: String,
@@ -49,7 +49,7 @@ pub struct Blocked {
     pub is_undecided: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
 pub struct Resolution {
     pub additions: Vec<PeerAddition>,
     pub blocked: Vec<Blocked>,
@@ -77,6 +77,7 @@ pub trait PeerSources {
 type Peers = Vec<(String, String)>;
 
 /// A copy that may move.
+#[derive(Drop)]
 struct Node {
     key: String,
     lockfile: String,
@@ -102,7 +103,7 @@ impl Node {
         self.name == movement.name && self.from == movement.from && movement.locations.contains(&self.location)
     }
 
-    fn all_peers(&self) -> impl Iterator<Item = &(String, String)> {
+    fn all_peers(&self) -> impl Iterator<Item = &(String, String)> + Drop {
         self.manifests.entries().iter().flat_map(|(_, peers)| peers)
     }
 
@@ -120,6 +121,7 @@ impl AsRef<Node> for Node {
 }
 
 /// The copies that may have to move with the seeds, with all that's known of them but advisories.
+#[derive(Drop)]
 pub struct PeerCandidates {
     /// What they're at, and what they could move to, for the snapshot.
     pub bases: Vec<PackageVersion>,
@@ -146,12 +148,12 @@ pub fn prepare(lockfiles: &[(String, Json)], seeds: &[PackageVersion], sources: 
             Err(problem) => unreadable.push(format!("{}@{}: {}", node.name, node.from, problem.message())),
         }
     }
-    let mut active: BTreeSet<usize> = (0..nodes.len()).filter(|index| is_seed(&nodes[*index])).collect();
+    let mut active: BTreeSet<usize> = nodes.iter().enumerate().filter(|(_, node)| is_seed(node)).map(|(index, _)| index).collect();
     let mut loaded = BTreeSet::new();
     while loaded.len() < active.len() {
         for index in &active {
             if loaded.insert(*index) {
-                load_candidates(&mut nodes[*index], &seeds, sources);
+                load_candidates(nodes.get_mut(*index).expect("active nodes are positions"), &seeds, sources);
             }
         }
         for (index, node) in nodes.iter().enumerate() {
@@ -166,12 +168,11 @@ pub fn prepare(lockfiles: &[(String, Json)], seeds: &[PackageVersion], sources: 
         }
     }
     let relevant: BTreeSet<usize> = if unreadable.is_empty() {
-        let connected: Vec<&Node> = active.iter().map(|index| &nodes[*index]).collect();
-        let positions: Vec<usize> = active.iter().copied().collect();
-        let has_peers = |index: &usize| connected[*index].problem.is_some() || connected[*index].all_peers().next().is_some();
-        components(&connected).into_iter().filter(|group| group.iter().any(has_peers)).flatten().map(|index| positions[index]).collect()
+        let (positions, connected): (Vec<usize>, Vec<&Node>) = nodes.iter().enumerate().filter(|(index, _)| active.contains(index)).unzip();
+        let has_peers = |index: &usize| connected.get(*index).is_some_and(|node| node.problem.is_some() || node.all_peers().next().is_some());
+        components(&connected).into_iter().filter(|group| group.iter().any(has_peers)).flatten().filter_map(|index| positions.get(index).copied()).collect()
     } else {
-        (0..nodes.len()).filter(|index| is_seed(&nodes[*index])).collect()
+        nodes.iter().enumerate().filter(|(_, node)| is_seed(node)).map(|(index, _)| index).collect()
     };
     let nodes: Vec<Node> = nodes.into_iter().enumerate().filter(|(index, _)| relevant.contains(index)).map(|(_, node)| node).collect();
     Ok(PeerCandidates {
@@ -297,7 +298,7 @@ fn components(nodes: &[&Node]) -> Vec<Vec<usize>> {
 }
 
 /// The versions a copy may be at.
-#[derive(Default)]
+#[derive(Default, Drop)]
 struct Allowed {
     versions: Vec<String>,
     problems: Vec<String>,
@@ -317,7 +318,7 @@ impl PeerCandidates {
         }
         let nodes: Vec<&Node> = self.nodes.iter().collect();
         for group in components(&nodes) {
-            let group: Vec<&Node> = group.into_iter().map(|index| nodes[index]).collect();
+            let group: Vec<&Node> = group.into_iter().filter_map(|index| nodes.get(index).copied()).collect();
             let anchors: Vec<&PeerMove> = moves.iter().filter(|movement| group.iter().any(|node| node.is_moved_by(movement))).collect();
             if anchors.is_empty() {
                 continue;
@@ -447,7 +448,7 @@ fn locked_conflicts(group: &[&Node], anchors: &[&PeerMove]) -> Vec<String> {
     for node in group {
         let version = version_of(node);
         for (name, range) in node.manifests.get(&version).into_iter().flatten() {
-            let Some(peer) = node.peer(group, name).map(|index| version_of(group[index])) else {
+            let Some(peer) = node.peer(group, name).and_then(|index| group.get(index)).map(|peer| version_of(peer)) else {
                 continue;
             };
             if !npm::satisfies_with_prereleases(&peer, range) {
@@ -478,7 +479,7 @@ fn solve<'v>(nodes: &[&Node], options: &'v [Vec<String>], chosen: &mut Vec<&'v s
 fn is_consistent(nodes: &[&Node], chosen: &[&str]) -> bool {
     nodes.iter().zip(chosen).all(|(node, version)| {
         node.manifests.get(version).into_iter().flatten().all(|(name, range)| {
-            let Some((peer, installed)) = node.peer(nodes, name).and_then(|index| Some((nodes[index], *chosen.get(index)?))) else {
+            let Some((peer, installed)) = node.peer(nodes, name).and_then(|index| Some((nodes.get(index)?, *chosen.get(index)?))) else {
                 return true;
             };
             let is_unchanged = *version == node.from && installed == peer.from;
@@ -500,11 +501,13 @@ fn has_waited(name: &str, version: &str, sources: &dyn PeerSources) -> Outcome<b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::texts;
     use crate::snapshot::tests::snapshot_of;
 
     const LOCK: &str = r#"{"lockfileVersion":3,"packages":{"":{"dependencies":{"core":"^1","plugin":"^1","alone":"^1"}},"node_modules/core":{"version":"1.0.0"},"node_modules/plugin":{"version":"1.0.0"},"node_modules/alone":{"version":"1.0.0"}}}"#;
 
     /// `plugin` has 1.1.0 and 1.2.0, which take the new `core`, and only the second has waited.
+    #[derive(Drop)]
     struct FakeSources {
         plugin_day: Option<&'static str>,
     }
@@ -558,7 +561,7 @@ mod tests {
         let sources = FakeSources { plugin_day };
         let locks = [("package-lock.json".to_string(), Json::parse(LOCK).unwrap())];
         let candidates = prepare(&locks, &[PackageVersion::new(Ecosystem::Npm, "core", "1.5.0")], &sources).unwrap();
-        assert_eq!(candidates.bases.iter().map(|version| version.label()).collect::<Vec<_>>(), ["core@1.0.0", "plugin@1.0.0"]);
+        assert_eq!(candidates.bases.iter().map(|version| version.label()).collect::<Vec<_>>(), texts(&["core@1.0.0", "plugin@1.0.0"]));
         assert_eq!(candidates.candidates.len(), 5);
         let snapshot = snapshot_of(vec![("core@1.0.0", vec![]), ("core@1.5.0", vec![]), ("plugin@1.0.0", vec![]), ("plugin@1.1.0", vec![]), ("plugin@1.2.0", vec![])]);
         let movement = PeerMove { name: "core".to_string(), from: "1.0.0".to_string(), to: "1.5.0".to_string(), locations: vec!["node_modules/core".to_string()] };
@@ -568,7 +571,7 @@ mod tests {
     #[test]
     fn a_companion_moves_to_the_lowest_that_waited() {
         let resolution = resolved(Some("2026-01-01"));
-        assert_eq!(resolution.sets, [["core", "plugin"]]);
+        assert_eq!(resolution.sets, vec![texts(&["core", "plugin"])]);
         assert_eq!((resolution.additions[0].movement.to.as_str(), resolution.additions[0].has_waited, resolution.blocked.len()), ("1.2.0", true, 0));
     }
 

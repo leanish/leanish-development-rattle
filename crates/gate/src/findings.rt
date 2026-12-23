@@ -17,13 +17,13 @@ use crate::snapshot::Snapshot;
 
 /// A package version and where it's installed or resolved: lockfile paths, Gradle configurations, or
 /// workflow files.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Located {
     pub version: PackageVersion,
     pub locations: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Finding {
     pub version: PackageVersion,
     /// The advisory group's canonical id.
@@ -48,7 +48,7 @@ impl Finding {
 }
 
 /// What a baseline has: per key, whether some of its records there come from a reviewed source.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Drop)]
 pub struct Evidence {
     reviewed: BTreeMap<String, bool>,
 }
@@ -66,6 +66,7 @@ impl Evidence {
     }
 }
 
+#[derive(Drop)]
 struct Group {
     ids: BTreeSet<String>,
     is_malicious: bool,
@@ -111,6 +112,7 @@ pub fn findings_of(packages: &[Located], snapshot: &Snapshot) -> Outcome<Vec<Fin
     Ok(findings)
 }
 
+#[derive(Drop)]
 pub struct Comparison {
     /// In head, and not inherited: these fail unless they're excepted.
     pub added: Vec<Finding>,
@@ -119,6 +121,7 @@ pub struct Comparison {
     pub fixed: Vec<Finding>,
 }
 
+#[derive(Drop)]
 pub struct Inherited {
     pub finding: Finding,
     /// Base has it on the same version at every one of its locations: the change left it as it was.
@@ -153,6 +156,7 @@ pub fn compare(base: &[Finding], head: &[Finding]) -> Comparison {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::fake::texts;
     use crate::snapshot::tests::{advisory, npm, snapshot_of};
     use crate::snapshot::{Advisory, Source};
 
@@ -168,7 +172,7 @@ pub mod tests {
         let snapshot = snapshot_of(vec![("a@1", vec![osv, repository, alone])]);
         let findings = findings_of(&[located("a@1", &["x"])], &snapshot).unwrap();
         assert_eq!((findings.len(), findings[0].advisory.as_str()), (2, "GHSA-a"));
-        assert_eq!(findings[0].ids, ["CVE-1", "GHSA-a", "X"]);
+        assert_eq!(findings[0].ids, texts(&["CVE-1", "GHSA-a", "X"]));
         assert_eq!((findings[0].summary.as_deref(), findings[0].severity.as_deref()), (Some("first"), Some("HIGH")));
         assert!(findings[0].is_reviewed && !findings[0].is_repository_only);
         assert!(!findings[1].is_reviewed && !findings[1].is_repository_only);
