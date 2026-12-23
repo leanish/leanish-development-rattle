@@ -6,7 +6,9 @@
 use std::ffi::c_int;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::time::Instant;
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use data::failure::{fail, Outcome};
 
@@ -14,12 +16,16 @@ use crate::paths;
 use crate::process::{self, Command, Environment, Event};
 
 unsafe extern "C" {
-    safe fn leanish_start(request: &[u8], arguments: usize, input: c_int, output: c_int, errors: c_int, pid: &mut c_int) -> c_int;
+    safe fn leanish_start(request: &[u8], arguments: usize, input: c_int, output: c_int, errors: c_int, alone: c_int, pid: &mut c_int) -> c_int;
     safe fn leanish_can_run(path: &[u8]) -> c_int;
     safe fn leanish_watch(pid: c_int) -> c_int;
     safe fn leanish_ready(input: c_int, output: c_int, errors: c_int, ended: c_int, milliseconds: c_int) -> c_int;
     safe fn leanish_wait(pid: c_int) -> c_int;
     safe fn leanish_kill(pid: c_int);
+    safe fn leanish_kill_group(group: c_int, only_ask: c_int) -> c_int;
+    safe fn leanish_hold_endings();
+    safe fn leanish_next_ending() -> c_int;
+    safe fn leanish_end_by(number: c_int);
 }
 
 const NO_FILE: c_int = -1;
@@ -36,10 +42,21 @@ const ENDED: c_int = 8;
 const PIECE: usize = 4096;
 const BUFFER: usize = 65_536;
 
+/// How long a killed group may take to go, and how often to look.
+const GROUP_LIMIT: Duration = Duration::from_secs(5);
+const GROUP_PAUSE: Duration = Duration::from_millis(25);
+
+/// The groups that must go when this program is told to end.
+static GROUPS: Mutex<Vec<c_int>> = Mutex::new(Vec::new());
+
 /// A running program.
 #[derive(Drop)]
 pub struct Child {
     pid: c_int,
+    /// Whether it leads a group of its own.
+    is_alone: bool,
+    /// Whether more input may come.
+    is_input_open: bool,
     /// Readable once it ends; gone when that has been told.
     ended: Option<OwnedFd>,
     /// Gone when it has all been written.
@@ -70,6 +87,8 @@ pub fn start(command: &Command) -> Outcome<Child> {
     }
     Ok(Child {
         pid,
+        is_alone: command.is_alone,
+        is_input_open: command.keeps_input_open,
         // It was just opened, and nothing else has it.
         ended: Some(unsafe { OwnedFd::from_raw_fd(watch) }),
         input: Some(input),
@@ -85,13 +104,14 @@ impl Child {
     #[unconfined]
     pub fn next_event(&mut self, deadline: Option<Instant>) -> Option<Event> {
         loop {
-            if self.written >= self.to_write.len() {
+            let has_input = self.written < self.to_write.len();
+            if !has_input && !self.is_input_open {
                 self.input = None;
             }
             if self.ended.is_none() && self.output.is_none() && self.errors.is_none() {
                 return Some(Event::Closed);
             }
-            let ready = leanish_ready(file(&self.input), file(&self.output), file(&self.errors), file(&self.ended), milliseconds_to(deadline));
+            let ready = leanish_ready(if has_input { file(&self.input) } else { NO_FILE }, file(&self.output), file(&self.errors), file(&self.ended), milliseconds_to(deadline));
             if ready & INPUT_READY != 0 {
                 self.write_piece();
             }
@@ -125,6 +145,34 @@ impl Child {
         if self.ended.is_some() {
             leanish_kill(self.pid);
         }
+        if self.is_alone {
+            leanish_kill_group(self.pid, 0);
+        }
+    }
+
+    /// Adds to its input, which must have been kept open.
+    pub fn write(&mut self, bytes: &[u8]) {
+        self.to_write.extend_from_slice(bytes);
+    }
+
+    /// Nothing more comes after what was already given.
+    pub fn close_input(&mut self) {
+        self.is_input_open = false;
+    }
+
+    /// Kills whatever it left running in its group, and waits until that's gone. Only for one that has ended.
+    #[unconfined]
+    pub fn end_group(&mut self) {
+        if !self.is_alone {
+            return;
+        }
+        let started = Instant::now();
+        leanish_kill_group(self.pid, 0);
+        while leanish_kill_group(self.pid, 1) != 0 && started.elapsed() < GROUP_LIMIT {
+            thread::sleep(GROUP_PAUSE);
+        }
+        self.is_alone = false;
+        GROUPS.lock().retain(|group| *group != self.pid);
     }
 
     #[unconfined]
@@ -141,6 +189,31 @@ impl Child {
             Err(_) => self.input = None,
         }
     }
+}
+
+/// Keeps the signals that ask this program to end, for `next_ending`. It must come before any thread is started.
+pub fn hold_endings() {
+    leanish_hold_endings();
+}
+
+/// Waits until this program is asked to end, and gives the signal's number.
+#[unconfined]
+pub fn next_ending() -> i32 {
+    leanish_next_ending()
+}
+
+/// Kills the running groups, which don't get the terminal's Ctrl-C.
+#[unconfined]
+pub fn kill_groups() {
+    for group in GROUPS.lock().iter() {
+        leanish_kill_group(*group, 0);
+    }
+}
+
+/// Ends this program as the signal would have.
+#[unconfined]
+pub fn end_by(number: i32) {
+    leanish_end_by(number);
 }
 
 /// What a pipe has, or nothing at its end, where it's closed.
@@ -197,8 +270,16 @@ fn spawn(command: &Command, environment: &Environment, files: [c_int; 3]) -> Out
     let arguments = command.arguments.len().saturating_add(1);
     let [input, output, errors] = files;
     let mut pid: c_int = 0;
-    let error = leanish_start(&request, arguments, input, output, errors, &mut pid);
-    if error != 0 { cannot_start(command, error) } else { Ok(pid) }
+    // Held until its group is listed, so that it can't be missed when this program is told to end.
+    let mut groups = GROUPS.lock();
+    let error = leanish_start(&request, arguments, input, output, errors, c_int::from(command.is_alone), &mut pid);
+    if error != 0 {
+        return cannot_start(command, error);
+    }
+    if command.is_alone {
+        groups.push(pid);
+    }
+    Ok(pid)
 }
 
 fn cannot_start(command: &Command, error: c_int) -> Outcome<c_int> {

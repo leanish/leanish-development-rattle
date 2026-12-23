@@ -7,7 +7,7 @@ use data::failure::{fail, Outcome};
 
 use crate::direct;
 
-pub use crate::direct::Child;
+pub use crate::direct::{end_by, hold_endings, kill_groups, next_ending, Child};
 
 pub type Environment = BTreeMap<String, String>;
 
@@ -36,6 +36,10 @@ pub struct Command {
     pub input: Vec<u8>,
     /// The program is killed when it takes longer than this.
     pub time_limit: Option<Duration>,
+    /// It leads a process group of its own, so that all it starts can be ended with it.
+    pub is_alone: bool,
+    /// More input may come while it runs.
+    pub keeps_input_open: bool,
 }
 
 impl Command {
@@ -47,6 +51,8 @@ impl Command {
             environment: None,
             input: Vec::new(),
             time_limit: None,
+            is_alone: false,
+            keeps_input_open: false,
         }
     }
 
@@ -64,6 +70,14 @@ impl Command {
 
     pub fn limited_to(self, time_limit: Duration) -> Command {
         Command { time_limit: Some(time_limit), ..self }
+    }
+
+    pub fn alone(self) -> Command {
+        Command { is_alone: true, ..self }
+    }
+
+    pub fn keeping_input_open(self) -> Command {
+        Command { keeps_input_open: true, ..self }
     }
 }
 
@@ -86,7 +100,7 @@ impl Finished {
     }
 }
 
-const ENDED_BY_SIGNAL: i32 = 128;
+pub const ENDED_BY_SIGNAL: i32 = 128;
 
 /// What a running program does, in order. `Closed` is always the last.
 #[derive(Clone, Debug, PartialEq, Drop)]
@@ -178,6 +192,49 @@ mod tests {
         let finished = run(&Command::new("sleep", &["30"]).limited_to(Duration::from_millis(100))).unwrap();
         assert_eq!(finished.code, 128);
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// Reads what a program writes until `text` is there.
+    fn wait_for(child: &mut Child, text: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut output = String::new();
+        while !output.contains(text) {
+            match child.next_event(Some(deadline)) {
+                Some(Event::Output(bytes)) => output.push_str(&String::from_utf8_lossy(&bytes)),
+                Some(_) => {}
+                None => return output,
+            }
+        }
+        output
+    }
+
+    #[test]
+    fn talks_with_a_program() {
+        let mut child = start(&shell("while read line; do echo \"got $line\"; done; echo over").keeping_input_open()).unwrap();
+        child.write(b"one\n");
+        assert_eq!(wait_for(&mut child, "one\n"), "got one\n");
+        child.write(b"two\n");
+        child.close_input();
+        assert_eq!(wait_for(&mut child, "over\n"), "got two\nover\n");
+    }
+
+    #[test]
+    fn ends_all_that_a_program_started() {
+        // Its orphan holds the output, which only closes once it's gone too.
+        let mut child = start(&shell("sleep 60 & echo ready; exit 0").alone()).unwrap();
+        wait_for(&mut child, "ready\n");
+        child.kill();
+        let deadline = Some(Instant::now() + Duration::from_secs(20));
+        while !matches!(child.next_event(deadline), Some(Event::Closed) | None) {}
+        child.end_group();
+        assert!(Instant::now() < deadline.unwrap());
+        // And one that isn't holding anything.
+        let mut quiet = start(&shell("sleep 60 >/dev/null 2>&1 & echo $!").alone()).unwrap();
+        let number = wait_for(&mut quiet, "\n");
+        while !matches!(quiet.next_event(deadline), Some(Event::Closed) | None) {}
+        assert_eq!(run(&Command::new("sh", &["-c", &format!("kill -0 {}", number.trim())])).unwrap().code, 0);
+        quiet.end_group();
+        assert_ne!(run(&Command::new("sh", &["-c", &format!("grep -qv ' Z ' /proc/{}/stat", number.trim())])).unwrap().code, 0);
     }
 
     fn refusal(command: &Command) -> String {
