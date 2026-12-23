@@ -484,6 +484,7 @@ mod tests {
         let folder = repository("lib@1.0.0");
         let failing = ran("scan --head worktree --report FOLDER/report.json", folder.path(), &registry(&[("lib@1.0.0", "GHSA-a")]).with_variable("SUPPLY_CHAIN_COMMIT", "abc"));
         assert_eq!((failing.code, failing.errors.as_str()), (1, ""));
+        eprintln!("{}", failing.printed);
         assert!(failing.printed.starts_with("✗ lib@1.0.0: GHSA-a has no exception\n") && failing.printed.ends_with("supply-chain scan: fail"));
         let report = Json::parse(&files::read_text(&folder.file("report.json")).unwrap()).unwrap();
         assert_eq!(report.dig(&["tool", "commit"]).and_then(|commit| commit.as_text()), Some("abc"));
@@ -497,7 +498,8 @@ mod tests {
         // What can't be judged is reported as well.
         files::write(&folder.file("package-lock.json"), b"{").unwrap();
         let broken = ran("scan --head worktree --report FOLDER/report.json", folder.path(), &registry(&[]).with_variable("GITHUB_ACTIONS", "true"));
-        assert_eq!((broken.code, broken.printed.as_str()), (2, "::error::package-lock.json isn't JSON\nsupply-chain scan: fail (didn't complete)"));
+        eprintln!("{}", broken.printed);
+        assert_eq!((broken.code, broken.printed.as_str()), (2, "::error::package-lock.json in worktree isn't JSON\nsupply-chain scan: fail (didn't complete)"));
         assert!(files::read_text(&folder.file("report.json")).unwrap().contains("\"completed\": false"));
     }
 
