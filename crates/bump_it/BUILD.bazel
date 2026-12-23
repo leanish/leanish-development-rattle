@@ -16,8 +16,10 @@ tested_library(
     ],
     foreign = True,
     test_modules = [
+        "action_moves-tests",
         "change_rows-tests",
         "constraints-tests",
+        "deferred-tests",
         "fake",
         "gradle_advisories-tests",
         "gradle_wrapper-tests",
@@ -30,6 +32,7 @@ tested_library(
         "plan-tests",
         "rehoists-tests",
         "units-tests",
+        "wrapper_files-tests",
         "wrapper_properties-tests",
     ],
 )

@@ -1,8 +1,10 @@
 #![targets("x86_64-linux")]
 //! bump-it, which keeps a repository's dependencies up to date: one routine pull request, and one for each new major.
 
+pub mod action_moves;
 pub mod change_rows;
 pub mod constraints;
+pub mod deferred;
 pub mod gradle_advisories;
 pub mod gradle_wrapper;
 pub mod npm_compute;
@@ -14,6 +16,7 @@ pub mod peers;
 pub mod plan;
 pub mod rehoists;
 pub mod units;
+pub mod wrapper_files;
 pub mod wrapper_properties;
 
 #[cfg(test)]

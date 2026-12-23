@@ -1,0 +1,53 @@
+//! The new majors that a run left for the next one, which takes them first.
+
+use data::failure::{fail, Outcome};
+use data::json::Json;
+use data::ordered::distinct;
+use platform::files;
+use platform::paths;
+
+fn path_of(state: &str, repository: &str) -> String {
+    paths::join(&[state, "deferred", &format!("{}.json", repository.to_lowercase().replacen('/', "__", 1))])
+}
+
+/// Their package keys, in order.
+#[unconfined]
+pub fn read_deferred(state: &str, repository: &str) -> Outcome<Vec<String>> {
+    let path = path_of(state, repository);
+    let Some(text) = files::read_text_if_there(&path)? else {
+        return Ok(Vec::new());
+    };
+    let packages: Option<Vec<String>> = Json::parse(&text)?.as_list().and_then(|items| items.iter().map(|item| item.as_text().map(|text| text.to_string())).collect());
+    match packages {
+        Some(packages) => Ok(packages),
+        None => fail(format!("{} is not a deferred-major list", path)),
+    }
+}
+
+#[unconfined]
+pub fn write_deferred(state: &str, repository: &str, packages: Vec<String>) -> Outcome<()> {
+    let path = path_of(state, repository);
+    let list = Json::List(distinct(packages).iter().map(|package| Json::text(package)).collect());
+    files::make_folders(&paths::parent(&path))?;
+    let temporary = format!("{}.tmp", path);
+    files::write(&temporary, format!("{}\n", list.compact()).as_bytes())?;
+    files::rename(&temporary, &path)
+}
+
+#[cfg(test)]
+mod tests {
+    use platform::files::TemporaryFolder;
+
+    use super::*;
+    use crate::fake::{done, texts};
+
+    #[test]
+    fn remembers_them_in_order() {
+        let folder = done(TemporaryFolder::new("deferred-"));
+        assert!(done(read_deferred(folder.path(), "Acme/App")).is_empty());
+        done(write_deferred(folder.path(), "Acme/App", texts(&["npm|b", "npm|a", "npm|b"])));
+        assert_eq!(done(read_deferred(folder.path(), "acme/app")), texts(&["npm|b", "npm|a"]));
+        done(files::write(&folder.file("deferred/acme__app.json"), b"{}"));
+        assert!(read_deferred(folder.path(), "acme/app").unwrap_err().message().ends_with("acme__app.json is not a deferred-major list"));
+    }
+}

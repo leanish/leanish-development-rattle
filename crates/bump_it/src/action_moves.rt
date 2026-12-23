@@ -1,0 +1,92 @@
+//! Whether the planned actions landed. A workflow can use several versions of an action, and each has its own target.
+
+use data::failure::Outcome;
+use data::ordered::distinct;
+use gate::actions_inventory::{self, ActionUse};
+use gate::package::normalized_action;
+use gate::tree::Tree;
+
+use crate::plan::PlannedMove;
+
+/// The planned moves of actions.
+pub fn of_actions(moves: &[PlannedMove]) -> Vec<&PlannedMove> {
+    moves.iter().filter(|planned| planned.direct.source.mechanism() == "action-pin").collect()
+}
+
+pub fn action_problems(moves: &[PlannedMove], base: &dyn Tree, head: &dyn Tree) -> Outcome<Vec<String>> {
+    let pins = of_actions(moves);
+    if pins.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (before, after) = (actions_inventory::read(base)?.uses, actions_inventory::read(head)?.uses);
+    let is_of = |pin: &PlannedMove, file: &str, action: &ActionUse| {
+        pin.direct.locations.iter().any(|location| location == file) && normalized_action(&pin.direct.name) == action.name() && action.tag().as_ref() == Some(&pin.direct.from)
+    };
+    let mut problems = Vec::new();
+    for file in distinct(pins.iter().flat_map(|pin| pin.direct.locations.iter().cloned()).collect()) {
+        let in_file = |uses: &[ActionUse]| uses.iter().filter(|action| action.file == file).cloned().collect::<Vec<ActionUse>>();
+        let (was, is) = (in_file(&before), in_file(&after));
+        for pin in pins.iter().filter(|pin| pin.direct.locations.contains(&file) && !was.iter().any(|action| is_of(pin, &file, action))) {
+            problems.push(format!("{} has no source use of {}@{}", file, pin.direct.name, pin.direct.from));
+        }
+        if was.len() != is.len() {
+            problems.push(format!("{}: action uses were added or removed", file));
+            continue;
+        }
+        for (old, new) in was.iter().zip(is.iter()) {
+            let name = old.name();
+            match pins.iter().find(|pin| is_of(pin, &file, old)) {
+                None if old.reference == new.reference && old.comment == new.comment => {}
+                None => problems.push(format!("{}: {} at {} changed outside its planned source version", file, name, old.tag().unwrap_or_else(|| old.reference.clone()))),
+                Some(pin) => {
+                    let commit = pin.commit.as_deref().unwrap_or_default();
+                    if new.name() != name || new.reference != commit || new.tag().as_ref() != Some(&pin.direct.to) {
+                        problems.push(format!("{}: {} from {} must land at {} # {}", file, name, pin.direct.from, commit, pin.direct.to));
+                    }
+                }
+            }
+        }
+    }
+    Ok(distinct(problems))
+}
+
+#[cfg(test)]
+mod tests {
+    use versions::scheme::Ecosystem;
+
+    use super::*;
+    use crate::fake::{done, npm_move, texts, Files};
+    use crate::units::{DirectMove, Source};
+
+    const FILE: &str = ".github/workflows/ci.yml";
+
+    fn commit(letter: &str) -> String {
+        letter.repeat(40)
+    }
+
+    /// Uses of `actions/x`, or of another where it says so, by commit's letter and tag.
+    fn workflow(uses: &[(&str, &str, &str)]) -> Files {
+        let steps: String = uses.iter().map(|(name, letter, tag)| format!("      - uses: {}@{} # {}\n", name, commit(letter), tag)).collect();
+        Files::of(&[(FILE, &format!("jobs:\n  a:\n    steps:\n{}", steps))])
+    }
+
+    fn pin(from: &str, to: &str, letter: &str) -> PlannedMove {
+        let direct = DirectMove { source: Source::Packages(Ecosystem::Actions), locations: texts(&[FILE]), declarations: Vec::new(), ..npm_move("Actions/X", from, to) };
+        PlannedMove { direct, commit: Some(commit(letter)) }
+    }
+
+    #[test]
+    fn each_version_goes_to_its_own_target() {
+        let base = workflow(&[("actions/x", "a", "v1.0.0"), ("actions/x", "b", "v2.0.0"), ("other/y", "c", "v1.0.0")]);
+        let pins = [pin("v1.0.0", "v1.1.0", "d"), pin("v2.0.0", "v2.1.0", "e")];
+        let problems = |uses: &[(&str, &str, &str)]| done(action_problems(&pins, &base, &workflow(uses)));
+        assert!(problems(&[("actions/x", "d", "v1.1.0"), ("actions/x", "e", "v2.1.0"), ("other/y", "c", "v1.0.0")]).is_empty());
+        assert_eq!(problems(&[("actions/x", "e", "v2.1.0"), ("actions/x", "e", "v2.1.0"), ("other/y", "f", "v1.0.0")]), vec![
+            format!("{}: actions/x from v1.0.0 must land at {} # v1.1.0", FILE, commit("d")),
+            format!("{}: other/y at v1.0.0 changed outside its planned source version", FILE),
+        ]);
+        assert_eq!(problems(&[("actions/x", "d", "v1.1.0")]), vec![format!("{}: action uses were added or removed", FILE)]);
+        assert_eq!(done(action_problems(&[pin("v3.0.0", "v3.1.0", "d")], &base, &base)), vec![format!("{} has no source use of Actions/X@v3.0.0", FILE)]);
+        assert!(done(action_problems(&[], &base, &workflow(&[]))).is_empty());
+    }
+}
