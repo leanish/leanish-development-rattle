@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "gate",
+    deps = [
+        "//crates/codec",
+        "//crates/data",
+        "//crates/pattern",
+        "//crates/platform",
+        "//crates/versions",
+        "@rattle//library/std",
+    ],
+)

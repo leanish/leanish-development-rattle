@@ -1,0 +1,7 @@
+"""The gate and its tools, in Rattle. `rattle-source` is a checkout of Rattle at toolchain/RATTLE_COMMIT."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "rattle-source/rattle",
+)

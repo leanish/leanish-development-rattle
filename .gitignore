@@ -2,3 +2,5 @@
 /.toolchain/
 .DS_Store
 .idea/
+/rattle-source
+/bazel-*
