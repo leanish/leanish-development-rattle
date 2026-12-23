@@ -1,0 +1,604 @@
+//! The exact manifests and lockfiles of a unit's npm moves. npm resolves them in a copy of the base, sandboxed; each copy's
+//! version is decided here and pinned for npm in manifests that are only there for a moment, until its graph has them all.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::ordered::Ordered;
+use gate::floors::Floor;
+use gate::node_runtime::{node_runtime, node_type_problem, node_type_versions, Declaration, NodeRuntime};
+use gate::npm_lock::NPM_REGISTRY;
+use gate::tree::{Tree, WorkingTree};
+use pattern::trim;
+use platform::files;
+use platform::machine::Machine;
+use platform::paths;
+use platform::process::{Command, Finished};
+use tool_runtime::local_files::check_local;
+use tool_runtime::manifests::{manifest_path, object_in, with_spec};
+use tool_runtime::npm_exact::{check_excludes, resolve_exact};
+use tool_runtime::npm_graph::{moved_spec, Copy, NpmGraph};
+use tool_runtime::npm_overrides::RepositoryOverrides;
+use tool_runtime::npm_pins::{Manifests, Pin};
+
+use crate::change_rows::{package_in, CopyChange};
+use crate::npm_retention::Retention;
+use crate::npm_targets::{decide, Choice, Decision, TargetInputs, TargetSources, Targets, Versions, NODE_TYPES};
+use crate::npm_window::{window_for, NpmWindow};
+use crate::override_raises::{check_landed, raise_overrides};
+use crate::plan::{BumpPlan, NpmResult};
+use crate::rehoists::rehoisted;
+use crate::units::Unit;
+
+/// How many times npm resolves a lockfile again before it's given up.
+const MOST_PASSES: usize = 4;
+const LOCKFILES: [&str; 2] = ["package-lock.json", "npm-shrinkwrap.json"];
+
+#[derive(Clone, Copy)]
+pub struct NpmInputs<'a> {
+    pub unit: &'a Unit,
+    /// The copy of the base.
+    pub root: &'a str,
+    /// The base's lockfiles, by their path.
+    pub locks: &'a Ordered<Json>,
+    /// Where npm runs.
+    pub machine: &'a dyn Machine,
+    pub release_age_days: u64,
+    /// The packages that don't have to wait.
+    pub excluded: &'a [String],
+    pub sources: &'a dyn TargetSources,
+    /// The repository's, whose overrides a routine may raise.
+    pub floors: &'a [Floor],
+}
+
+pub fn is_npm_lock(path: &str) -> bool {
+    LOCKFILES.contains(&paths::name(path))
+}
+
+/// What all the lockfiles of a run have in common.
+#[derive(Drop)]
+struct Shared {
+    base_versions: Versions,
+    runtime: NodeRuntime,
+    window: NpmWindow,
+}
+
+#[unconfined]
+pub fn compute(inputs: &NpmInputs) -> Outcome<NpmResult> {
+    let mut graphs: Ordered<NpmGraph> = Ordered::new();
+    for (path, lock) in inputs.locks.entries() {
+        graphs.set(path, NpmGraph::new(lock)?);
+    }
+    let is_moved = |lockfile: &str| inputs.unit.moves.iter().flat_map(|own| own.declarations.iter()).any(|declaration| declaration.lockfile == lockfile);
+    let mut lockfiles: Vec<(&String, &NpmGraph)> = graphs.entries().iter().filter(|(path, _)| !inputs.unit.is_major() || is_moved(path)).map(|(path, graph)| (path, graph)).collect();
+    lockfiles.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let workspaces = graphs.entries().iter().flat_map(|(lockfile, graph)| {
+        let own = graph.packages.entries().iter().map(|(path, _)| path).filter(|path| !path.contains("node_modules/"));
+        own.map(|path| Declaration { lockfile: lockfile.clone(), workspace: shown_workspace(path).to_string() }).collect::<Vec<Declaration>>()
+    });
+    let shared = Shared {
+        base_versions: versions_by_name(graphs.entries().iter().map(|(_, graph)| graph)),
+        runtime: node_runtime(&WorkingTree::new(inputs.root), &workspaces.collect::<Vec<Declaration>>())?,
+        window: window_for(&versions_by_name(lockfiles.iter().map(|(_, graph)| *graph)), inputs.release_age_days, inputs.excluded, inputs.sources)?,
+    };
+    if !shared.window.excluded.is_empty() {
+        for (lockfile, _) in &lockfiles {
+            // The same npm, in the same folder, as every run of it, before anything changes.
+            let version = run_npm(inputs, &paths::parent(lockfile), &["--version".to_string()])?;
+            check_excludes(&version, &shared.window.excluded, &shared.window.reason)?;
+        }
+    }
+    let mut all = NpmResult::default();
+    let mut notes: BTreeSet<String> = shared.window.notes.iter().cloned().collect();
+    for (lockfile, graph) in lockfiles {
+        let result = Lockfile::new(lockfile, graph, inputs, &shared)?.compute()?;
+        all.files.retain(|(path, _)| !result.files.iter().any(|(other, _)| other == path));
+        all.files.extend(result.files.iter().cloned());
+        all.changes.extend(result.changes.iter().cloned());
+        all.rehoisted.extend(result.rehoisted.iter().cloned());
+        all.undecided.extend(result.undecided.iter().cloned());
+        notes.extend(result.notes.iter().cloned());
+    }
+    all.notes = notes.into_iter().collect();
+    Ok(all)
+}
+
+/// `.` for the root, whose key in a lockfile is empty.
+fn shown_workspace(path: &str) -> &str {
+    if path.is_empty() { "." } else { path }
+}
+
+fn versions_by_name<'g, I: Iterator<Item = &'g NpmGraph> + Drop>(graphs: I) -> Versions {
+    let mut versions = Versions::new();
+    for copy in graphs.flat_map(|graph| graph.copies()) {
+        let known = versions.entry(copy.name.clone()).or_default();
+        if !known.contains(&copy.version) {
+            known.push(copy.version.clone());
+        }
+    }
+    for known in versions.values_mut() {
+        known.sort();
+    }
+    versions
+}
+
+#[unconfined]
+fn run_npm(inputs: &NpmInputs, folder: &str, arguments: &[String]) -> Outcome<Finished> {
+    let command = Command { arguments: arguments.to_vec(), ..Command::new("npm", &[]) };
+    inputs.machine.run(&command.within(&paths::join(&[inputs.root, folder])))
+}
+
+/// One lockfile while it's computed.
+#[derive(Drop)]
+struct Lockfile<'a> {
+    path: &'a str,
+    /// Its folder in the repository, `.` for the root.
+    folder: String,
+    base: &'a NpmGraph,
+    /// Its text.
+    text: String,
+    /// The manifests of its root and workspaces, by their key in it.
+    manifests: Ordered<String>,
+    inputs: &'a NpmInputs<'a>,
+    shared: &'a Shared,
+    /// Where the unit takes each direct dependency, by `workspace:key`.
+    planned: BTreeMap<String, String>,
+    /// Where each was.
+    declared: BTreeMap<String, String>,
+}
+
+impl<'a> Lockfile<'a> {
+    #[unconfined]
+    fn new(path: &'a str, base: &'a NpmGraph, inputs: &'a NpmInputs<'a>, shared: &'a Shared) -> Outcome<Lockfile<'a>> {
+        let folder = paths::parent(path);
+        if !is_npm_lock(path) {
+            return fail(format!("unsupported npm lockfile: {}", path));
+        }
+        if paths::name(path) == "package-lock.json" && files::link_entry(&paths::join(&[inputs.root, &folder, "npm-shrinkwrap.json"]))?.is_some() {
+            return fail(format!("{} is shadowed by npm-shrinkwrap.json; configure the shrinkwrap instead", path));
+        }
+        check_local(inputs.root, path)?;
+        let mut manifests = Ordered::new();
+        for (key, entry) in base.packages.entries() {
+            let is_link = entry.get("link").and_then(|link| link.as_bool()) == Some(true);
+            if key.is_empty() || !key.contains("node_modules/") && !is_link {
+                let manifest = paths::join(&[&folder, &manifest_path(key)]);
+                check_local(inputs.root, &manifest)?;
+                manifests.set(key, files::read_text(&paths::join(&[inputs.root, &manifest]))?);
+            }
+        }
+        let own = inputs.unit.moves.iter().flat_map(|own| own.declarations.iter().map(|declaration| (declaration, own.to.clone())).collect::<Vec<_>>());
+        let planned = own.filter(|(declaration, _)| declaration.lockfile == path).map(|(declaration, to)| (format!("{}:{}", declaration.workspace, declaration.declared_as), to)).collect();
+        let copies = base.copies();
+        let version_of = |path: &str| copies.iter().find(|copy| copy.path == path).map(|copy| copy.version.clone());
+        let declared = base.declared_edges().iter().filter_map(|edge| Some((format!("{}:{}", shown_workspace(&edge.from), edge.key), version_of(edge.to.as_ref()?)?))).collect();
+        Ok(Lockfile { path, base, text: files::read_text(&paths::join(&[inputs.root, path]))?, manifests, inputs, shared, planned, declared, folder })
+    }
+
+    fn root(&self) -> String {
+        paths::join(&[self.inputs.root, &self.folder])
+    }
+
+    #[unconfined]
+    fn compute(&self) -> Outcome<NpmResult> {
+        let is_major = self.inputs.unit.is_major();
+        let mut planned = self.planned_manifests()?;
+        let (mut notes, mut undecided, mut raises) = (Vec::new(), Vec::new(), Vec::new());
+        if !is_major {
+            // Before npm resolves anything, so that every pin sees the raised one.
+            let text = planned.get("").expect("every lockfile has its root").clone();
+            let raised = raise_overrides(&text, &paths::join(&[&self.folder, "package.json"]), self.base, &self.shared.window, self.inputs.floors, self.inputs.sources)?;
+            planned.set("", raised.text.clone());
+            (notes, undecided, raises) = (raised.notes.clone(), raised.undecided.clone(), raised.raises.clone());
+        }
+        let (graph, decisions) = self.resolve(&planned)?;
+        if is_major {
+            self.check_catalogs(&graph, &self.direct_targets(&graph)?)?;
+        }
+        check_landed(&graph, &raises, self.path)?;
+
+        let mut changed = Vec::new();
+        for (key, text) in planned.entries() {
+            let path = paths::join(&[&self.folder, &manifest_path(key)]);
+            if files::read_text(&paths::join(&[self.inputs.root, &path]))? != *text {
+                return fail(format!("npm rewrote {}; bump-it lands only the ranges it planned", path));
+            }
+            if self.manifests.get(key) != Some(text) {
+                changed.push((path, text.clone()));
+            }
+        }
+        let text = files::read_text(&paths::join(&[self.inputs.root, self.path]))?;
+        if text != self.text {
+            changed.push((self.path.to_string(), text));
+        }
+        notes.extend(decisions.iter().filter_map(|decision| self.note_of(decision)));
+        if graph.copies().iter().any(|copy| copy.name == NODE_TYPES) {
+            notes.push(node_type_problem(&self.shared.runtime));
+        }
+        Ok(NpmResult {
+            files: changed,
+            changes: changes_between(self.path, self.base, &graph),
+            rehoisted: rehoisted(self.base, &graph).iter().map(|name| package_in(self.path, name)).collect(),
+            notes,
+            undecided,
+        })
+    }
+
+    /// Runs npm until every copy is where it was decided. Gives that graph, with what was decided.
+    #[unconfined]
+    fn resolve(&self, planned: &Ordered<String>) -> Outcome<(NpmGraph, Vec<Decision>)> {
+        let is_major = self.inputs.unit.is_major();
+        let mut parsed = Manifests::new();
+        for (key, text) in planned.entries() {
+            parsed.insert(key.clone(), object_in(text, &manifest_path(key))?);
+        }
+        let overrides = RepositoryOverrides::read(&parsed.get("").map_or(Json::Null, |manifest| Json::Object(manifest.clone())));
+        // Every direct dependency is fixed from the start, so that npm can't take one to another version.
+        let direct = self.direct_targets(self.base)?;
+        // npm's exclusions are of names, so all the copies of one are held, also those that have waited. What comes within
+        // another package's archive goes with it.
+        let is_held = |copy: &Copy| !is_major && self.shared.window.locked.contains(&copy.name) && !copy.is_bundled && !direct.contains_key(&copy.path);
+        let mut retention = Retention::new(self.base.copies().into_iter().filter(is_held).collect());
+        let mut targets = retention.targets(self.base)?;
+        targets.extend(direct.iter().map(|(path, target)| (path.clone(), target.clone())));
+        let pins: Vec<Pin> = self.base.copies().into_iter().filter_map(|copy| targets.get(&copy.path).map(|target| Pin { target: target.clone(), copy: copy.clone() })).collect();
+        let pinned = retention.pin(self.base, &pins, &parsed, &overrides)?;
+        self.run_exact(planned, &pinned, !is_major)?;
+
+        for pass in 0..=MOST_PASSES {
+            let graph = self.current_graph()?;
+            retention.follow(&graph, &overrides, self.path, self.inputs.sources)?;
+            let direct = self.direct_targets(&graph)?;
+            // A major keeps what npm made of it, except for Node's types, which have to fit the Node that's used.
+            let copies: Vec<Copy> = graph.copies().into_iter().filter(|copy| !is_major || direct.contains_key(&copy.path) || copy.name == NODE_TYPES && !self.fits_node(copy)).collect();
+            let decisions = decide(&copies, &TargetInputs {
+                graph: &graph,
+                node_runtime: &self.shared.runtime,
+                base: self.base,
+                base_versions: &self.shared.base_versions,
+                overrides: &overrides,
+                direct: &direct,
+                retained: &retention.targets(&graph)?,
+            }, self.inputs.sources)?;
+            if decisions.iter().any(|decision| decision.version().is_none()) {
+                let reasons = decisions.iter().filter_map(|decision| match &decision.choice {
+                    Choice::Unresolved { why, .. } => Some(why.clone()),
+                    _ => None,
+                });
+                return fail(format!("a new copy in {} has no eligible target: {}", self.path, reasons.collect::<Vec<String>>().join("; ")));
+            }
+            let off: Vec<(&Copy, &str)> = decisions.iter().filter_map(|decision| decision.off_target().map(|target| (&decision.copy, target))).collect();
+            if off.is_empty() {
+                self.check_node_types(&graph)?;
+                return Ok((graph, decisions));
+            }
+            if pass == MOST_PASSES {
+                let copies: Vec<String> = off.iter().map(|(copy, target)| format!("{} at {} is {}, not {}", copy.name, copy.path, copy.version, target)).collect();
+                return fail(format!("npm didn't keep the targets in {} after {} passes: {}", self.path, MOST_PASSES, copies.join("; ")));
+            }
+            // All of them together, and not only those that are off, so that npm can't move another meanwhile.
+            let is_pinned = |decision: &&Decision| decision.off_target().is_some() || direct.contains_key(&decision.copy.path) || retention.holds(&decision.copy.path);
+            let pins: Vec<Pin> = decisions.iter().filter(is_pinned).filter_map(|decision| decision.version().map(|target| Pin { copy: decision.copy.clone(), target: target.to_string() })).collect();
+            let pinned = retention.pin(&graph, &pins, &parsed, &overrides)?;
+            retention.check(&graph, self.path, self.inputs.sources)?;
+            self.run_exact(planned, &pinned, false)?;
+        }
+        fail(format!("npm didn't settle {}", self.path))
+    }
+
+    #[unconfined]
+    fn current_graph(&self) -> Outcome<NpmGraph> {
+        NpmGraph::new(&Json::parse(&files::read_text(&paths::join(&[self.inputs.root, self.path]))?)?)
+    }
+
+    #[unconfined]
+    fn run_exact(&self, planned: &Ordered<String>, pinned: &Manifests, refreshes: bool) -> Outcome<()> {
+        let mut temporary = Ordered::new();
+        for (key, manifest) in pinned {
+            temporary.set(key, Json::Object(manifest.clone()));
+        }
+        resolve_exact(&self.root(), planned, &temporary, || -> Outcome<()> {
+            self.npm("install")?;
+            if refreshes { self.npm("update") } else { Ok(()) }
+        }, || -> Outcome<()> { self.npm("install") })
+    }
+
+    #[unconfined]
+    fn npm(&self, command: &str) -> Outcome<()> {
+        let mut arguments: Vec<String> = [command, "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"].map(|argument| argument.to_string()).to_vec();
+        arguments.push(format!("--min-release-age={}", self.shared.window.days));
+        arguments.extend(self.shared.window.excluded.iter().map(|excluded| format!("--min-release-age-exclude={}", excluded)));
+        let finished = run_npm(self.inputs, &self.folder, &arguments)?;
+        if finished.code == 0 {
+            return Ok(());
+        }
+        let errors = finished.errors_text();
+        let mut last: Vec<&str> = trim(&errors).split('\n').rev().take(3).collect();
+        last.reverse();
+        fail(format!("npm {} in {} failed (exit {}): {}", command, if self.folder == "." { "the root" } else { &self.folder }, finished.code, last.join(" / ")))
+    }
+
+    /// The manifests with the unit's ranges.
+    fn planned_manifests(&self) -> Outcome<Ordered<String>> {
+        let mut planned = self.manifests.clone();
+        for own in &self.inputs.unit.moves {
+            for declaration in own.declarations.iter().filter(|declaration| declaration.lockfile == self.path) {
+                let key = if declaration.workspace == "." { "" } else { declaration.workspace.as_str() };
+                let file = manifest_path(key);
+                let Some(text) = planned.get(key) else {
+                    return fail(format!("{} has no workspace {} declaring {}", self.path, declaration.workspace, declaration.declared_as));
+                };
+                let Some(spec) = moved_spec(&declaration.spec, &own.to) else {
+                    return fail(format!("{}'s range '{}' in {} can't be moved to {} mechanically", declaration.declared_as, declaration.spec, file, own.to));
+                };
+                if spec != declaration.spec {
+                    let text = with_spec(text, &declaration.declared_as, &declaration.spec, &spec, &file)?;
+                    planned.set(key, text);
+                }
+            }
+        }
+        Ok(planned)
+    }
+
+    /// Where the copy of each direct dependency has to be: where the unit takes it, or else where it was.
+    fn direct_targets(&self, graph: &NpmGraph) -> Outcome<Targets> {
+        let mut targets = Targets::new();
+        let mut seen = BTreeSet::new();
+        for edge in graph.declared_edges() {
+            let key = format!("{}:{}", shown_workspace(&edge.from), edge.key);
+            let target = self.planned.get(&key).or_else(|| self.declared.get(&key));
+            let Some(to) = &edge.to else {
+                if target.is_some() {
+                    return fail(format!("declared dependency {} disappeared from the npm graph", key));
+                }
+                continue;
+            };
+            seen.insert(key);
+            let Some(target) = target else {
+                continue;
+            };
+            if let Some(other) = targets.insert(to.clone(), target.clone()).filter(|other| other != target) {
+                return fail(format!("declarations sharing {} want {} and {}", to, other, target));
+            }
+        }
+        match self.planned.keys().find(|key| !seen.contains(*key)) {
+            Some(key) => fail(format!("planned declaration {} disappeared from the npm graph", key)),
+            None => Ok(targets),
+        }
+    }
+
+    fn fits_node(&self, copy: &Copy) -> bool {
+        let before = self.base.copies().into_iter().find(|other| other.path == copy.path && other.name == NODE_TYPES);
+        match before {
+            Some(before) if before.version == copy.version => true,
+            None if self.shared.runtime.major.is_none() => false,
+            before => !node_type_versions(before.as_ref().map_or(&copy.version, |before| &before.version), std::slice::from_ref(&copy.version), &self.shared.runtime).is_empty(),
+        }
+    }
+
+    /// Node's types that already didn't fit are for a person to correct, but none is added.
+    fn check_node_types(&self, graph: &NpmGraph) -> Outcome<()> {
+        match graph.copies().iter().find(|copy| copy.name == NODE_TYPES && !self.fits_node(copy)) {
+            Some(copy) => fail(format!("{}: {} at {} cannot land at {}: {}", self.path, NODE_TYPES, copy.path, copy.version, node_type_problem(&self.shared.runtime))),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the registry still lists each version that a major brings, since it leaves out deprecated ones. What comes
+    /// from elsewhere is for the gate's rule on sources.
+    #[unconfined]
+    fn check_catalogs(&self, graph: &NpmGraph, direct: &Targets) -> Outcome<()> {
+        for copy in graph.copies() {
+            let was_there = self.shared.base_versions.get(&copy.name).is_some_and(|versions| versions.contains(&copy.version));
+            let resolved = graph.packages.get(&copy.path).and_then(|entry| entry.get("resolved")).and_then(|resolved| resolved.as_text());
+            let is_from_npm = resolved.is_some_and(|resolved| resolved.starts_with(&format!("{}/", NPM_REGISTRY)));
+            if copy.is_bundled || was_there || !is_from_npm || direct.get(&copy.path) == Some(&copy.version) {
+                continue;
+            }
+            match self.inputs.sources.versions(&copy.name) {
+                Ok(Some(listed)) if listed.contains(&copy.version) => {}
+                Ok(Some(_)) => return fail(format!("{}: the major brings {}@{}, which is deprecated", self.path, copy.name, copy.version)),
+                Ok(None) | Err(_) => return fail(format!("{}: the major brings {}@{}, whose registry catalog can't be read to rule out deprecation", self.path, copy.name, copy.version)),
+            }
+        }
+        Ok(())
+    }
+
+    fn note_of(&self, decision: &Decision) -> Option<String> {
+        let place = format!("{}: {} at {}", self.path, decision.copy.name, decision.copy.path);
+        match &decision.choice {
+            Choice::Target(_) => None,
+            Choice::Pinned(version) => Some(format!("{} is pinned at {} by the repository override", place, version)),
+            Choice::Unresolved { version, why } => Some(format!("{} stays at {}: {}", place, version.as_ref().unwrap_or(&decision.copy.version), why)),
+        }
+    }
+}
+
+/// Every path whose copy differs.
+pub fn changes_between(lockfile: &str, base: &NpmGraph, head: &NpmGraph) -> Vec<CopyChange> {
+    let by_path = |graph: &NpmGraph| graph.copies().into_iter().map(|copy| (copy.path.clone(), copy)).collect::<BTreeMap<String, Copy>>();
+    let (before, after) = (by_path(base), by_path(head));
+    let all: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let changes = all.into_iter().filter_map(|path| {
+        let (was, is) = (before.get(path), after.get(path));
+        let name = is.or(was)?.name.clone();
+        let is_same = was.is_some_and(|was| is.is_some_and(|is| was.name == is.name && was.version == is.version));
+        let change = CopyChange { lockfile: lockfile.to_string(), path: path.clone(), name, from: was.map(|was| was.version.clone()), to: is.map(|is| is.version.clone()) };
+        if is_same { None } else { Some(change) }
+    });
+    changes.collect()
+}
+
+/// A plan read from a pull request with which packages only moved, worked out again from the lockfiles: what a body says
+/// about it is never believed. It has none if the lockfiles changed in another way than it records, or can't be read.
+pub fn with_rehoists(plan: BumpPlan, base: &dyn Tree, head: &dyn Tree) -> Outcome<BumpPlan> {
+    let mut lockfiles: Vec<String> = plan.npm_files.iter().map(|file| file.path.clone()).filter(|path| is_npm_lock(path)).collect();
+    lockfiles.sort();
+    let (mut changes, mut moved) = (Vec::new(), Vec::new());
+    for lockfile in &lockfiles {
+        let graph = |text: Option<String>| text.and_then(|text| Json::parse(&text).ok()).and_then(|lock| NpmGraph::new(&lock).ok());
+        let (Some(before), Some(after)) = (graph(base.read(lockfile)?), graph(head.read(lockfile)?)) else {
+            return Ok(plan);
+        };
+        changes.extend(changes_between(lockfile, &before, &after));
+        moved.extend(rehoisted(&before, &after).iter().map(|name| package_in(lockfile, name)));
+    }
+    if changes.len() != plan.change_count || !changes.starts_with(&plan.changes) {
+        return Ok(plan);
+    }
+    Ok(BumpPlan { rehoisted: moved, ..plan })
+}
+
+#[cfg(test)]
+mod tests {
+    use platform::files::TemporaryFolder;
+    use versions::npm as npm_versions;
+
+    use super::*;
+    use crate::fake::{done, npm_move, routine, texts, FakeMachine, Files};
+    use crate::npm_targets::tests::Registry;
+    use crate::override_raises::tests::floor;
+    use crate::units::DirectMove;
+
+    /// npm for a root that asks for `lib` and `top`, where `top` asks for `deep`. It installs what the manifest says exactly,
+    /// or else keeps what is locked if it fits, but when it updates. Then it takes what `wanted.txt` says: `name version`,
+    /// by lines.
+    fn npm(command: &Command) -> (i32, Vec<u8>) {
+        let folder = command.directory.clone().unwrap();
+        let read = |name: &str| done(files::read_text(&paths::join(&[&folder, name])));
+        if command.arguments == texts(&["--version"]) {
+            return (0, b"11.17.0\n".to_vec());
+        }
+        let _ = files::append(&paths::join(&[&folder, "ran.txt"]), format!("{}\n", command.arguments.join(" ")).as_bytes());
+        let manifest = Json::parse(&read("package.json")).unwrap();
+        let spec = |name: &str| {
+            let direct = manifest.dig(&["dependencies", name]);
+            let rule = manifest.get("overrides").and_then(|overrides| overrides.as_object()).and_then(|overrides| overrides.entries().iter().find(|(key, _)| *key == name || key.starts_with(&format!("{}@", name))).map(|(_, value)| value.clone()));
+            direct.cloned().or(rule).and_then(|spec| spec.as_text().map(|spec| spec.to_string()))
+        };
+        let lines = read("wanted.txt");
+        let locked = done(files::read_text_if_there(&paths::join(&[&folder, "package-lock.json"]))).and_then(|text| Json::parse(&text).ok()).unwrap_or(Json::Null);
+        let is_update = command.arguments.first().is_some_and(|argument| argument == "update");
+        let mut packages = vec![format!(r#""":{}"#, manifest.compact())];
+        for line in lines.split('\n').filter(|line| !line.is_empty()) {
+            let (name, wanted) = line.split_once(' ').unwrap();
+            let spec = spec(name).unwrap_or("^1.0.0".to_string());
+            let kept = locked.dig(&["packages", &format!("node_modules/{}", name), "version"]).and_then(|version| version.as_text()).filter(|version| !is_update && npm_versions::satisfies(version, &spec));
+            let version = if npm_versions::valid(&spec).is_some() { spec.clone() } else { kept.unwrap_or(wanted).to_string() };
+            let needs = if name == "top" { r#","dependencies":{"deep":"^1.0.0"}"# } else { "" };
+            packages.push(format!(r#""node_modules/{}":{{"version":"{}","resolved":"https://registry.npmjs.org/{}.tgz"{}}}"#, name, version, name, needs));
+        }
+        let lock = Json::parse(&format!(r#"{{"lockfileVersion":3,"packages":{{{}}}}}"#, packages.join(","))).unwrap();
+        done(files::write(&paths::join(&[&folder, "package-lock.json"]), format!("{}\n", lock.pretty("  ")).as_bytes()));
+        (0, Vec::new())
+    }
+
+    #[derive(Drop)]
+    struct Repository {
+        folder: TemporaryFolder,
+        machine: FakeMachine,
+        locks: Ordered<Json>,
+    }
+
+    impl Repository {
+        /// Everything is locked at 1.0.0, and npm would take what `wanted` says.
+        fn new(overrides: &str, wanted: &str) -> Repository {
+            let folder = done(TemporaryFolder::new("compute-"));
+            let manifest = Json::parse(&format!(r#"{{"name":"n","dependencies":{{"lib":"^1.0.0","top":"^1.0.0"}},"overrides":{}}}"#, overrides)).unwrap();
+            done(files::write(&folder.file("package.json"), format!("{}\n", manifest.pretty("  ")).as_bytes()));
+            done(files::write(&folder.file("wanted.txt"), b"lib 1.0.0\ntop 1.0.0\ndeep 1.0.0\n"));
+            npm(&Command::new("npm", &["install"]).within(folder.path()));
+            let mut locks = Ordered::new();
+            locks.set("package-lock.json", Json::parse(&done(files::read_text(&folder.file("package-lock.json")))).unwrap());
+            done(files::write(&folder.file("wanted.txt"), wanted.as_bytes()));
+            Repository { folder, machine: FakeMachine::new().with_program("npm", npm), locks }
+        }
+
+        fn compute(&self, moves: Vec<DirectMove>, is_major: bool, registry: &'static str) -> Outcome<NpmResult> {
+            let unit = Unit { package: if is_major { Some("npm|lib".to_string()) } else { None }, ..routine(moves) };
+            compute(&NpmInputs { unit: &unit, root: self.folder.path(), locks: &self.locks, machine: &self.machine, release_age_days: 7, excluded: &[], sources: &Registry(registry), floors: &[floor("deep", "package.json")] })
+        }
+    }
+
+    fn shown(result: &NpmResult) -> Vec<String> {
+        result.changes.iter().map(|change| format!("{} {}>{}", change.name, change.from.clone().unwrap_or_default(), change.to.clone().unwrap_or_default())).collect()
+    }
+
+    const REGISTRY: &str = "lib 1.0.0 1.1.0 1.2.0! 2.0.0\ntop 1.0.0 1.1.0\ndeep 1.0.0 1.1.0 1.2.0!";
+    const NEWEST: &str = "lib 1.2.0\ntop 1.1.0\ndeep 1.2.0\n";
+
+    #[test]
+    fn a_routine_moves_what_is_planned_and_refreshes_the_rest() {
+        let repository = Repository::new("{}", NEWEST);
+        let result = done(repository.compute(vec![npm_move("lib", "1.0.0", "1.1.0")], false, REGISTRY));
+        // `top` is direct, so without a move it stays.
+        assert_eq!(shown(&result), texts(&["deep 1.0.0>1.1.0", "lib 1.0.0>1.1.0"]));
+        assert_eq!(result.files.iter().map(|(path, _)| path.clone()).collect::<Vec<String>>(), texts(&["package.json", "package-lock.json"]));
+        assert!(result.files[0].1.contains("\"lib\": \"^1.1.0\"") && !result.files[0].1.contains("deep"));
+        assert!(result.notes.is_empty() && result.undecided.is_empty());
+        let ran = done(files::read_text(&repository.folder.file("ran.txt")));
+        assert!(ran.contains("update --package-lock-only --ignore-scripts --no-audit --no-fund --min-release-age=7\n"));
+    }
+
+    #[test]
+    fn nothing_to_move_changes_nothing() {
+        let result = done(Repository::new("{}", "lib 1.0.0\ntop 1.0.0\ndeep 1.0.0\n").compute(Vec::new(), false, "lib 1.0.0\ntop 1.0.0\ndeep 1.0.0"));
+        assert_eq!(result, NpmResult::default());
+    }
+
+    #[test]
+    fn a_locked_young_version_stays() {
+        let repository = Repository::new("{}", NEWEST);
+        let result = done(repository.compute(vec![npm_move("lib", "1.0.0", "1.1.0")], false, "lib 1.0.0 1.1.0\ntop 1.0.0\ndeep 1.0.0! 1.1.0! 1.2.0!"));
+        assert_eq!(shown(&result), texts(&["lib 1.0.0>1.1.0"]));
+        assert_eq!(result.notes, texts(&["deep: its locked 1.0.0 is younger than the window, so npm's own window skips it; bump-it's targets still require the age"]));
+        assert!(done(files::read_text(&repository.folder.file("ran.txt"))).contains("--min-release-age-exclude=deep\n"));
+    }
+
+    #[test]
+    fn a_routine_raises_a_floors_override() {
+        let result = done(Repository::new(r#"{"deep":"1.0.0"}"#, NEWEST).compute(Vec::new(), false, REGISTRY));
+        assert_eq!(shown(&result), texts(&["deep 1.0.0>1.1.0"]));
+        assert_eq!(result.notes, texts(&["package-lock.json: deep at node_modules/deep is pinned at 1.1.0 by the repository override", "package.json: override deep 1.0.0 → 1.1.0 (security floor 1.0.0 stays)"]));
+    }
+
+    #[test]
+    fn a_major_keeps_what_npm_makes_of_it() {
+        let major = || vec![npm_move("lib", "1.0.0", "2.0.0")];
+        let result = done(Repository::new("{}", "lib 2.0.0\ntop 1.1.0\ndeep 1.0.0\nnew 1.0.0\n").compute(major(), true, "lib 1.0.0 2.0.0\ntop 1.0.0\ndeep 1.0.0\nnew 1.0.0"));
+        assert_eq!(shown(&result), texts(&["lib 1.0.0>2.0.0", "new >1.0.0"]));
+        for (registry, problem) in [("lib 1.0.0 2.0.0\ntop 1.0.0\ndeep 1.0.0\nnew 1.1.0", "which is deprecated"), ("lib 1.0.0 2.0.0\ntop 1.0.0\ndeep 1.0.0", "whose registry catalog can't be read to rule out deprecation")] {
+            let failure = Repository::new("{}", "lib 2.0.0\ntop 1.1.0\ndeep 1.0.0\nnew 1.0.0\n").compute(major(), true, registry).unwrap_err();
+            assert_eq!(failure.message(), format!("package-lock.json: the major brings new@1.0.0, {}", problem));
+        }
+    }
+
+    #[test]
+    fn says_what_npm_did_wrong() {
+        let planned = || vec![npm_move("lib", "1.0.0", "1.1.0")];
+        let failure = Repository::new("{}", "top 1.0.0\ndeep 1.0.0\n").compute(planned(), false, REGISTRY).unwrap_err();
+        assert_eq!(failure.message(), "declared dependency .:lib disappeared from the npm graph");
+        let mut repository = Repository::new("{}", NEWEST);
+        repository.machine = FakeMachine::new().with_program("npm", |_| (1, Vec::new()));
+        assert_eq!(repository.compute(planned(), false, REGISTRY).unwrap_err().message(), "npm install in the root failed (exit 1): ");
+        done(files::write(&repository.folder.file("npm-shrinkwrap.json"), b"{}"));
+        assert_eq!(repository.compute(planned(), false, REGISTRY).unwrap_err().message(), "package-lock.json is shadowed by npm-shrinkwrap.json; configure the shrinkwrap instead");
+        let mut other = planned();
+        other[0].declarations[0].spec = "github:a/b".to_string();
+        assert!(Repository::new("{}", NEWEST).compute(other, false, REGISTRY).unwrap_err().message().ends_with("can't be moved to 1.1.0 mechanically"));
+    }
+
+    #[test]
+    fn a_read_plan_learns_what_only_moved() {
+        let packages = |rest: &str| format!(r#"{{"packages":{{"":{{"dependencies":{{"a":"1"}}}},"node_modules/a":{{"version":"1.0.0","dependencies":{{"x":"1"}}}},{}:{{"version":"1.0.0"}}}}}}"#, rest);
+        let (before, after) = (packages(r#""node_modules/x""#), packages(r#""node_modules/a/node_modules/x""#));
+        let (base, head) = (Files::of(&[("package-lock.json", &before)]), Files::of(&[("package-lock.json", &after)]));
+        let graph = |text: &str| done(NpmGraph::new(&Json::parse(text).unwrap()));
+        let npm = NpmResult { files: vec![("package-lock.json".to_string(), after.clone())], changes: changes_between("package-lock.json", &graph(&before), &graph(&after)), ..NpmResult::default() };
+        let plan = done(BumpPlan::new(&routine(Vec::new()), &npm, |_, _| -> Outcome<Option<String>> { Ok(None) }));
+        assert_eq!(done(with_rehoists(plan.clone(), &base, &head)).rehoisted, vec![package_in("package-lock.json", "x")]);
+        assert!(done(with_rehoists(BumpPlan { change_count: 3, ..plan.clone() }, &base, &head)).rehoisted.is_empty());
+        assert!(done(with_rehoists(plan, &base, &Files::of(&[]))).rehoisted.is_empty());
+    }
+}

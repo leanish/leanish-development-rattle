@@ -1,0 +1,88 @@
+//! What npm's own release-age window has to leave alone. A version that's already locked can be young, and npm would refuse
+//! it, so its package is excluded from the window. The versions that bump-it chooses still have to have waited.
+
+use std::collections::BTreeSet;
+
+use data::failure::Outcome;
+use platform::work::map_limited;
+
+use crate::npm_targets::{has_waited, TargetSources, Versions};
+
+const AT_ONCE: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct NpmWindow {
+    pub days: u64,
+    /// The packages, or patterns of them, that it doesn't apply to.
+    pub excluded: Vec<String>,
+    /// The names excluded for a locked version. npm could take them to a younger one, so their copies are held.
+    pub locked: BTreeSet<String>,
+    /// Those of `locked` that have a version whose publish time can't be read, and isn't only young.
+    pub unreadable: BTreeSet<String>,
+    pub notes: Vec<String>,
+    /// Why there are exclusions, for a failure.
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Age {
+    Waited,
+    Young,
+    Unreadable,
+}
+
+/// The window of `days` for lockfiles with these versions, where `excluded` is what the user configured.
+#[unconfined]
+pub fn window_for(versions: &Versions, days: u64, excluded: &[String], sources: &dyn TargetSources) -> Outcome<NpmWindow> {
+    let locked: Vec<(String, String)> = versions.iter().flat_map(|(name, versions)| versions.iter().map(|version| (name.clone(), version.clone())).collect::<Vec<(String, String)>>()).collect();
+    let ages = map_limited(&locked, AT_ONCE, |(name, version): &(String, String)| -> Outcome<Age> {
+        Ok(match sources.published(name, version) {
+            Ok(Some(published)) if has_waited(published, sources) => Age::Waited,
+            Ok(Some(_)) => Age::Young,
+            // npm can't refuse what is already locked only because this can't be read.
+            Ok(None) | Err(_) => Age::Unreadable,
+        })
+    })?;
+    let mut window = NpmWindow { days, excluded: excluded.to_vec(), locked: BTreeSet::new(), unreadable: BTreeSet::new(), notes: Vec::new(), reason: String::new() };
+    for ((name, version), age) in locked.iter().zip(ages.iter()) {
+        let why = match age {
+            Age::Waited => continue,
+            Age::Young => format!("its locked {} is younger than the window", version),
+            Age::Unreadable => format!("publish time for its locked {} could not be read", version),
+        };
+        window.notes.push(format!("{}: {}, so npm's own window skips it; bump-it's targets still require the age", name, why));
+        window.excluded.push(name.clone());
+        if !sources.is_trusted(name) {
+            window.locked.insert(name.clone());
+            if *age == Age::Unreadable {
+                window.unreadable.insert(name.clone());
+            }
+        }
+    }
+    let reasons = [(!excluded.is_empty(), "configured trusted-package exclusions"), (!window.notes.is_empty(), "young or unreadable locked versions")];
+    window.reason = reasons.iter().filter(|(applies, _)| *applies).map(|(_, reason)| *reason).collect::<Vec<&str>>().join(" and ");
+    window.excluded.sort();
+    window.excluded.dedup();
+    Ok(window)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, texts};
+    use crate::npm_targets::tests::Registry;
+
+    #[test]
+    fn leaves_what_is_locked_alone() {
+        let versions = Versions::from([("old", "1.0.0"), ("young", "1.0.0"), ("lost", "1.0.0"), ("trusted-lib", "1.0.0")].map(|(name, version)| (name.to_string(), texts(&[version]))));
+        let registry = Registry("old 1.0.0\nyoung 1.0.0!\nlost 1.0.0~\ntrusted-lib 1.0.0!");
+        let window = done(window_for(&versions, 7, &texts(&["@acme/*"]), &registry));
+        assert_eq!(window.excluded, texts(&["@acme/*", "lost", "trusted-lib", "young"]));
+        assert_eq!(window.locked, BTreeSet::from(["lost".to_string(), "young".to_string()]));
+        assert_eq!(window.unreadable, BTreeSet::from(["lost".to_string()]));
+        assert_eq!(window.notes[0], "lost: publish time for its locked 1.0.0 could not be read, so npm's own window skips it; bump-it's targets still require the age");
+        assert_eq!(window.reason, "configured trusted-package exclusions and young or unreadable locked versions");
+        let none = done(window_for(&Versions::from([("old".to_string(), texts(&["1.0.0"]))]), 7, &[], &registry));
+        assert_eq!((none.excluded.len(), none.reason.as_str()), (0, ""));
+    }
+}

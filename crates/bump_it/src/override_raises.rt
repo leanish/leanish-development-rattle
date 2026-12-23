@@ -1,0 +1,256 @@
+//! Raising an exact override that holds a security floor, within its line. The floor stays as it is: it's a minimum, and
+//! it's secure-it's.
+
+use data::failure::{fail, Outcome};
+use data::json::Json;
+use gate::floors::{Floor, Selector};
+use gate::package::PackageVersion;
+use tool_runtime::manifests::with_override;
+use tool_runtime::npm_graph::{Copy, NpmGraph};
+use tool_runtime::npm_overrides::split_key;
+use versions::npm;
+
+use crate::npm_targets::{from_the_newest, has_waited, newest_eligible, package, TargetSources, NODE_TYPES};
+use crate::npm_window::NpmWindow;
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct OverrideRaise {
+    pub key: String,
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct RaisedOverrides {
+    /// The manifest's.
+    pub text: String,
+    pub raises: Vec<OverrideRaise>,
+    /// Each raise, and each override that stays for a reason that nothing else tells.
+    pub notes: Vec<String>,
+    /// The notes of those that stay because something couldn't be read, so it isn't known whether they'd move.
+    pub undecided: Vec<String>,
+}
+
+/// Raises what it can of the lockfile's root manifest, at `path`.
+#[unconfined]
+pub fn raise_overrides(text: &str, path: &str, graph: &NpmGraph, window: &NpmWindow, floors: &[Floor], sources: &dyn TargetSources) -> Outcome<RaisedOverrides> {
+    let manifest = Json::parse(text)?;
+    let mut raised = RaisedOverrides { text: text.to_string(), raises: Vec::new(), notes: Vec::new(), undecided: Vec::new() };
+    let Some(overrides) = manifest.get("overrides").filter(|overrides| overrides.as_object().is_some()) else {
+        return Ok(raised);
+    };
+    for floor in floors {
+        let Some(key) = raisable_key(floor, path) else {
+            continue;
+        };
+        let Some(from) = overrides.get(key).and_then(|spec| spec.as_text()).filter(|spec| npm::valid(spec).as_deref() == Some(*spec)) else {
+            continue;
+        };
+        let stays = |why: &str| format!("{}: override {} stays at {}: {}", path, key, from, why);
+        let known = if selectors_naming(overrides, key) > 1 { Some("another override rule also names it") } else { keeping(key, from, graph) };
+        if let Some(why) = known {
+            raised.notes.push(stays(why));
+            continue;
+        }
+        if window.locked.contains(key) && !window.unreadable.contains(key) {
+            raised.notes.push(stays("a locked copy of it is younger than the window"));
+            continue;
+        }
+        let found = if window.unreadable.contains(key) {
+            Err("a locked copy of it has no readable publish time, so npm's window excludes it".to_string())
+        } else {
+            newest_in_line(key, from, sources)
+        };
+        let to = match found {
+            Ok(Some(to)) => to,
+            Ok(None) => continue,
+            Err(why) => {
+                raised.notes.push(stays(&why));
+                raised.undecided.push(stays(&why));
+                continue;
+            }
+        };
+        match with_override(&raised.text, key, from, &to, path) {
+            Ok(changed) => raised.text = changed,
+            // The rest of the routine doesn't need it.
+            Err(failure) => {
+                raised.notes.push(stays(failure.message()));
+                continue;
+            }
+        }
+        raised.notes.push(format!("{}: override {} {} → {} (security floor {} stays)", path, key, from, to, floor.version));
+        raised.raises.push(OverrideRaise { key: key.to_string(), from: from.to_string(), to });
+    }
+    Ok(raised)
+}
+
+/// The key at the top of `overrides` that a security floor of this manifest is, if it's only one and names no version.
+pub fn raisable_key<'f>(floor: &'f Floor, manifest: &str) -> Option<&'f str> {
+    let Selector::Overrides(paths) = &floor.selector else {
+        return None;
+    };
+    let [path] = paths.as_slice() else {
+        return None;
+    };
+    let [key] = path.as_slice() else {
+        return None;
+    };
+    let is_plain = *key == floor.package && split_key(key).1.is_none() && key != NODE_TYPES;
+    if is_plain && !floor.advisories.is_empty() && floor.declared_in == manifest { Some(key) } else { None }
+}
+
+/// How many keys name the package, at any depth and with or without a version.
+fn selectors_naming(rules: &Json, name: &str) -> usize {
+    let Some(rules) = rules.as_object() else {
+        return 0;
+    };
+    rules.entries().iter().fold(0usize, |count, (selector, rule)| {
+        let own = usize::from(selector != "." && split_key(selector).0 == name);
+        count.saturating_add(own).saturating_add(selectors_naming(rule, name))
+    })
+}
+
+/// Why it isn't sure that all the copies that the override rules would move together.
+fn keeping(key: &str, pin: &str, graph: &NpmGraph) -> Option<&'static str> {
+    if graph.declared_edges().iter().any(|edge| edge.key == key || edge.to.as_ref().is_some_and(|to| graph.name_at(to) == Some(key))) {
+        return Some("the root or a workspace declares it directly");
+    }
+    let copies = graph.copies();
+    let ruled: Vec<&Copy> = copies.iter().filter(|copy| copy.name == key || copy.installed_as == key).collect();
+    if ruled.is_empty() {
+        return Some("no locked copy is under it");
+    }
+    if ruled.iter().any(|copy| copy.is_bundled || copy.installed_as != copy.name) {
+        return Some("a copy under it is bundled or aliased");
+    }
+    if ruled.iter().any(|copy| copy.version != pin) {
+        return Some("its copies aren't all locked at that version");
+    }
+    None
+}
+
+/// The newest version above `from`, in its line, that the routine could take. The failure is what couldn't be read: that's
+/// never taken as a refusal, which would settle for an older version.
+#[unconfined]
+fn newest_in_line(name: &str, from: &str, sources: &dyn TargetSources) -> Result<Option<String>, String> {
+    let listed = match sources.versions(name) {
+        Ok(Some(listed)) => listed,
+        Ok(None) => return Err(format!("the registry doesn't list {}'s versions completely", name)),
+        Err(failure) => return Err(format!("the registry couldn't list {}'s versions: {}", name, failure.message())),
+    };
+    let line_of = |version: &str| sources.line(name, version).map_err(|failure| failure.message().to_string());
+    let line = line_of(from)?;
+    let mut newer = Vec::new();
+    for version in listed {
+        if npm::is_above(&version, from) && (npm::is_prerelease(from) || !npm::is_prerelease(&version)) && line_of(&version)? == line {
+            newer.push(version);
+        }
+    }
+    let mut candidates = Vec::new();
+    for version in from_the_newest(newer) {
+        let is_ready = sources.is_trusted(name) || match sources.published(name, &version) {
+            Ok(Some(published)) => has_waited(published, sources),
+            Ok(None) => return Err(format!("the registry has no publish time for {}@{}, so its age can't be judged", name, version)),
+            Err(failure) => return Err(format!("{}@{}'s publish time couldn't be read: {}", name, version, failure.message())),
+        };
+        if is_ready {
+            candidates.push(version);
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let base = [package(name, from)];
+    let weighed: Vec<PackageVersion> = candidates.iter().map(|version| package(name, version)).collect();
+    let snapshot = sources.snapshot(&base, &weighed).map_err(|failure| format!("the advisory lookup failed: {}", failure.message()))?;
+    newest_eligible(name, Some(from), &candidates, &base, &snapshot, sources).map_err(|failure| format!("{} couldn't be judged: {}", name, failure.message()))
+}
+
+/// Whether every copy of what was raised is where it was raised to, bundled ones too: an override that doesn't reach one
+/// would leave the floor's promise to chance.
+pub fn check_landed(graph: &NpmGraph, raises: &[OverrideRaise], lockfile: &str) -> Outcome<()> {
+    for raise in raises {
+        let copies: Vec<Copy> = graph.copies().into_iter().filter(|copy| copy.name == raise.key).collect();
+        let raised = format!("{}: the override {} was raised to {}, but", lockfile, raise.key, raise.to);
+        if copies.is_empty() {
+            return fail(format!("{} no copy of it is left", raised));
+        }
+        if let Some(off) = copies.iter().find(|copy| copy.version != raise.to) {
+            return fail(format!("{} {} at {} is {}", raised, raise.key, off.path, off.version));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::fake::{done, texts};
+    use crate::npm_targets::tests::{lock, Registry};
+
+    pub fn floor(package: &str, declared_in: &str) -> Floor {
+        Floor { package: package.to_string(), version: "1.0.0".to_string(), declared_in: declared_in.to_string(), selector: Selector::Overrides(vec![texts(&[package])]), advisories: texts(&["GHSA-1"]), reason: String::new(), added: String::new() }
+    }
+
+    fn window(young: &[&str], unreadable: &[&str]) -> NpmWindow {
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<BTreeSet<String>>();
+        NpmWindow { days: 7, excluded: Vec::new(), locked: names(&[young, unreadable].concat()), unreadable: names(unreadable), notes: Vec::new(), reason: String::new() }
+    }
+
+    fn raised(registry: &'static str, overrides: &str, window: &NpmWindow) -> RaisedOverrides {
+        let graph = done(NpmGraph::new(&lock(&[("lib", "^1.0.0", "1.0.0")])));
+        let text = format!("{{\n  \"overrides\": {}\n}}\n", overrides);
+        done(raise_overrides(&text, "package.json", &graph, window, &[floor("lib", "package.json")], &Registry(registry)))
+    }
+
+    #[test]
+    fn raises_within_the_line() {
+        let result = raised("lib 1.0.0 1.1.0 1.2.0# 1.3.0! 2.0.0", "{\n    \"lib\": \"1.0.0\"\n  }", &window(&[], &[]));
+        assert_eq!(result.raises, vec![OverrideRaise { key: "lib".to_string(), from: "1.0.0".to_string(), to: "1.1.0".to_string() }]);
+        assert!(result.text.contains("\"lib\": \"1.1.0\""));
+        assert_eq!(result.notes, texts(&["package.json: override lib 1.0.0 → 1.1.0 (security floor 1.0.0 stays)"]));
+        let graph = |version: &str| done(NpmGraph::new(&lock(&[("lib", "^1.0.0", version)])));
+        done(check_landed(&graph("1.1.0"), &result.raises, "l"));
+        assert_eq!(check_landed(&graph("1.0.0"), &result.raises, "l").unwrap_err().message(), "l: the override lib was raised to 1.1.0, but lib at node_modules/lib is 1.0.0");
+        assert_eq!(check_landed(&done(NpmGraph::new(&lock(&[]))), &result.raises, "l").unwrap_err().message(), "l: the override lib was raised to 1.1.0, but no copy of it is left");
+    }
+
+    #[test]
+    fn says_why_one_stays() {
+        let plain = r#"{"lib":"1.0.0"}"#;
+        for (registry, overrides, window, why, is_undecided) in [
+            ("lib 1.0.0 1.1.0", r#"{"lib":"1.0.0","x":{"lib@1":"1.0.0"}}"#, window(&[], &[]), "another override rule also names it", false),
+            ("lib 1.0.0 1.1.0", r#"{"lib":"1.0.1"}"#, window(&[], &[]), "its copies aren't all locked at that version", false),
+            ("lib 1.0.0 1.1.0", plain, window(&["lib"], &[]), "a locked copy of it is younger than the window", false),
+            ("lib 1.0.0 1.1.0", plain, window(&[], &["lib"]), "a locked copy of it has no readable publish time, so npm's window excludes it", true),
+            ("lib 1.0.0 1.1.0?", plain, window(&[], &[]), "the registry has no publish time for lib@1.1.0, so its age can't be judged", true),
+            ("lib 1.0.0 1.1.0~", plain, window(&[], &[]), "lib@1.1.0's publish time couldn't be read: unreadable", true),
+            ("lib=", plain, window(&[], &[]), "the registry doesn't list lib's versions completely", true),
+            ("lib 1.0.0 1.1.0\nno advisories", plain, window(&[], &[]), "the advisory lookup failed: down", true),
+        ] {
+            let result = raised(registry, overrides, &window);
+            let from = if overrides.contains("1.0.1") { "1.0.1" } else { "1.0.0" };
+            let note = vec![format!("package.json: override lib stays at {}: {}", from, why)];
+            assert_eq!(result.undecided, if is_undecided { note.clone() } else { Vec::new() });
+            assert_eq!(result.notes, note);
+            assert!(result.raises.is_empty());
+        }
+        assert!(raised("lib 1.0.0", plain, &window(&[], &[])).notes.is_empty());
+        assert!(raised("lib 1.0.0 1.1.0", r#"{"lib":"^1.0.0"}"#, &window(&[], &[])).notes.is_empty());
+    }
+
+    #[test]
+    fn only_a_plain_security_floor_can_move() {
+        let plain = floor("lib", "package.json");
+        assert_eq!(raisable_key(&plain, "package.json"), Some("lib"));
+        assert_eq!(raisable_key(&plain, "web/package.json"), None);
+        assert_eq!(raisable_key(&Floor { advisories: Vec::new(), ..plain.clone() }, "package.json"), None);
+        assert_eq!(raisable_key(&floor(NODE_TYPES, "package.json"), "package.json"), None);
+        for paths in [vec![texts(&["a", "lib"])], vec![texts(&["lib@1"])], vec![texts(&["lib"]), texts(&["b", "lib"])]] {
+            assert_eq!(raisable_key(&Floor { selector: Selector::Overrides(paths), ..plain.clone() }, "package.json"), None);
+        }
+        assert_eq!(raisable_key(&Floor { selector: Selector::Configurations(Vec::new()), ..plain.clone() }, "package.json"), None);
+    }
+}

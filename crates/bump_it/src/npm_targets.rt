@@ -1,0 +1,458 @@
+//! Which version each installed copy of a package goes to: the newest within what asks for it that has waited, adds no
+//! advisory and keeps its publisher. What can't be judged stays where it is, with the reason.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use data::failure::Outcome;
+use data::moment::Moment;
+use data::ordered::distinct;
+use gate::age::has_aged;
+use gate::changes::VersionCatalog;
+use gate::findings::Evidence;
+use gate::node_runtime::{node_type_versions, NodeRuntime};
+use gate::package::PackageVersion;
+use gate::planning::Planning;
+use gate::snapshot::{Scanner, Snapshot};
+use gate::young_fixes::{baseline_evidence, groups_of, reviewed_groups};
+use tool_runtime::npm_graph::{range_of, Copy, NpmGraph};
+use tool_runtime::npm_overrides::{is_exact, RepositoryOverrides};
+use versions::npm;
+use versions::scheme::Ecosystem;
+
+pub const NODE_TYPES: &str = "@types/node";
+
+/// What's asked of the registry and of the advisories.
+pub trait TargetSources: Sync {
+    /// Those that aren't deprecated; nothing when the registry can't list them all.
+    fn versions(&self, name: &str) -> Outcome<Option<Vec<String>>>;
+    /// Nothing when the registry doesn't say.
+    fn published(&self, name: &str, version: &str) -> Outcome<Option<Moment>>;
+    /// One snapshot of all of them.
+    fn snapshot(&self, versions: &[PackageVersion], candidates: &[PackageVersion]) -> Outcome<Snapshot>;
+    /// What the gate would say of the publisher.
+    fn identity_problems(&self, name: &str, from: &str, to: &str) -> Outcome<Vec<String>>;
+    fn is_trusted(&self, name: &str) -> bool;
+    /// The compatible line of a version.
+    fn line(&self, name: &str, version: &str) -> Outcome<String>;
+    fn release_age_days(&self) -> u64;
+    fn now(&self) -> Moment;
+}
+
+pub fn package(name: &str, version: &str) -> PackageVersion {
+    PackageVersion::new(Ecosystem::Npm, name, version)
+}
+
+impl TargetSources for Planning<'_> {
+    #[unconfined]
+    fn versions(&self, name: &str) -> Outcome<Option<Vec<String>>> {
+        VersionCatalog::versions(self, &package(name, "").package)
+    }
+
+    #[unconfined]
+    fn published(&self, name: &str, version: &str) -> Outcome<Option<Moment>> {
+        VersionCatalog::published(self, &package(name, version))
+    }
+
+    #[unconfined]
+    fn snapshot(&self, versions: &[PackageVersion], candidates: &[PackageVersion]) -> Outcome<Snapshot> {
+        self.scan(versions, candidates)
+    }
+
+    #[unconfined]
+    fn identity_problems(&self, name: &str, from: &str, to: &str) -> Outcome<Vec<String>> {
+        Planning::identity_problems(self, &package(name, from), to, None)
+    }
+
+    fn is_trusted(&self, name: &str) -> bool {
+        self.config().trusts(&package(name, "").package)
+    }
+
+    fn line(&self, name: &str, version: &str) -> Outcome<String> {
+        Planning::line(self, &package(name, "").package, version)
+    }
+
+    fn release_age_days(&self) -> u64 {
+        self.config().release_age_days
+    }
+
+    fn now(&self) -> Moment {
+        self.now
+    }
+}
+
+/// By name.
+pub type Versions = BTreeMap<String, Vec<String>>;
+/// The version of each copy, by its path.
+pub type Targets = BTreeMap<String, String>;
+
+#[derive(Clone, Copy)]
+pub struct TargetInputs<'a> {
+    pub graph: &'a NpmGraph,
+    pub node_runtime: &'a NodeRuntime,
+    /// The lockfile's, before.
+    pub base: &'a NpmGraph,
+    /// Those of every lockfile before the change, whose advisories don't count as added.
+    pub base_versions: &'a Versions,
+    pub overrides: &'a RepositoryOverrides,
+    /// Where the direct dependencies have to be.
+    pub direct: &'a Targets,
+    /// Where the copies have to be that npm would otherwise take to a young version.
+    pub retained: &'a Targets,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum Choice {
+    Target(String),
+    /// The repository's own override says it.
+    Pinned(String),
+    /// Without a version, it's a new copy that nothing can be chosen for.
+    Unresolved { version: Option<String>, why: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Decision {
+    pub copy: Copy,
+    pub choice: Choice,
+}
+
+impl Decision {
+    pub fn version(&self) -> Option<&str> {
+        match &self.choice {
+            Choice::Target(version) | Choice::Pinned(version) => Some(version),
+            Choice::Unresolved { version, .. } => version.as_deref(),
+        }
+    }
+
+    /// Where it has to go, when it isn't there.
+    pub fn off_target(&self) -> Option<&str> {
+        self.version().filter(|version| *version != self.copy.version)
+    }
+}
+
+/// A copy to be chosen for.
+#[derive(Drop)]
+struct Pending {
+    copy: Copy,
+    base_version: Option<String>,
+    /// From the newest.
+    candidates: Vec<String>,
+}
+
+fn unresolved(copy: &Copy, version: Option<String>, why: String) -> Decision {
+    Decision { copy: copy.clone(), choice: Choice::Unresolved { version, why } }
+}
+
+pub fn from_the_newest(mut versions: Vec<String>) -> Vec<String> {
+    versions.sort_by(|left, right| npm::compare(right, left).unwrap_or(Ordering::Equal));
+    versions
+}
+
+/// Decides for `copies`, but for bundled ones, which go with what they come in.
+#[unconfined]
+pub fn decide(copies: &[Copy], inputs: &TargetInputs, sources: &dyn TargetSources) -> Outcome<Vec<Decision>> {
+    let mut decisions = Vec::new();
+    let mut pending: Vec<Pending> = Vec::new();
+    for copy in copies.iter().filter(|copy| !copy.is_bundled) {
+        if let Some(planned) = inputs.direct.get(&copy.path).or_else(|| inputs.retained.get(&copy.path)) {
+            decisions.push(Decision { copy: copy.clone(), choice: Choice::Target(planned.clone()) });
+        } else if inputs.overrides.is_complex(&copy.installed_as) || inputs.overrides.is_complex(&copy.name) {
+            let why = format!("the repository's scoped overrides name {}; keeping its base version instead of claiming a choice", copy.name);
+            decisions.push(unresolved(copy, base_version(copy, inputs, None), why));
+        } else {
+            match candidates_of(copy, inputs, sources) {
+                Ok(found) => pending.push(found),
+                Err(decision) => decisions.push(decision),
+            }
+        }
+    }
+    if pending.is_empty() {
+        return Ok(decisions);
+    }
+    let base_of = |name: &str| inputs.base_versions.get(name).map(|versions| versions.iter().map(|version| package(name, version)).collect()).unwrap_or_default();
+    let names = distinct(pending.iter().map(|one| one.copy.name.clone()).collect());
+    let baseline: Vec<PackageVersion> = names.iter().flat_map(|name| -> Vec<PackageVersion> { base_of(name) }).collect();
+    let weighed: Vec<PackageVersion> = pending.iter().flat_map(|one| one.candidates.iter().map(|version| package(&one.copy.name, version)).collect::<Vec<PackageVersion>>()).collect();
+    let snapshot = sources.snapshot(&baseline, &weighed);
+    for one in pending {
+        decisions.push(match &snapshot {
+            Err(failure) => unresolved(&one.copy, one.base_version.clone(), format!("advisory lookup failed: {}", failure.message())),
+            Ok(snapshot) => {
+                let base: Vec<PackageVersion> = base_of(&one.copy.name);
+                match newest_eligible(&one.copy.name, one.base_version.as_deref(), &one.candidates, &base, snapshot, sources) {
+                    Ok(target) => settled(&one, target, inputs.overrides),
+                    Err(failure) => unresolved(&one.copy, one.base_version.clone(), format!("candidate lookup failed: {}", failure.message())),
+                }
+            }
+        });
+    }
+    Ok(decisions)
+}
+
+fn settled(one: &Pending, target: Option<String>, overrides: &RepositoryOverrides) -> Decision {
+    let copy = &one.copy;
+    let Some(target) = target.or_else(|| one.base_version.clone()) else {
+        return unresolved(copy, None, format!("no version of {} within its ranges is eligible, and it's new here", copy.name));
+    };
+    let choice = if is_exact(override_of(copy, overrides)) { Choice::Pinned(target) } else { Choice::Target(target) };
+    Decision { copy: copy.clone(), choice }
+}
+
+/// The range that a plain override gives the copy.
+pub fn override_of<'o>(copy: &Copy, overrides: &'o RepositoryOverrides) -> Option<&'o str> {
+    overrides.range_for(&copy.installed_as).or_else(|| overrides.range_for(&copy.name))
+}
+
+/// What the copy has to satisfy: its override, or else each of its dependents.
+pub fn specs_of(copy: &Copy, graph: &NpmGraph, overrides: &RepositoryOverrides) -> Vec<String> {
+    match override_of(copy, overrides) {
+        Some(range) => vec![range.to_string()],
+        None => graph.edges_to(&copy.path).iter().map(|edge| edge.spec.clone()).collect(),
+    }
+}
+
+#[unconfined]
+fn candidates_of(copy: &Copy, inputs: &TargetInputs, sources: &dyn TargetSources) -> Result<Pending, Decision> {
+    let specs = specs_of(copy, inputs.graph, inputs.overrides);
+    let mut ranges = Vec::new();
+    for spec in &specs {
+        match range_of(spec) {
+            Some(range) => ranges.push(range),
+            None => {
+                let why = format!("a dependent of {} at {} asks for '{}', not a version range", copy.name, copy.path, spec);
+                return Err(unresolved(copy, base_version(copy, inputs, None), why));
+            }
+        }
+    }
+    let base_version_found = base_version(copy, inputs, Some(&ranges));
+    let left_out = |why: String| Err(unresolved(copy, base_version_found.clone(), why));
+    let mut listed = match sources.versions(&copy.name) {
+        Ok(Some(listed)) => listed,
+        Ok(None) => return left_out(format!("the registry doesn't list {}'s versions completely", copy.name)),
+        Err(failure) => return left_out(format!("the registry couldn't list {}'s versions: {}", copy.name, failure.message())),
+    };
+    if copy.name == NODE_TYPES {
+        let previous = base_version_found.clone().or_else(|| base_version(copy, inputs, None));
+        listed = match previous {
+            None if inputs.node_runtime.major.is_none() => Vec::new(),
+            previous => node_type_versions(&previous.unwrap_or_else(|| copy.version.clone()), &listed, inputs.node_runtime),
+        };
+    }
+    let takes_prereleases = npm::is_prerelease(&copy.version);
+    let is_candidate = |version: &String| {
+        npm::valid(version).is_some()
+            && (takes_prereleases || !npm::is_prerelease(version))
+            && ranges.iter().all(|range| npm::satisfies(version, range))
+            && base_version_found.as_ref().is_none_or(|base| npm::is_at_least(version, base))
+    };
+    let in_range = from_the_newest(listed.into_iter().filter(is_candidate).collect());
+    if sources.is_trusted(&copy.name) {
+        return Ok(Pending { copy: copy.clone(), base_version: base_version_found, candidates: in_range });
+    }
+    let mut candidates = Vec::new();
+    for version in in_range {
+        match sources.published(&copy.name, &version) {
+            Err(failure) => return left_out(format!("publish-time lookup failed: {}", failure.message())),
+            Ok(None) => return left_out(format!("the registry has no publish time for {}@{}, so its age can't be judged", copy.name, version)),
+            Ok(Some(published)) => {
+                if has_waited(published, sources) {
+                    candidates.push(version);
+                }
+            }
+        }
+    }
+    Ok(Pending { copy: copy.clone(), base_version: base_version_found, candidates })
+}
+
+pub fn has_waited(published: Moment, sources: &dyn TargetSources) -> bool {
+    has_aged(published, sources.release_age_days(), sources.now())
+}
+
+/// The version that the copy had: that of the same path if it's the same package and fits, or else the highest one of the
+/// package that fits. Nothing when it's new. Without `ranges`, any fits.
+fn base_version(copy: &Copy, inputs: &TargetInputs, ranges: Option<&[String]>) -> Option<String> {
+    let fits = |version: &str| ranges.is_none_or(|ranges| ranges.iter().all(|range| npm::satisfies(version, range)));
+    let copies: Vec<Copy> = inputs.base.copies().into_iter().filter(|other| other.name == copy.name && fits(&other.version)).collect();
+    match copies.iter().find(|other| other.path == copy.path) {
+        Some(same) => Some(same.version.clone()),
+        None => from_the_newest(copies.iter().map(|other| other.version.clone()).collect()).into_iter().next(),
+    }
+}
+
+/// The first of `candidates` that can replace `from`: not malware, with no group of advisories that none of `base` has, and
+/// with the same publisher.
+#[unconfined]
+pub fn newest_eligible(name: &str, from: Option<&str>, candidates: &[String], base: &[PackageVersion], snapshot: &Snapshot, sources: &dyn TargetSources) -> Outcome<Option<String>> {
+    let inherited = baseline_evidence(snapshot, base)?;
+    for version in candidates {
+        if is_eligible(name, version, from, &inherited, snapshot, sources)? {
+            return Ok(Some(version.clone()));
+        }
+    }
+    Ok(None)
+}
+
+#[unconfined]
+fn is_eligible(name: &str, version: &str, from: Option<&str>, inherited: &Evidence, snapshot: &Snapshot, sources: &dyn TargetSources) -> Outcome<bool> {
+    let candidate = package(name, version);
+    if snapshot.advisories(&candidate)?.iter().any(|advisory| advisory.is_malicious) {
+        return Ok(false);
+    }
+    let reviewed = reviewed_groups(snapshot, &candidate)?;
+    if groups_of(snapshot, &candidate)?.iter().any(|group| !inherited.passes_on(group, reviewed.contains(group))) {
+        return Ok(false);
+    }
+    match from {
+        Some(from) if from != version => Ok(sources.identity_problems(name, from, version)?.is_empty()),
+        _ => Ok(true),
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use data::failure::fail;
+    use data::json::Json;
+    use gate::snapshot::{Advisory, Gathered, Source};
+
+    use super::*;
+    use crate::fake::{done, texts};
+
+    /// A registry written as `lib 1.0.0 1.1.0! 1.2.0?`, by lines. `!` is young, `?` has no publish time, `~` can't be read,
+    /// `#` has an advisory, `*` has malware, and `&` has another publisher. A name with `=` can't be listed whole.
+    #[derive(Drop)]
+    pub struct Registry(pub &'static str);
+
+    impl Registry {
+        fn marked(&self, name: &str) -> Option<Vec<(String, Option<char>)>> {
+            let line = self.0.split('\n').map(|line| line.trim()).find(|line| line.split(' ').next() == Some(name))?;
+            Some(line.split(' ').skip(1).map(|word| match word.chars().last() {
+                Some(mark) if !mark.is_ascii_alphanumeric() => (word[..word.len() - 1].to_string(), Some(mark)),
+                _ => (word.to_string(), None),
+            }).collect())
+        }
+
+        fn mark(&self, name: &str, version: &str) -> Option<char> {
+            self.marked(name)?.iter().find(|(other, _)| other == version)?.1
+        }
+    }
+
+    impl TargetSources for Registry {
+        fn versions(&self, name: &str) -> Outcome<Option<Vec<String>>> {
+            match self.marked(name) {
+                Some(marked) => Ok(Some(marked.iter().map(|(version, _)| version.clone()).collect())),
+                None if self.0.contains(&format!("{}=", name)) => Ok(None),
+                None => fail(format!("no {}", name)),
+            }
+        }
+
+        fn published(&self, name: &str, version: &str) -> Outcome<Option<Moment>> {
+            Ok(match self.mark(name, version) {
+                Some('?') => None,
+                Some('~') => return fail("unreadable".to_string()),
+                Some('!') => Moment::read("2026-01-30T00:00:00Z"),
+                _ => Moment::read("2025-01-01T00:00:00Z"),
+            })
+        }
+
+        fn snapshot(&self, versions: &[PackageVersion], candidates: &[PackageVersion]) -> Outcome<Snapshot> {
+            if self.0.contains("no advisories") {
+                return fail("down".to_string());
+            }
+            let advisories = |version: &PackageVersion| {
+                let mark = self.mark(version.name(), &version.version);
+                let of = |id: &str| vec![Advisory { id: id.to_string(), ids: texts(&[id]), source: Source::Osv, is_review_unchecked: false, is_malicious: mark == Some('*'), summary: None, severity: None }];
+                match mark {
+                    Some('#') => of("GHSA-1"),
+                    Some('*') => of("MAL-1"),
+                    _ => Vec::new(),
+                }
+            };
+            let affecting = versions.iter().chain(candidates.iter()).map(|version| (version.key(), advisories(version))).collect();
+            Ok(Snapshot::new(Gathered { affecting, aliases: BTreeMap::new(), gaps: Vec::new(), notes: Vec::new() }))
+        }
+
+        fn identity_problems(&self, name: &str, _from: &str, to: &str) -> Outcome<Vec<String>> {
+            Ok(if self.mark(name, to) == Some('&') { texts(&["another publisher"]) } else { Vec::new() })
+        }
+
+        fn is_trusted(&self, name: &str) -> bool {
+            name.starts_with("trusted")
+        }
+
+        fn line(&self, _name: &str, version: &str) -> Outcome<String> {
+            Ok(version.split('.').next().unwrap().to_string())
+        }
+
+        fn release_age_days(&self) -> u64 {
+            7
+        }
+
+        fn now(&self) -> Moment {
+            Moment::read("2026-01-31T00:00:00Z").unwrap()
+        }
+    }
+
+    /// A lockfile whose root asks for `name range`, installed at a version each.
+    pub fn lock(installed: &[(&str, &str, &str)]) -> Json {
+        let list = |items: Vec<String>| items.join(",");
+        let specs = list(installed.iter().map(|(name, range, _)| format!(r#""{}":"{}""#, name, range)).collect());
+        let packages: Vec<String> = installed.iter().map(|(name, _, version)| format!(r#","node_modules/{}":{{"version":"{}","resolved":"https://registry.npmjs.org/{}.tgz"}}"#, name, version, name)).collect();
+        Json::parse(&format!(r#"{{"lockfileVersion":3,"packages":{{"":{{}},"node_modules/top":{{"version":"1.0.0","dependencies":{{{}}}}}{}}}}}"#, specs, packages.concat())).unwrap()
+    }
+
+    /// `name@version: why`, or `name=version` if the override pins it, or only `name@version`.
+    fn decided(registry: &'static str, base: &[(&str, &str, &str)], overrides: &str) -> Vec<String> {
+        let graph = done(NpmGraph::new(&lock(base)));
+        let copies: Vec<Copy> = graph.copies().into_iter().filter(|copy| copy.name != "top").collect();
+        let base_versions: Versions = copies.iter().map(|copy| (copy.name.clone(), vec![copy.version.clone()])).collect();
+        let overrides = RepositoryOverrides::read(&Json::parse(&format!(r#"{{"overrides":{}}}"#, overrides)).unwrap());
+        let inputs = TargetInputs { graph: &graph, node_runtime: &NodeRuntime { major: None, sources: Vec::new() }, base: &graph, base_versions: &base_versions, overrides: &overrides, direct: &BTreeMap::new(), retained: &BTreeMap::new() };
+        done(decide(&copies, &inputs, &Registry(registry))).iter().map(|decision| match &decision.choice {
+            Choice::Target(version) => format!("{}@{}", decision.copy.name, version),
+            Choice::Pinned(version) => format!("{}={}", decision.copy.name, version),
+            Choice::Unresolved { version, why } => format!("{}@{}: {}", decision.copy.name, version.clone().unwrap_or("-".to_string()), why),
+        }).collect()
+    }
+
+    #[test]
+    fn takes_the_newest_that_it_can() {
+        for (registry, expected) in [
+            ("lib 1.0.0 1.1.0 1.2.0 2.0.0", "lib@1.2.0"),
+            ("lib 1.0.0 1.1.0 1.2.0! 1.3.0-rc.1", "lib@1.1.0"),
+            ("lib 1.0.0 1.1.0 1.2.0# 1.3.0* 1.4.0&", "lib@1.1.0"),
+            ("lib 1.0.0# 1.1.0 1.2.0#", "lib@1.2.0"),
+            ("lib 1.0.0! 0.9.0", "lib@1.0.0"),
+            ("lib 1.0.0 1.1.0?", "lib@1.0.0: the registry has no publish time for lib@1.1.0, so its age can't be judged"),
+            ("lib 1.0.0 1.1.0~", "lib@1.0.0: publish-time lookup failed: unreadable"),
+            ("lib=", "lib@1.0.0: the registry doesn't list lib's versions completely"),
+            ("", "lib@1.0.0: the registry couldn't list lib's versions: no lib"),
+            ("lib 1.0.0 1.1.0\nno advisories", "lib@1.0.0: advisory lookup failed: down"),
+        ] {
+            assert_eq!(decided(registry, &[("lib", "^1.0.0", "1.0.0")], "{}"), texts(&[expected]));
+        }
+        assert_eq!(decided("trusted-lib 1.0.0 1.1.0!", &[("trusted-lib", "^1.0.0", "1.0.0")], "{}"), texts(&["trusted-lib@1.1.0"]));
+        assert_eq!(decided("lib 1.0.0-rc.1 1.0.0-rc.2", &[("lib", "^1.0.0-rc.1", "1.0.0-rc.1")], "{}"), texts(&["lib@1.0.0-rc.2"]));
+        assert_eq!(decided("lib 1.0.0", &[("lib", "github:a/b", "1.0.0")], "{}"), texts(&["lib@1.0.0: a dependent of lib at node_modules/lib asks for 'github:a/b', not a version range"]));
+    }
+
+    #[test]
+    fn overrides_rule() {
+        let at = |overrides: &str| decided("lib 1.0.0 1.1.0 1.2.0", &[("lib", "^1.0.0", "1.0.0")], overrides);
+        assert_eq!(at(r#"{"lib":"~1.1.0"}"#), texts(&["lib@1.1.0"]));
+        assert_eq!(at(r#"{"lib":"1.0.0"}"#), texts(&["lib=1.0.0"]));
+        assert_eq!(at(r#"{"lib@1":"1.0.0"}"#), texts(&["lib@1.0.0: the repository's scoped overrides name lib; keeping its base version instead of claiming a choice"]));
+    }
+
+    #[test]
+    fn a_new_copy_may_have_nowhere_to_go() {
+        let empty = done(NpmGraph::new(&lock(&[])));
+        let graph = done(NpmGraph::new(&lock(&[("lib", "^1.0.0", "1.0.0"), ("@types/node", "*", "22.0.0"), ("fixed", "1", "1.0.0")])));
+        let (none, direct) = (BTreeMap::new(), Targets::from([("node_modules/fixed".to_string(), "1.5.0".to_string())]));
+        let overrides = RepositoryOverrides::read(&Json::Null);
+        let inputs = TargetInputs { graph: &graph, node_runtime: &NodeRuntime { major: None, sources: Vec::new() }, base: &empty, base_versions: &BTreeMap::new(), overrides: &overrides, direct: &direct, retained: &none };
+        let copies: Vec<Copy> = graph.copies().into_iter().filter(|copy| copy.name != "top").collect();
+        let decisions = done(decide(&copies, &inputs, &Registry("lib 1.0.0!\n@types/node 22.0.0")));
+        assert_eq!(decisions.iter().map(|decision| format!("{}@{}", decision.copy.name, decision.version().unwrap_or("-"))).collect::<Vec<String>>(), texts(&["fixed@1.5.0", "lib@-", "@types/node@-"]));
+        assert_eq!(decisions[0].off_target(), Some("1.5.0"));
+    }
+}

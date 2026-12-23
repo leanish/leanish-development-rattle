@@ -59,6 +59,8 @@ pub struct NpmResult {
     pub notes: Vec<String>,
     /// The packages, as `package_in` names them, whose copies only moved.
     pub rehoisted: Vec<String>,
+    /// The overrides that stay because something couldn't be read, so it isn't known whether they'd move.
+    pub undecided: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Drop)]
@@ -437,7 +439,7 @@ mod tests {
             files: vec![("package.json".to_string(), r#"{"name":"n","dependencies":{"a":"1"}}"#.to_string()), ("package-lock.json".to_string(), "{}".to_string())],
             changes: vec![change("node_modules/x", Some("1"), Some("2")), change("node_modules/y/node_modules/x", None, Some("1"))],
             notes: texts(&["a note"]),
-            rehoisted: Vec::new(),
+            ..NpmResult::default()
         };
         let mut plan = done(BumpPlan::new(&routine(vec![npm_move("a", "1.0.0", "1.1.0"), action(), wrapper()]), &npm, |_, _| -> Outcome<Option<String>> { Ok(Some("c".repeat(40))) }));
         plan.wrapper_files = Some(WRAPPER_FILES.iter().map(|path| WrapperFile::of(&OverlayFile { path: path.to_string(), bytes: b"x".to_vec(), is_executable: *path == "gradlew" })).collect());
