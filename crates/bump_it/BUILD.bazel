@@ -20,6 +20,7 @@ tested_library(
         "change_rows-tests",
         "constraints-tests",
         "deferred-tests",
+        "editing-tests",
         "fake",
         "flow-tests",
         "gradle_advisories-tests",

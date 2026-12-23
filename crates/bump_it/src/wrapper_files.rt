@@ -135,35 +135,12 @@ fn fingerprint(root: &str, path: &str) -> Outcome<Option<String>> {
 
 #[cfg(test)]
 mod tests {
-    use data::moment::Moment;
     use platform::files::TemporaryFolder;
-    use platform::http::{Request, Response, Unanswered};
-    use platform::process::{self, Environment, Finished};
-    use std::time::Duration;
+    use platform::process::Environment;
 
     use super::*;
-    use crate::fake::{done, npm_move, texts};
+    use crate::fake::{done, npm_move, texts, Here};
     use crate::units::WrapperTarget;
-
-    /// This machine, with a `codex` that only runs what it's given.
-    #[derive(Drop)]
-    struct Here(Environment);
-
-    impl Machine for Here {
-        fn environment(&self) -> &Environment {
-            &self.0
-        }
-        fn run(&self, command: &Command) -> Outcome<Finished> {
-            process::run(command)
-        }
-        fn request(&self, _request: &Request) -> Result<Response, Unanswered> {
-            panic!()
-        }
-        fn now(&self) -> Moment {
-            panic!()
-        }
-        fn pause(&self, _duration: Duration) {}
-    }
 
     const CODEX: &str = "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n";
     /// It writes its arguments and how many times it ran, and then does what `extra` says.

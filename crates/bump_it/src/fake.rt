@@ -9,7 +9,7 @@ use gate::bump_candidates::NpmDeclaration;
 use gate::tree::Tree;
 use platform::http::{Request, Response, Unanswered};
 use platform::machine::Machine;
-use platform::process::{Command, Environment, Finished};
+use platform::process::{self, Command, Environment, Finished};
 use versions::scheme::Ecosystem;
 
 use crate::units::{DirectMove, Source, Unit};
@@ -144,5 +144,25 @@ impl Machine for FakeMachine {
         Moment::read("2026-01-31T00:00:00Z").unwrap()
     }
 
+    fn pause(&self, _duration: Duration) {}
+}
+
+/// This machine, whose programs do run.
+#[derive(Drop)]
+pub struct Here(pub Environment);
+
+impl Machine for Here {
+    fn environment(&self) -> &Environment {
+        &self.0
+    }
+    fn run(&self, command: &Command) -> Outcome<Finished> {
+        process::run(command)
+    }
+    fn request(&self, _request: &Request) -> Result<Response, Unanswered> {
+        panic!()
+    }
+    fn now(&self) -> Moment {
+        panic!()
+    }
     fn pause(&self, _duration: Duration) {}
 }

@@ -225,3 +225,193 @@ fn is_only_the_gate(plan: &BumpPlan, base: &dyn Tree) -> Outcome<bool> {
     let own: Vec<_> = uses.iter().filter(|action| action.repository == GATE_REPOSITORY).collect();
     Ok(!own.is_empty() && own.iter().all(|action| action.path.as_deref() == Some(GATE_WORKFLOW)))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use agent::github::{ChecksFrom, GitHubApi};
+    use agent::isolation::IsolationPolicy;
+    use agent::skill::Skill;
+    use agent::workspace::WorkingCopy;
+    use data::moment::Moment;
+    use data::ordered::Ordered;
+    use gate::bump_candidates::BumpCandidates;
+    use gate::tree::Commit;
+    use platform::files::TemporaryFolder;
+    use platform::process::Environment;
+    use tool_runtime::command::{Asked, Handlers};
+    use tool_runtime::config::ToolConfig;
+    use tool_runtime::inventories::OverlayFile;
+    use tool_runtime::own_pr::Tool;
+    use versions::scheme::Ecosystem;
+
+    use super::*;
+    use crate::fake::{done, npm_move, routine, texts, Here};
+    use crate::plan::NpmResult;
+    use crate::tool::BumpIt;
+    use crate::units::{DirectMove, Source, Unit};
+    use crate::world::World;
+
+    const WORKFLOW: &str = ".github/workflows/ci.yml";
+
+    /// It answers what it's told, once the input is as the skill says.
+    #[derive(Drop)]
+    struct Agent {
+        answer: Mutex<String>,
+        inputs: Mutex<Vec<Json>>,
+        restored: Mutex<Vec<FileState>>,
+    }
+
+    impl Asked for Agent {
+        fn ask(&self, input: &Json, restored: &[FileState]) -> Outcome<Json> {
+            let skill = Skill::read("bump-it", BumpIt.skill())?;
+            let problems = skill.input_problems(input);
+            if !problems.is_empty() {
+                return fail(format!("the input has {} problems", problems.len()));
+            }
+            self.inputs.lock().push(input.clone());
+            self.restored.lock().extend(restored.iter().cloned());
+            Json::parse(&self.answer.lock())
+        }
+    }
+
+    const APPLIED: &str = r#"{"outcome":"applied","summary":"s","publication":{"title":"t","body":"why","commitMessage":"c"}}"#;
+
+    fn action(name: &str) -> DirectMove {
+        DirectMove { source: Source::Packages(Ecosystem::Actions), locations: texts(&[WORKFLOW]), declarations: Vec::new(), ..npm_move(name, "v1.0.0", "v2.0.0") }
+    }
+
+    fn gradle() -> DirectMove {
+        DirectMove { source: Source::Packages(Ecosystem::Maven), locations: texts(&[":a"]), declarations: Vec::new(), ..npm_move("g:a", "1.0.0", "1.1.0") }
+    }
+
+    fn computed(is_major: bool, moves: Vec<DirectMove>, files: &[(&str, &str)]) -> Computed {
+        let npm = NpmResult { files: files.iter().map(|(path, text)| (path.to_string(), text.to_string())).collect(), ..NpmResult::default() };
+        let unit = Unit { package: if is_major { Some("x|y".to_string()) } else { None }, ..routine(moves) };
+        let plan = done(BumpPlan::new(&unit, &npm, |_, _| -> Outcome<Option<String>> { Ok(Some("d".repeat(40))) }));
+        let mut npm_files = Ordered::new();
+        npm.files.iter().for_each(|(path, text)| npm_files.set(path, text.clone()));
+        Computed { plan, npm_files, ..crate::world::computed_of(&routine(Vec::new())) }
+    }
+
+    /// Calls `act` with an editor of a repository whose workflow uses `uses`, the agent, and the base.
+    fn editing<F: FnOnce(&Editor, &Agent, &dyn Tree)>(uses: &str, act: F) {
+        let folder = done(TemporaryFolder::new("editing-"));
+        done(files::make_folders(&folder.file("work/.github/workflows")));
+        let workflow = format!("jobs:\n  a:\n    steps:\n      - uses: {}@{} # v1.0.0\n", uses, "a".repeat(40));
+        for (path, text) in [(WORKFLOW, workflow.as_str()), ("package.json", r#"{"scripts":{"a":"b"},"dependencies":{"lib":"^1.0.0"}}"#), ("gradlew", "old")] {
+            done(files::write(&folder.file(&format!("work/{}", path)), text.as_bytes()));
+        }
+        let machine = Here(Environment::from([("PATH".to_string(), "/usr/bin:/bin".to_string()), ("HOME".to_string(), folder.file("home"))]));
+        let copy = WorkingCopy { url: String::new(), path: folder.file("work"), branch: "main".to_string(), head: String::new(), metadata: folder.file("meta") };
+        let git = GitCopy { machine: &machine, copy: &copy };
+        for arguments in [vec!["init", "--quiet"], vec!["add", "-A"], vec!["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", "first"]] {
+            done(git.run(&arguments));
+        }
+        let world = World::new(BumpCandidates { bumps: Vec::new(), peers: None, incomplete: Vec::new(), gaps: Vec::new(), notes: Vec::new() });
+        let issues = GitHubApi { machine: &world.machine, token: String::new(), checks_from: ChecksFrom::Jobs };
+        let config = done(ToolConfig::read(Tool::BumpIt, "repos:\n  - repo: acme/widget\nagent: { codingAgent: codex, model: m, effort: high }\ncommitIdentity: { name: Tool, email: tool@example.com }\n", "agent.yaml", "/home/me"));
+        let policy = IsolationPolicy { read_denied: Vec::new(), environment: Environment::new(), build_cache: folder.file("cache"), login_home: folder.file("home") };
+        let agent = Agent { answer: Mutex::new(APPLIED.to_string()), inputs: Mutex::new(Vec::new()), restored: Mutex::new(Vec::new()) };
+        let context = ToolRun {
+            machine: &machine,
+            config: &config,
+            records: world.flow().publication.records.clone(),
+            github: &world,
+            issues: &issues,
+            workspace: &world,
+            copy: copy.clone(),
+            log: &world,
+            now: Moment::read("2026-01-31T00:00:00Z").unwrap(),
+            release_age_days: 7,
+            release_age_exclude: Vec::new(),
+            read_token: "",
+            policy: &policy,
+            agent: &agent,
+            writable: Vec::new(),
+            home: "/home/me".to_string(),
+        };
+        let repository = done(copy.repository(&machine));
+        let base = done(Commit::new(&repository, "HEAD"));
+        act(&Editor { context: &context }, &agent, &base);
+    }
+
+    fn text_at(editor: &Editor, path: &str) -> String {
+        done(files::read_text(&paths::join(&[editor.root(), path])))
+    }
+
+    #[test]
+    fn the_tool_writes_a_routine_alone() {
+        editing("acme/x", |editor, agent, base| {
+            let plan = computed(false, vec![npm_move("lib", "1.0.0", "1.1.0"), action("acme/x")], &[("package.json", "{}")]);
+            let applied = done(editor.apply(&plan, base, Mode::Apply, &Details::default()));
+            assert_eq!(applied.written, Some(texts(&["package.json", WORKFLOW])));
+            assert_eq!(applied.content.title, "refreshing dependencies");
+            assert_eq!(done(BumpPlan::read(&applied.content.body, editor.context.machine)).unwrap().identity(), plan.plan.identity());
+            assert_eq!(text_at(editor, "package.json"), "{}");
+            assert!(text_at(editor, WORKFLOW).contains(&format!("acme/x@{} # v2.0.0", "d".repeat(40))));
+            assert!(agent.inputs.lock().is_empty());
+        });
+    }
+
+    #[test]
+    fn the_agent_does_the_rest() {
+        editing("acme/x", |editor, agent, base| {
+            let plan = computed(false, vec![gradle(), action("acme/x")], &[("package.json", "{}")]);
+            let state = done(editor.restore(base, "package.json"));
+            let details = Details { conflicted: Some(Vec::new()), restored: vec![state.clone()], ..Details::default() };
+            let applied = done(editor.apply(&plan, base, Mode::Resolve, &details));
+            assert_eq!((applied.written.is_none(), applied.content.title.as_str()), (true, "t"));
+            assert!(applied.content.body.starts_with("why\n\n"));
+            let input = agent.inputs.lock()[0].clone();
+            assert_eq!(input.get("toolWritten").unwrap().compact(), format!(r#"["package.json","{}"]"#, WORKFLOW));
+            assert_eq!((input.get("mode").unwrap().as_text(), input.get("conflicted").unwrap().compact().as_str()), (Some("resolve"), "[]"));
+            // What was restored is now what the tool wrote on it.
+            assert!(agent.restored.lock()[0].sha256 != state.sha256 && agent.restored.lock()[0].index == state.index);
+            for (answer, problem) in [(r#"{"outcome":"cannot-apply","summary":"no way"}"#, "the agent couldn't apply the plan: no way"), (r#"{"outcome":"applied","summary":"s","publication":null}"#, "the agent couldn't apply the plan: s")] {
+                *agent.answer.lock() = answer.to_string();
+                assert_eq!(editor.apply(&plan, base, Mode::Apply, &Details::default()).unwrap_err().message(), problem);
+            }
+        });
+    }
+
+    #[test]
+    fn only_the_gates_own_major_needs_no_agent() {
+        let gate = format!("{}/{}", GATE_REPOSITORY, GATE_WORKFLOW);
+        for (name, asked) in [(gate.as_str(), 0), ("acme/x", 1)] {
+            editing(name, |editor, agent, base| {
+                let applied = done(editor.apply(&computed(true, vec![action(name)], &[]), base, Mode::Apply, &Details::default()));
+                assert_eq!(agent.inputs.lock().len(), asked);
+                assert_eq!(applied.content.title, if asked == 0 { format!("moving {} to v2.0.0", name) } else { "t".to_string() });
+            });
+        }
+    }
+
+    #[test]
+    fn a_path_from_elsewhere_is_never_written() {
+        editing("acme/x", |editor, _, _| {
+            let plan = computed(true, vec![DirectMove { locations: texts(&["../other.yml", "gradlew"]), ..action("acme/x") }], &[]);
+            assert_eq!(done(editor.write_pins(&plan.plan)), (Vec::new(), false));
+        });
+    }
+
+    #[test]
+    fn puts_back_and_writes_again() {
+        editing("acme/x", |editor, _, base| {
+            for path in ["gradlew", "package.json"] {
+                let before = text_at(editor, path);
+                done(files::write(&paths::join(&[editor.root(), path]), b"conflict"));
+                done(editor.restore(base, path));
+                assert_eq!(text_at(editor, path), before);
+            }
+            done(files::write(&paths::join(&[editor.root(), "package-lock.json"]), b"new"));
+            assert!(done(editor.restore(base, "package-lock.json")).sha256.is_none());
+            let mut plan = computed(true, vec![npm_move("lib", "1.0.0", "2.0.0")], &[("package.json", r#"{"dependencies":{"lib":"^2.0.0"}}"#)]);
+            plan.wrapper = vec![OverlayFile { path: "gradlew".to_string(), bytes: b"new".to_vec(), is_executable: true }];
+            done(editor.write_again(&plan));
+            assert_eq!(text_at(editor, "gradlew"), "new");
+            assert_eq!(Json::parse(&text_at(editor, "package.json")).unwrap().compact(), r#"{"scripts":{"a":"b"},"dependencies":{"lib":"^2.0.0"}}"#);
+        });
+    }
+}
