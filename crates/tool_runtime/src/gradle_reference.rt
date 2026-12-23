@@ -1,0 +1,369 @@
+//! What a Gradle edit has to match: the base's build with the plan applied to it by a script, and not by editing text. An
+//! edit is good when its inventory is the same, place by place, so it can't change anything else that the build resolves
+//! or declares, whatever file or code does it. A change that alters none of that isn't seen.
+
+use data::failure::Outcome;
+use data::json::{Json, Object};
+use data::order::sorted;
+use data::ordered::Ordered;
+use gate::floors::Floor;
+use gate::gradle::{configurations, location, Configuration, Constraint, GradleInventory, REFERENCE_PROPERTY, REFERENCE_SCRIPT};
+use versions::scheme::Ecosystem;
+
+/// A script that changes a build before its inventory is read, with what it's given in a file.
+#[derive(Clone, Debug, Drop)]
+pub struct GradleTransform {
+    pub script: &'static str,
+    /// The system property that names the file.
+    pub property: &'static str,
+    /// What's in it, next to the `repositoryRoot`.
+    pub content: Vec<(&'static str, Json)>,
+}
+
+/// `name`'s declarations at `from` that those locations have or inherit go to `to`.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct ReferenceMove {
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    pub locations: Vec<String>,
+}
+
+/// `name:version` is added at those locations, `because(reason)`.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct ReferenceFloor {
+    pub name: String,
+    pub version: String,
+    pub reason: String,
+    pub locations: Vec<String>,
+}
+
+pub fn reference_transform(moves: &[ReferenceMove], floors: &[ReferenceFloor]) -> GradleTransform {
+    let texts = |locations: &[String]| Json::List(locations.iter().map(|location| Json::text(location)).collect());
+    let record = |fields: [&str; 3], values: [&String; 3], locations: &[String]| {
+        let fields = fields.into_iter().zip(values).map(|(field, value)| (field, Json::text(value))).chain([("locations", texts(locations))]);
+        Json::Object(Object::of(fields.collect()))
+    };
+    let moves = moves.iter().map(|planned| record(["name", "from", "to"], [&planned.name, &planned.from, &planned.to], &planned.locations)).collect();
+    let floors = floors.iter().map(|floor| record(["name", "version", "reason"], [&floor.name, &floor.version, &floor.reason], &floor.locations)).collect();
+    GradleTransform { script: REFERENCE_SCRIPT, property: REFERENCE_PROPERTY, content: vec![("moves", Json::List(moves)), ("floors", Json::List(floors))] }
+}
+
+/// A declaration without a version, for something else to set.
+pub const UNVERSIONED: &str = "(no version)";
+
+fn configuration_at<'g>(gradle: Option<&'g GradleInventory>, place: &str) -> Option<&'g Configuration> {
+    configurations(gradle?).into_iter().find(|(build, configuration)| location(build, &configuration.id) == place).map(|(_, configuration)| configuration)
+}
+
+/// The versions of `name` that the configuration declares or inherits, one for each declaration.
+pub fn declared_at(gradle: Option<&GradleInventory>, place: &str, name: &str) -> Vec<String> {
+    let declared = configuration_at(gradle, place).map(|configuration| configuration.declared.as_slice()).unwrap_or_default();
+    let of_name = declared.iter().filter(|declaration| declaration.constraint.coordinates() == name);
+    of_name.map(|declaration| declaration.constraint.version.clone().unwrap_or_else(|| UNVERSIONED.to_string())).collect()
+}
+
+pub fn resolved_at(gradle: Option<&GradleInventory>, place: &str, name: &str) -> Option<String> {
+    let resolved = &configuration_at(gradle, place)?.resolved;
+    resolved.iter().find(|module| format!("{}:{}", module.group, module.name) == name).map(|module| module.version.clone())
+}
+
+/// What `expected` has and `actual` doesn't, each as many times as it's there.
+fn missing(expected: &[String], actual: &[String]) -> Vec<String> {
+    let mut left = actual.to_vec();
+    let mut missing = Vec::new();
+    for entry in expected {
+        match left.iter().position(|other| other == entry) {
+            Some(at) => drop(left.remove(at)),
+            None => missing.push(entry.clone()),
+        }
+    }
+    missing
+}
+
+/// How a security floor got lost: every declaration of the base has to stay, next to any that plugins add, and what's
+/// resolved can't be under the floor or gone.
+pub fn floor_problems(floor: &Floor, places: &[String], base: Option<&GradleInventory>, head: Option<&GradleInventory>) -> Outcome<Vec<String>> {
+    let mut problems = Vec::new();
+    for place in places {
+        for version in missing(&declared_at(base, place, &floor.package), &declared_at(head, place, &floor.package)) {
+            problems.push(format!("floor declaration for {} {} was removed or changed at {}", floor.package, version, place));
+        }
+        match (resolved_at(head, place, &floor.package), resolved_at(base, place, &floor.package)) {
+            (Some(resolved), _) if Ecosystem::Maven.compare(&resolved, &floor.version)?.is_lt() => {
+                problems.push(format!("floor resolution for {} at {} is {}, below {}", floor.package, place, resolved, floor.version));
+            }
+            (None, Some(before)) => problems.push(format!("floor resolution for {} disappeared at {} (base resolved {})", floor.package, place, before)),
+            _ => {}
+        }
+    }
+    Ok(problems)
+}
+
+/// Whether the plan landed in the reference as it says, and nowhere else. A build that sets a version again, or replaces
+/// the declaration, shows here and doesn't pass as the plan's reference. Anything else that changed comes from the plan: a
+/// plugin that it updates may add or move what it declares.
+pub fn reference_problems(base: Option<&GradleInventory>, reference: Option<&GradleInventory>, moves: &[ReferenceMove], floors: &[ReferenceFloor]) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut touched: Ordered<(&str, &str)> = Ordered::new();
+    let planned = moves.iter().map(|planned| (&planned.name, &planned.locations)).chain(floors.iter().map(|floor| (&floor.name, &floor.locations)));
+    for (name, locations) in planned {
+        for place in locations {
+            touched.set(&Json::List(vec![Json::text(name), Json::text(place)]).compact(), (name, place));
+        }
+    }
+    for (_, (name, place)) in touched.entries() {
+        let was = declared_at(base, place, name);
+        let here: Vec<&ReferenceMove> = moves.iter().filter(|planned| planned.name == *name && planned.locations.iter().any(|location| location == place)).collect();
+        for planned in here.iter().filter(|planned| !was.contains(&planned.from)) {
+            problems.push(format!("the plan's base has no declaration of {} {} to move at {}", name, planned.from, place));
+        }
+        let mover = |version: &String| here.iter().find(|planned| planned.from == *version);
+        let added = floors.iter().filter(|floor| floor.name == *name && floor.locations.iter().any(|location| location == place)).map(|floor| floor.version.clone());
+        let expected = sorted(was.iter().map(|version| mover(version).map_or(version, |planned| &planned.to).clone()).chain(added).collect());
+        let actual = sorted(declared_at(reference, place, name));
+        if actual != expected {
+            problems.push(format!("the plan's reference declares {} {} at {}, not {}", name, listed(&actual), place, listed(&expected)));
+        }
+        let moved = configuration_at(reference, place).map_or(0, |configuration| configuration.declared.iter().filter(|declaration| declaration.is_moved && declaration.constraint.coordinates() == *name).count());
+        if moved != was.iter().filter(|version| mover(version).is_some()).count() {
+            problems.push(format!("the plan's reference no longer holds the {} declarations it moved at {}", name, place));
+        }
+    }
+    for (build, configuration) in reference.map(configurations).unwrap_or_default() {
+        let place = location(build, &configuration.id);
+        for declaration in configuration.declared.iter().filter(|declaration| declaration.is_moved) {
+            let name = declaration.constraint.coordinates();
+            if !moves.iter().any(|planned| planned.name == name && planned.locations.contains(&place)) {
+                problems.push(format!("the plan's reference moved {} at {}, which the plan doesn't list", name, place));
+            }
+        }
+    }
+    problems
+}
+
+fn listed(versions: &[String]) -> String {
+    if versions.is_empty() { "nothing".to_string() } else { versions.join(", ") }
+}
+
+/// How `head` isn't as the reference. As in the gate, an `ignored` configuration may fail to resolve, but only the same way
+/// in both: one that fails resolves nothing on either side, so its failures are all there is to tell an edit there.
+pub fn reference_differences(reference: Option<&GradleInventory>, head: Option<&GradleInventory>, ignored: &[String]) -> Vec<String> {
+    let (reference, head) = match (reference, head) {
+        (Some(reference), Some(head)) => (reference, head),
+        (None, None) => return Vec::new(),
+        (Some(_), None) => return vec!["the edit removed the Gradle inventory the plan's reference has".to_string()],
+        (None, Some(_)) => return vec!["the edit added the Gradle inventory the plan's reference doesn't have".to_string()],
+    };
+    let (was, now) = (places_of(reference), places_of(head));
+    let mut all: Vec<String> = was.entries().iter().chain(now.entries()).map(|(place, _)| place.clone()).collect();
+    all = sorted(all);
+    all.dedup();
+    let mut problems = Vec::new();
+    for place in all {
+        let (expected, actual) = match (was.get(&place), now.get(&place)) {
+            (Some(expected), Some(actual)) => (expected, actual),
+            (None, _) => {
+                problems.push(format!("{} is only in the edit, unlike the plan's reference", place));
+                continue;
+            }
+            (_, None) => {
+                problems.push(format!("{} is missing from the edit, unlike the plan's reference", place));
+                continue;
+            }
+        };
+        if expected.kind != actual.kind {
+            problems.push(format!("{} is a {} configuration in the edit, {} in the plan's reference", place, actual.kind, expected.kind));
+        }
+        if ignored.contains(&place) {
+            problems.extend(difference(&place, "fails to resolve", &expected.failures, &actual.failures));
+        } else {
+            problems.extend(expected.failures.iter().map(|failure| format!("{} doesn't resolve in the plan's reference: {}", place, failure)));
+            problems.extend(actual.failures.iter().map(|failure| format!("{} doesn't resolve in the edit: {}", place, failure)));
+        }
+        problems.extend(difference(&place, "resolves", &expected.resolved, &actual.resolved));
+        problems.extend(difference(&place, "declares", &expected.declared, &actual.declared));
+    }
+    problems
+}
+
+/// What's compared of a configuration, each entry as a text that has all of it.
+#[derive(Drop)]
+struct Place {
+    kind: String,
+    resolved: Vec<String>,
+    declared: Vec<String>,
+    failures: Vec<String>,
+}
+
+fn places_of(inventory: &GradleInventory) -> Ordered<Place> {
+    let mut places = Ordered::new();
+    for (build, configuration) in configurations(inventory) {
+        let mut declared: Vec<String> = configuration.declared.iter().map(|declaration| {
+            let mark = if declaration.is_strict { " (strict)" } else { "" };
+            format!("{} {}{}", declaration.constraint.coordinates(), version_text(&declaration.constraint, declaration.is_strict), mark)
+        }).collect();
+        match &configuration.constraints {
+            Some(constraints) => declared.extend(constraints.iter().map(|constraint| {
+                let is_strict = constraint.rich.as_ref().is_some_and(|rich| !rich.strict.is_empty());
+                let mark = if is_strict { "strict constraint" } else { "constraint" };
+                format!("{} {} ({})", constraint.coordinates(), version_text(constraint, is_strict), mark)
+            })),
+            None => declared.extend(configuration.strict_constraints.iter().flatten().map(|pin| format!("{}:{} {} (strict constraint)", pin.group, pin.name, pin.version))),
+        }
+        let failures = configuration.error.iter().cloned().chain(configuration.unresolved.iter().map(|missing| format!("{}: {}", missing.requested, missing.failure)));
+        places.set(&location(build, &configuration.id), Place {
+            kind: configuration.kind.clone(),
+            resolved: sorted(configuration.resolved.iter().map(|module| format!("{}:{}:{}", module.group, module.name, module.version)).collect()),
+            declared: sorted(declared),
+            failures: failures.collect(),
+        });
+    }
+    places
+}
+
+/// The version, and next to it all of a rich one that says more than that.
+fn version_text(constraint: &Constraint, is_strict: bool) -> String {
+    let version = constraint.version.as_deref().unwrap_or("");
+    let shown = constraint.version.as_deref().unwrap_or(UNVERSIONED);
+    let Some(rich) = &constraint.rich else {
+        return shown.to_string();
+    };
+    let is_plain = rich.strict == (if is_strict { version } else { "" }) && rich.required == version && rich.preferred.is_empty() && rich.rejected.is_empty() && rich.branch.is_none();
+    if is_plain {
+        return shown.to_string();
+    }
+    let rejected = sorted(rich.rejected.clone()).iter().map(|version| Json::text(version)).collect();
+    let fields = vec![
+        ("strictVersion", Json::text(&rich.strict)),
+        ("requiredVersion", Json::text(&rich.required)),
+        ("preferredVersion", Json::text(&rich.preferred)),
+        ("rejectedVersions", Json::List(rejected)),
+        ("branch", rich.branch.as_ref().map_or(Json::Null, |branch| Json::text(branch))),
+    ];
+    format!("{} {}", shown, Json::Object(Object::of(fields)).compact())
+}
+
+fn difference(place: &str, verb: &str, expected: &[String], actual: &[String]) -> Option<String> {
+    let (extra, gone) = (missing(actual, expected), missing(expected, actual));
+    let mut parts = Vec::new();
+    if !extra.is_empty() {
+        parts.push(format!("also {} {}", verb, extra.join(", ")));
+    }
+    if !gone.is_empty() {
+        parts.push(format!("no longer {} {}", verb, gone.join(", ")));
+    }
+    if parts.is_empty() { None } else { Some(format!("{}, unlike the plan's reference, {}", place, parts.join(" and "))) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, texts};
+    use gate::floors::Selector;
+    use gate::gradle::{Build, Coordinates, Declaration, Unresolved, VersionConstraint};
+
+    fn coordinates(text: &str) -> Coordinates {
+        let parts: Vec<&str> = text.split(':').collect();
+        let [group, name, version] = parts.as_slice() else { panic!() };
+        Coordinates { group: group.to_string(), name: name.to_string(), version: version.to_string() }
+    }
+
+    /// `g:a:1` for each; a declaration may end with `!` when it's strict, or `*` when it was moved. An empty version is none.
+    fn configuration(id: &str, resolved: &[&str], declared: &[&str]) -> Configuration {
+        let declared = declared.iter().map(|text| {
+            let found = coordinates(text.trim_end_matches(['!', '*']));
+            let version = Some(found.version.clone()).filter(|version| !version.is_empty());
+            Declaration { constraint: Constraint { group: found.group.clone(), name: found.name.clone(), version, rich: None }, reason: None, is_strict: text.ends_with('!'), is_moved: text.ends_with('*') }
+        });
+        Configuration { id: id.to_string(), kind: "project".to_string(), resolved: resolved.iter().map(|text| coordinates(text)).collect(), unresolved: Vec::new(), declared: declared.collect(), constraints: None, strict_constraints: None, edges: Vec::new(), error: None }
+    }
+
+    fn inventory(configurations: Vec<Configuration>) -> GradleInventory {
+        GradleInventory { tree: "x".to_string(), builds: vec![Build { path: ".".to_string(), configurations }] }
+    }
+
+    fn one(resolved: &[&str], declared: &[&str]) -> GradleInventory {
+        inventory(vec![configuration(":a", resolved, declared)])
+    }
+
+    fn move_at(places: &[&str]) -> ReferenceMove {
+        ReferenceMove { name: "g:a".to_string(), from: "1".to_string(), to: "2".to_string(), locations: texts(places) }
+    }
+
+    #[test]
+    fn gives_the_script_its_plan() {
+        let floor = ReferenceFloor { name: "g:b".to_string(), version: "3".to_string(), reason: "r".to_string(), locations: texts(&[":a"]) };
+        let content = Json::Object(Object::of(reference_transform(&[move_at(&[":a"])], &[floor]).content)).compact();
+        assert_eq!(content, r#"{"moves":[{"name":"g:a","from":"1","to":"2","locations":[":a"]}],"floors":[{"name":"g:b","version":"3","reason":"r","locations":[":a"]}]}"#);
+    }
+
+    #[test]
+    fn a_reference_has_the_plan_and_only_it() {
+        let base = one(&[], &["g:a:1", "g:a:", "g:a:5"]);
+        let problems = |reference: &[&str], moves: &[ReferenceMove]| reference_problems(Some(&base), Some(&one(&[], reference)), moves, &[]);
+        assert_eq!(problems(&["g:a:2*", "g:a:", "g:a:5", "g:new:1"], &[move_at(&[":a"])]), texts(&[]));
+        assert_eq!(problems(&["g:a:1", "g:a:", "g:a:5"], &[move_at(&[":a"])]), texts(&["the plan's reference declares g:a (no version), 1, 5 at :a, not (no version), 2, 5", "the plan's reference no longer holds the g:a declarations it moved at :a"]));
+        assert_eq!(problems(&["g:a:2", "g:a:", "g:a:5"], &[move_at(&[":a"])]), texts(&["the plan's reference no longer holds the g:a declarations it moved at :a"]));
+        assert_eq!(problems(&["g:a:2*", "g:a:", "g:a:5"], &[]), texts(&["the plan's reference moved g:a at :a, which the plan doesn't list"]));
+        let absent = reference_problems(None, None, &[move_at(&[":z"])], &[]);
+        assert_eq!(absent, texts(&["the plan's base has no declaration of g:a 1 to move at :z"]));
+        let floor = ReferenceFloor { name: "g:a".to_string(), version: "9".to_string(), reason: "r".to_string(), locations: texts(&[":a"]) };
+        assert_eq!(reference_problems(Some(&base), Some(&one(&[], &["g:a:1", "g:a:", "g:a:5", "g:a:9"])), &[], &[floor]), texts(&[]));
+    }
+
+    #[test]
+    fn finds_every_difference() {
+        let reference = one(&["g:a:1", "g:b:1"], &["g:a:1", "g:b:", "g:c:1!"]);
+        assert_eq!(reference_differences(Some(&reference), Some(&reference), &[]), texts(&[]));
+        assert_eq!(reference_differences(Some(&reference), Some(&one(&["g:a:2", "g:b:1"], &["g:a:1", "g:c:1"])), &[]), texts(&[
+            ":a, unlike the plan's reference, also resolves g:a:2 and no longer resolves g:a:1",
+            ":a, unlike the plan's reference, also declares g:c 1 and no longer declares g:b (no version), g:c 1 (strict)",
+        ]));
+        let mut other = configuration(":b", &[], &[]);
+        other.kind = "settings".to_string();
+        assert_eq!(reference_differences(Some(&reference), Some(&inventory(vec![other.clone()])), &[]), texts(&[":a is missing from the edit, unlike the plan's reference", ":b is only in the edit, unlike the plan's reference"]));
+        assert_eq!(reference_differences(Some(&inventory(vec![configuration(":b", &[], &[])])), Some(&inventory(vec![other])), &[]), texts(&[":b is a settings configuration in the edit, project in the plan's reference"]));
+        assert_eq!(reference_differences(Some(&reference), None, &[]), texts(&["the edit removed the Gradle inventory the plan's reference has"]));
+        assert_eq!(reference_differences(None, None, &[]), texts(&[]));
+    }
+
+    #[test]
+    fn an_ignored_configuration_fails_the_same_way() {
+        let failing = |failure: &str| {
+            let mut configuration = configuration(":a", &[], &[]);
+            configuration.unresolved = vec![Unresolved { requested: "g:x:1".to_string(), failure: failure.to_string() }];
+            inventory(vec![configuration])
+        };
+        let ignored = texts(&[":a"]);
+        assert_eq!(reference_differences(Some(&failing("no")), Some(&failing("no")), &ignored), texts(&[]));
+        assert_eq!(reference_differences(Some(&failing("no")), Some(&failing("other")), &ignored), texts(&[":a, unlike the plan's reference, also fails to resolve g:x:1: other and no longer fails to resolve g:x:1: no"]));
+        assert_eq!(reference_differences(Some(&failing("no")), Some(&failing("no")), &[]), texts(&[":a doesn't resolve in the plan's reference: g:x:1: no", ":a doesn't resolve in the edit: g:x:1: no"]));
+    }
+
+    #[test]
+    fn compares_all_of_a_rich_version() {
+        let with = |strict: &str, required: &str, rejected: &[&str]| {
+            let mut configuration = configuration(":a", &[], &[]);
+            let rich = VersionConstraint { strict: strict.to_string(), required: required.to_string(), preferred: String::new(), rejected: texts(rejected), branch: None };
+            configuration.constraints = Some(vec![Constraint { group: "g".to_string(), name: "a".to_string(), version: Some("1".to_string()), rich: Some(rich) }]);
+            inventory(vec![configuration])
+        };
+        let mut old = configuration(":a", &[], &[]);
+        old.strict_constraints = Some(vec![coordinates("g:a:1")]);
+        assert_eq!(reference_differences(Some(&inventory(vec![old])), Some(&with("1", "1", &[])), &[]), texts(&[]));
+        assert_eq!(reference_differences(Some(&with("", "1", &["3", "2"])), Some(&with("", "1", &["2", "3"])), &[]), texts(&[]));
+        assert_eq!(reference_differences(Some(&with("", "1", &[])), Some(&with("", "1", &["2"])), &[]), texts(&[
+            r#":a, unlike the plan's reference, also declares g:a 1 {"strictVersion":"","requiredVersion":"1","preferredVersion":"","rejectedVersions":["2"],"branch":null} (constraint) and no longer declares g:a 1 (constraint)"#,
+        ]));
+    }
+
+    #[test]
+    fn floors_stay() {
+        let floor = Floor { package: "g:a".to_string(), version: "1.10".to_string(), declared_in: String::new(), selector: Selector::Configurations(texts(&[":a"])), advisories: Vec::new(), reason: String::new(), added: String::new() };
+        let problems = |head: &GradleInventory| done(floor_problems(&floor, &texts(&[":a"]), Some(&one(&["g:a:1.10"], &["g:a:1.10", "g:a:"])), Some(head)));
+        assert_eq!(problems(&one(&["g:a:1.11"], &["g:a:1.10", "g:a:", "g:a:3"])), texts(&[]));
+        assert_eq!(problems(&one(&["g:a:1.9"], &["g:a:1.10"])), texts(&["floor declaration for g:a (no version) was removed or changed at :a", "floor resolution for g:a at :a is 1.9, below 1.10"]));
+        assert_eq!(problems(&one(&[], &["g:a:1.10", "g:a:"])), texts(&["floor resolution for g:a disappeared at :a (base resolved 1.10)"]));
+    }
+}

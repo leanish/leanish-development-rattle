@@ -67,27 +67,12 @@ fn has_same_dependencies(actual: &str, expected: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{done, texts};
+    use crate::fake::{done, texts, Files};
 
-    #[derive(Drop)]
-    struct Files(Vec<(&'static str, &'static str)>);
-
-    impl Tree for Files {
-        fn id(&self) -> &str {
-            "files"
-        }
-        fn read(&self, path: &str) -> Outcome<Option<String>> {
-            Ok(self.0.iter().find(|(name, _)| *name == path).map(|(_, text)| text.to_string()))
-        }
-        fn list(&self, _folder: &str, _with_links: bool) -> Outcome<Vec<String>> {
-            panic!()
-        }
-    }
-
-    fn problems(path: &'static str, computed: &str, actual: &'static str, is_major: bool) -> usize {
+    fn problems(path: &str, computed: &str, actual: &str, is_major: bool) -> usize {
         let mut files = Ordered::new();
         files.set(path, computed.to_string());
-        done(computed_problems(&files, &Files(vec![(path, actual)]), is_major, None, &[])).len()
+        done(computed_problems(&files, &Files::of(&[(path, actual)]), is_major, None, &[])).len()
     }
 
     #[test]
@@ -112,8 +97,8 @@ mod tests {
     #[test]
     fn other_npm_files_stay_as_they_were() {
         let changed = texts(&["a/package.json", "b/package-lock.json", "src/x.ts", "new/package.json"]);
-        let head = Files(vec![("a/package.json", "2"), ("b/package-lock.json", "1"), ("src/x.ts", "2"), ("new/package.json", "1")]);
-        let base = Files(vec![("a/package.json", "1"), ("b/package-lock.json", "1"), ("src/x.ts", "1")]);
+        let head = Files::of(&[("a/package.json", "2"), ("b/package-lock.json", "1"), ("src/x.ts", "2"), ("new/package.json", "1")]);
+        let base = Files::of(&[("a/package.json", "1"), ("b/package-lock.json", "1"), ("src/x.ts", "1")]);
         assert_eq!(done(computed_problems(&Ordered::new(), &head, false, Some(&base), &changed)), texts(&["a/package.json differs from secure-it's computed npm plan", "new/package.json differs from secure-it's computed npm plan"]));
     }
 }

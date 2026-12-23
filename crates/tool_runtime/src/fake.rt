@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use data::failure::{fail, Outcome};
 use data::moment::Moment;
+use gate::tree::Tree;
 use platform::http::{Request, Response, Unanswered};
 use platform::machine::Machine;
 use platform::process::{Command, Environment, Finished};
@@ -76,4 +77,28 @@ impl Machine for FakeMachine {
     }
 
     fn pause(&self, _duration: Duration) {}
+}
+
+/// A tree of the files it's given.
+#[derive(Drop)]
+pub struct Files(Vec<(String, String)>);
+
+impl Files {
+    pub fn of(files: &[(&str, &str)]) -> Files {
+        Files(files.iter().map(|(path, text)| (path.to_string(), text.to_string())).collect())
+    }
+}
+
+impl Tree for Files {
+    fn id(&self) -> &str {
+        "files"
+    }
+
+    fn read(&self, path: &str) -> Outcome<Option<String>> {
+        Ok(self.0.iter().find(|(name, _)| name == path).map(|(_, text)| text.clone()))
+    }
+
+    fn list(&self, folder: &str, _with_links: bool) -> Outcome<Vec<String>> {
+        Ok(self.0.iter().map(|(name, _)| name.clone()).filter(|name| folder.is_empty() || name.starts_with(&format!("{}/", folder.trim_end_matches('/')))).collect())
+    }
 }

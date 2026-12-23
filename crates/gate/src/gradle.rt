@@ -25,6 +25,9 @@ use crate::shape::{list_of, object, texts};
 
 const SCHEMA_VERSION: f64 = 3.0;
 const INIT_SCRIPT: &str = include_str!("inventory.init.gradle");
+/// It applies a plan to a build, for what an edit has to match. Its plan is in the file that `REFERENCE_PROPERTY` names.
+pub const REFERENCE_SCRIPT: &str = include_str!("reference.init.gradle");
+pub const REFERENCE_PROPERTY: &str = "supplyChain.reference.file";
 
 #[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Coordinates {

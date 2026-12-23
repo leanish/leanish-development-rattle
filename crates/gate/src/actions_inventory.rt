@@ -213,6 +213,11 @@ fn uses_in(text: &str, file: &str) -> Outcome<FileUses> {
     Ok(FileUses { uses: walk.uses, local: walk.local, docker: walk.docker })
 }
 
+/// The actions that one file's text uses.
+pub fn uses_of(text: &str, file: &str) -> Outcome<Vec<ActionUse>> {
+    Ok(uses_in(text, file)?.uses)
+}
+
 /// A file to read, under the first of its names that's there.
 #[derive(Drop)]
 struct Wanted {
