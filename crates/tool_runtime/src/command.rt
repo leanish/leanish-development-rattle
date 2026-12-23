@@ -1,0 +1,492 @@
+//! What both tools' programs are: `<tool> run|review <owner/repo> [--config <file>]`.
+//!
+//! It reads the configuration, which has to list the repository, and the tokens; syncs the working copy; sets the isolated
+//! agent up; and lets the tool work. Two lines always end what it writes, signals included: how many requests it made to
+//! GitHub, and `run finished`. The tool's own token never reaches the agent, whose commands get another that only reads.
+
+use std::sync::Mutex;
+
+use agent::agent::CodingAgent;
+use agent::github::{ChecksFrom, GitHubApi, GitHubClient};
+use agent::isolation::{home_of, isolation_policy, IsolationPolicy, IsolationSettings};
+use agent::issues::GitHubIssues;
+use agent::log::{ConsoleLog, Level, Log};
+use agent::prices::{read_prices, standard_prices, ModelPrice};
+use agent::redaction::Secret;
+use agent::report::{Ending, RunReport, SIGNALS};
+use agent::run_skill::SkillRunner;
+use agent::skill::Skill;
+use agent::workspace::{GitWorkspace, WorkingCopy, Workspace};
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::moment::Moment;
+use gate::cli::Console;
+use gate::gate::Settings;
+use gate::scanner_install::PINNED;
+use gate::tree::WorkingTree;
+use platform::files;
+use platform::machine::{Machine, ThisMachine};
+use platform::paths;
+use platform::process;
+
+use crate::agent_workspace::check_agent_workspace;
+use crate::config::{default_path, ToolConfig};
+use crate::exception_cleanup::keeping_exceptions;
+use crate::git_copies::{FileState, GitCopy};
+use crate::github_requests::CountingMachine;
+use crate::guards::install_guards;
+use crate::keychain::password;
+use crate::local_machine::LocalMachine;
+use crate::own_pr::{RecordContext, Tool};
+use crate::publication::Publication;
+use crate::record_signature::{signing_key, RecordTrust};
+use crate::trusted_places::trusted_path;
+
+/// The program that starts this one names a file here. Once it has something, that program leaves the last line to this one.
+const MARKER: &str = "TOOL_REPORT_MARKER";
+const USAGE_ERROR: u8 = 64;
+const FAILED: u8 = 1;
+
+/// What each tool does.
+pub trait Handlers {
+    fn tool(&self) -> Tool;
+    /// The text of its skill.
+    fn skill(&self) -> &'static str;
+    /// Makes pull requests. Returns what it did, for the last line.
+    fn run(&self, context: &ToolRun) -> Outcome<Object>;
+    /// Looks at the open ones.
+    fn review(&self, context: &ToolRun) -> Outcome<Object>;
+}
+
+/// The agent, with the tool's skill, in the working copy.
+pub trait Asked {
+    /// `restored` are the files that the tool put back as they were in the default branch, which `input` doesn't list.
+    fn ask(&self, input: &Json, restored: &[FileState]) -> Outcome<Json>;
+}
+
+/// All that a tool works with.
+#[derive(Clone, Drop)]
+pub struct ToolRun<'a> {
+    pub machine: &'a dyn Machine,
+    pub config: &'a ToolConfig,
+    /// How to know the tool's own pull requests; it has the repository and its default branch, too.
+    pub records: RecordContext<'a>,
+    pub github: &'a dyn GitHubClient,
+    pub issues: &'a dyn GitHubIssues,
+    pub workspace: &'a dyn Workspace,
+    pub copy: WorkingCopy,
+    pub log: &'a dyn Log,
+    pub now: Moment,
+    pub release_age_days: u64,
+    /// The npm packages that the release age isn't for, as npm's patterns.
+    pub release_age_exclude: Vec<String>,
+    /// For what the gate reads from GitHub.
+    pub read_token: &'a str,
+    pub policy: &'a IsolationPolicy,
+    pub agent: &'a dyn Asked,
+    /// Every folder that the agent, or a command under the sandbox, can write to.
+    pub writable: Vec<String>,
+}
+
+impl ToolRun<'_> {
+    /// What publishes the tool's changes.
+    pub fn publication(&self) -> Publication<'_> {
+        Publication {
+            records: self.records.clone(),
+            github: self.github,
+            workspace: self.workspace,
+            log: self.log,
+            copy: self.copy.clone(),
+            local_roots: vec![self.config.state_folder.clone(), self.config.cache_folder.clone()],
+        }
+    }
+
+    /// The machine that the gate runs on, with the pinned OSV-Scanner.
+    #[unconfined]
+    pub fn local_machine(&self) -> Outcome<LocalMachine<'_>> {
+        LocalMachine::new(self.machine, PINNED, &self.config.state_folder, &self.writable)
+    }
+}
+
+#[derive(Drop)]
+struct RealAgent<'a> {
+    runner: SkillRunner<'a>,
+    skill: Skill,
+    copy: &'a WorkingCopy,
+}
+
+impl Asked for RealAgent<'_> {
+    #[unconfined]
+    fn ask(&self, input: &Json, restored: &[FileState]) -> Outcome<Json> {
+        check_agent_workspace(&GitCopy { machine: self.runner.machine, copy: self.copy }, input, restored)?;
+        keeping_exceptions(&WorkingTree::new(&self.copy.path), || self.runner.run(&self.skill, input, self.copy))
+    }
+}
+
+/// One run of a tool's program. A signal may end it at any moment, so another thread uses it too.
+#[derive(Drop)]
+pub struct ToolProcess<'a> {
+    tool: Tool,
+    machine: CountingMachine<'a>,
+    report: RunReport,
+    asked: Mutex<Vec<(&'static str, String)>>,
+    marker: Option<String>,
+    /// The folders for temporary files.
+    temporary: Vec<String>,
+    console: &'a dyn Console,
+}
+
+/// What the arguments ask for.
+#[derive(Clone, Debug, PartialEq, Drop)]
+struct Request {
+    is_review: bool,
+    repo: String,
+    config: Option<String>,
+}
+
+fn read_arguments(arguments: &[String]) -> Option<Request> {
+    let mut config = None;
+    let mut others = Vec::new();
+    let mut rest = arguments.iter();
+    while let Some(argument) = rest.next() {
+        if argument == "--config" {
+            config = Some(rest.next()?.clone());
+        } else if let Some(path) = argument.strip_prefix("--config=") {
+            config = Some(path.to_string());
+        } else if argument.starts_with('-') {
+            return None;
+        } else {
+            others.push(argument.as_str());
+        }
+    }
+    let (is_review, repo) = match others.as_slice() {
+        ["run", repo] => (false, repo.to_string()),
+        ["review", repo] => (true, repo.to_string()),
+        _ => return None,
+    };
+    Some(Request { is_review, repo, config })
+}
+
+impl<'a> ToolProcess<'a> {
+    #[unconfined]
+    pub fn new(tool: Tool, machine: &'a dyn Machine, marker: Option<String>, temporary: Vec<String>, console: &'a dyn Console) -> ToolProcess<'a> {
+        ToolProcess { tool, machine: CountingMachine::new(machine), report: RunReport::new(), asked: Mutex::new(Vec::new()), marker, temporary, console }
+    }
+
+    /// Writes the last lines, unless they're written already.
+    #[unconfined]
+    pub fn finish(&self, ending: &Ending) {
+        let now = self.machine.now();
+        self.report.finish(now, ending, |line| {
+            let mut fields = vec![("ts", Json::text(&now.iso())), ("level", Json::text("info")), ("msg", Json::text("GitHub API requests")), ("tool", Json::text(self.tool.name()))];
+            fields.extend(self.asked.lock().iter().map(|(name, value)| (*name, Json::text(value))));
+            fields.extend(self.machine.summary());
+            self.console.print_error(&Json::Object(Object::of(fields)).compact());
+            self.console.print_error(line);
+            if let Some(marker) = &self.marker {
+                // Without it there's only one more line than needed.
+                let _ = files::write(marker, b"reported\n");
+            }
+        });
+    }
+
+    /// Does what the arguments ask for, and gives the exit code.
+    #[unconfined]
+    pub fn run(&self, handlers: &dyn Handlers, arguments: &[String]) -> u8 {
+        let Some(request) = read_arguments(arguments) else {
+            self.finish(&Ending::Failed { exit_code: USAGE_ERROR, error: format!("usage: {} run|review <owner/repo> [--config <agent.yaml>]", self.tool.name()) });
+            return USAGE_ERROR;
+        };
+        let command = if request.is_review { "review" } else { "run" };
+        self.report.identify("tool", self.tool.name());
+        self.report.identify("repo", &request.repo);
+        *self.asked.lock() = vec![("command", command.to_string()), ("repo", request.repo.clone())];
+        let context = Object::of(vec![("tool", Json::text(self.tool.name())), ("repo", Json::text(&request.repo)), ("command", Json::text(command))]);
+        let log = ConsoleLog { machine: &self.machine, context };
+        match self.work(handlers, &request, &log) {
+            Ok(done) => {
+                self.finish(&Ending::Done(done));
+                0
+            }
+            Err(failure) => {
+                log.write(Level::Error, &format!("{} {} failed", self.tool.name(), command), vec![("error", Json::text(failure.message()))]);
+                self.finish(&Ending::Failed { exit_code: FAILED, error: failure.message().to_string() });
+                FAILED
+            }
+        }
+    }
+
+    #[unconfined]
+    fn work(&self, handlers: &dyn Handlers, request: &Request, log: &dyn Log) -> Outcome<Object> {
+        let (tool, machine) = (self.tool, &self.machine as &dyn Machine);
+        let home = home_of(machine.environment())?;
+        let place = request.config.clone().unwrap_or_else(|| default_path(tool, home));
+        let config = ToolConfig::read(tool, &files::read_text(&place)?, &place, home)?;
+        let listed = config.repo(tool, &request.repo)?;
+        let repo = listed.repo.clone();
+
+        let secrets = &config.secrets;
+        let write = password(machine, &secrets.write)?;
+        let read = password(machine, &secrets.read)?;
+        if write == read {
+            return fail(format!("{} and {} hold the same token: the agent would get the write one", secrets.write, secrets.read));
+        }
+        // Without a good key it stops here, and never goes on trusting whoever edits.
+        let trust = if config.signs_records {
+            RecordTrust::Signed(signing_key(&password(machine, &secrets.signing)?, &secrets.signing)?)
+        } else {
+            RecordTrust::TrustedEditors
+        };
+        // A sandboxed command may write in it, but can't make it.
+        files::make_private_folders(&config.cache_folder)?;
+
+        // A token for some repositories can't read checks.
+        let github = GitHubApi { machine, token: write.clone(), checks_from: ChecksFrom::Jobs };
+        let login = github.login()?;
+        let base = match &listed.branch {
+            Some(branch) => branch.clone(),
+            None => github.default_branch(&repo)?,
+        };
+        let workspace = GitWorkspace { machine, root: paths::join(&[&config.state_folder, "workspaces"]), token: write.clone(), identity: config.commit_identity.clone() };
+        let copy = workspace.sync(&repo, &format!("https://github.com/{}.git", repo), &base)?;
+
+        let own = Settings::read(&WorkingTree::new(&copy.path))?.config;
+        let release_age_exclude: Vec<String> = own.trusted.npm_scopes.iter().map(|scope| format!("{}/*", scope)).collect();
+        let mut writable = vec![config.cache_folder.clone(), copy.path.clone()];
+        writable.extend(self.temporary.iter().cloned());
+        let guards = trusted_path(&paths::join(&[&config.state_folder, "guards"]), &writable, "the agent's guards")?;
+        install_guards(&guards)?;
+        let settings = IsolationSettings {
+            identity: &config.commit_identity,
+            read_deny: &config.read_deny,
+            guards: &guards,
+            release_age_days: own.release_age_days,
+            release_age_exclude: &release_age_exclude,
+            build_cache: &config.cache_folder,
+        };
+        let policy = isolation_policy(&settings, machine.environment())?;
+        let prices = prices(&config)?;
+        let read_token = Secret { name: "GH_TOKEN".to_string(), value: read.clone() };
+        let runner = SkillRunner { machine, log, report: &self.report, prices: &prices, agent: config.coding_agent, model: &config.model, effort: &config.effort, read_token: &read_token, policy: &policy };
+        let agent = RealAgent { runner, skill: Skill::read(tool.name(), handlers.skill())?, copy: &copy };
+        let context = ToolRun {
+            machine,
+            config: &config,
+            records: RecordContext { tool, repo, base, login, trust, machine },
+            github: &github,
+            issues: &github,
+            workspace: &workspace,
+            copy: copy.clone(),
+            log,
+            now: machine.now(),
+            release_age_days: own.release_age_days,
+            release_age_exclude,
+            read_token: &read,
+            policy: &policy,
+            agent: &agent,
+            writable,
+        };
+        if request.is_review { handlers.review(&context) } else { handlers.run(&context) }
+    }
+}
+
+#[unconfined]
+fn prices(config: &ToolConfig) -> Outcome<Vec<ModelPrice>> {
+    match &config.model_prices {
+        Some(path) => read_prices(&Json::parse(&files::read_text(path)?)?, path),
+        None => Ok(standard_prices()),
+    }
+}
+
+#[derive(Drop)]
+struct Terminal;
+
+impl Console for Terminal {
+    #[unconfined]
+    fn print(&self, line: &str) {
+        println!("{}", line);
+    }
+
+    #[unconfined]
+    fn print_error(&self, line: &str) {
+        eprintln!("{}", line);
+    }
+}
+
+/// The whole program of a tool.
+#[unconfined]
+pub fn main_of(handlers: &dyn Handlers) {
+    process::hold_endings();
+    let (machine, marker) = ThisMachine::without(MARKER);
+    let temporary = files::temporary_root().unwrap_or("/tmp".to_string());
+    let running = ToolProcess::new(handlers.tool(), &machine, marker, vec![temporary, "/tmp".to_string()], &Terminal);
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let number = process::next_ending();
+            process::kill_groups();
+            if let Some(signal) = SIGNALS.iter().find(|signal| signal.number == number) {
+                running.finish(&Ending::Interrupted(*signal));
+            }
+            process::end_by(number);
+        });
+        let code = running.run(handlers, &arguments);
+        // It doesn't wait for the other thread.
+        std::process::exit(i32::from(code));
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use platform::files::TemporaryFolder;
+    use platform::http::{self, Response, Unanswered};
+    use platform::process::{Command, Environment, Finished};
+
+    use super::*;
+    use crate::fake::{done, texts};
+
+    /// This machine, where GitHub is a folder and the Keychain a list.
+    #[derive(Drop)]
+    struct Desk {
+        folder: TemporaryFolder,
+        environment: Environment,
+        passwords: Vec<(&'static str, String)>,
+        lines: Mutex<Vec<String>>,
+    }
+
+    const CONFIG: &str = "repos:\n  - repo: acme/widget\nagent: { codingAgent: codex, model: m, effort: high }\ncommitIdentity: { name: Tool, email: tool@example.com }\n";
+
+    impl Desk {
+        fn new(config: &str) -> Desk {
+            let folder = done(TemporaryFolder::new("command-"));
+            done(files::make_folders(&folder.file("github/.github")));
+            done(files::make_folders(&folder.file("home/.config/leanish/bump-it")));
+            done(files::write(&folder.file("home/.config/leanish/bump-it/agent.yaml"), config.as_bytes()));
+            done(files::write(&folder.file("github/.github/supply-chain.json"), br#"{"releaseAgeDays":9,"trustedPackages":{"npm":{"scopes":["@acme"]}}}"#));
+            let environment = Environment::from([("PATH".to_string(), "/usr/bin:/bin".to_string()), ("HOME".to_string(), folder.file("home"))]);
+            let passwords = vec![("leanish-bump-it-write", "write".to_string()), ("leanish-bump-it-read", "read".to_string()), ("leanish-bump-it-signing", "ab".repeat(32))];
+            let desk = Desk { folder, environment, passwords, lines: Mutex::new(Vec::new()) };
+            for arguments in [vec!["init", "--quiet", "-b", "trunk"], vec!["add", "-A"], vec!["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", "first"]] {
+                assert_eq!(done(process::run(&Command::new("git", &arguments).within(&desk.folder.file("github")))).code, 0);
+            }
+            desk
+        }
+
+        /// The exit code, and the two last lines.
+        fn run(&self, handlers: &dyn Handlers, arguments: &[&str]) -> (u8, Json, Json) {
+            let running = ToolProcess::new(Tool::BumpIt, self, Some(self.folder.file("marker")), Vec::new(), self);
+            let code = running.run(handlers, &texts(arguments));
+            running.finish(&Ending::Interrupted(SIGNALS[0]));
+            let lines = std::mem::take(&mut *self.lines.lock());
+            assert_eq!((lines.len(), done(files::read_text(&self.folder.file("marker")))), (2, "reported\n".to_string()));
+            (code, Json::parse(&lines[0]).unwrap(), Json::parse(&lines[1]).unwrap())
+        }
+
+        fn failure(&self, arguments: &[&str]) -> String {
+            let (code, _, last) = self.run(&Noting, arguments);
+            assert!(code != 0);
+            text(&last, "error")
+        }
+    }
+
+    fn text(line: &Json, name: &str) -> String {
+        line.dig(&[name]).and_then(|value| value.as_text()).unwrap_or("").to_string()
+    }
+
+    impl Console for Desk {
+        fn print(&self, _line: &str) {}
+        fn print_error(&self, line: &str) {
+            self.lines.lock().push(line.to_string());
+        }
+    }
+
+    impl Machine for Desk {
+        fn environment(&self) -> &Environment {
+            &self.environment
+        }
+        fn run(&self, command: &Command) -> Outcome<Finished> {
+            if command.program == "security" {
+                let found = self.passwords.iter().find(|(name, _)| *name == command.arguments[2]);
+                return Ok(Finished { code: if found.is_some() { 0 } else { 44 }, output: found.map(|(_, value)| value.clone().into_bytes()).unwrap_or_default(), errors: Vec::new() });
+            }
+            let mut local = command.clone();
+            for argument in &mut local.arguments {
+                *argument = argument.replace("https://github.com/acme/widget.git", &self.folder.file("github"));
+            }
+            process::run(&local)
+        }
+        fn request(&self, request: &http::Request) -> Result<Response, Unanswered> {
+            assert!(request.headers.contains(&("authorization".to_string(), "Bearer write".to_string())));
+            let body = if request.url.ends_with("/user") { r#"{"login":"tool"}"# } else { r#"{"default_branch":"trunk"}"# };
+            Ok(Response { status: 200, headers: Vec::new(), body: body.as_bytes().to_vec() })
+        }
+        fn now(&self) -> Moment {
+            Moment::read("2026-01-31T00:00:00Z").unwrap()
+        }
+        fn pause(&self, _duration: Duration) {}
+    }
+
+    /// Says what it was given.
+    struct Noting;
+
+    impl Handlers for Noting {
+        fn tool(&self) -> Tool {
+            Tool::BumpIt
+        }
+        fn skill(&self) -> &'static str {
+            "---\nname: bump-it\ninputSchema: { type: object }\noutputSchema: { type: object }\n---\n\n# bump-it\n"
+        }
+        fn run(&self, context: &ToolRun) -> Outcome<Object> {
+            assert!(context.records.trust == RecordTrust::Signed(vec![0xab; 32]));
+            assert!(files::entry(&paths::join(&[&context.config.state_folder, "guards", "git"]))?.is_some());
+            let settings = done(files::read_text(&paths::join(&[&context.copy.path, ".github/supply-chain.json"])));
+            assert!(settings.contains("@acme"));
+            let words = [context.records.repo.as_str(), &context.records.base, &context.records.login, context.read_token, &context.release_age_exclude.join(","), &context.release_age_days.to_string()];
+            // Something is left there that the agent isn't told of.
+            files::write(&paths::join(&[&context.copy.path, "left"]), b"x")?;
+            let refused = context.agent.ask(&Json::Object(Object::new()), &[]).unwrap_err();
+            Ok(Object::of(vec![("given", Json::text(&words.join(" "))), ("refused", Json::text(refused.message()))]))
+        }
+        fn review(&self, _context: &ToolRun) -> Outcome<Object> {
+            fail("no reviews".to_string())
+        }
+    }
+
+    #[test]
+    fn gives_the_tool_all_it_needs() {
+        let desk = Desk::new(CONFIG);
+        let (code, requests, last) = desk.run(&Noting, &["run", "ACME/widget"]);
+        assert_eq!((code, text(&last, "status"), text(&last, "error")), (0, "ok".to_string(), String::new()));
+        assert_eq!(last.dig(&["result"]).unwrap().compact(), r#"{"given":"acme/widget trunk tool read @acme/* 9","refused":"agent workspace has undeclared changes against HEAD: left"}"#);
+        assert_eq!(requests.compact(), r#"{"ts":"2026-01-31T00:00:00.000Z","level":"info","msg":"GitHub API requests","tool":"bump-it","command":"run","repo":"ACME/widget","total":2,"byKind":{"GET /repos/{owner}/{repo}":1,"GET /user":1}}"#);
+        assert_eq!((text(&last, "tool"), text(&last, "repo")), ("bump-it".to_string(), "ACME/widget".to_string()));
+    }
+
+    #[test]
+    fn a_configured_branch_and_file_win() {
+        let desk = Desk::new("");
+        let config = desk.folder.file("other.yaml");
+        done(files::write(&config, CONFIG.replace("acme/widget\n", "acme/widget\n    branch: gone\n").as_bytes()));
+        let failure = desk.failure(&["run", "acme/widget", &format!("--config={}", config)]);
+        assert!(failure.contains("gone"));
+        done(files::write(&config, CONFIG.as_bytes()));
+        assert_eq!(desk.failure(&["--config", &config, "review", "acme/widget"]), "no reviews");
+    }
+
+    #[test]
+    fn stops_before_anything_else() {
+        let desk = Desk::new(CONFIG);
+        let usage = "usage: bump-it run|review <owner/repo> [--config <agent.yaml>]";
+        for arguments in [&["run"][..], &["other", "a/b"], &["run", "a/b", "c"], &["run", "a/b", "--config"], &["run", "a/b", "--other"]] {
+            let (code, _, last) = desk.run(&Noting, arguments);
+            assert_eq!((code, text(&last, "error")), (64, usage.to_string()));
+        }
+        assert_eq!(desk.failure(&["run", "acme/other"]), "acme/other isn't in bump-it's repos: each repository opts in explicitly");
+        let same = Desk { passwords: vec![("leanish-bump-it-write", "one".to_string()), ("leanish-bump-it-read", "one".to_string())], ..Desk::new(CONFIG) };
+        assert_eq!(same.failure(&["run", "acme/widget"]), "leanish-bump-it-write and leanish-bump-it-read hold the same token: the agent would get the write one");
+        let unsigned = Desk { passwords: vec![("leanish-bump-it-write", "one".to_string()), ("leanish-bump-it-read", "two".to_string())], ..Desk::new(CONFIG) };
+        assert_eq!(unsigned.failure(&["run", "acme/widget"]), "no Keychain item for service 'leanish-bump-it-signing' (security exited 44)");
+    }
+}

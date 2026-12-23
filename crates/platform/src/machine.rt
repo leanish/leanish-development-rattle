@@ -98,6 +98,13 @@ impl ThisMachine {
     pub fn new() -> ThisMachine {
         ThisMachine { environment: process::own_environment() }
     }
+
+    /// One whose programs don't get the variable `name`, and what it says.
+    pub fn without(name: &str) -> (ThisMachine, Option<String>) {
+        let mut environment = process::own_environment();
+        let value = environment.remove(name);
+        (ThisMachine { environment }, value)
+    }
 }
 
 impl Machine for ThisMachine {

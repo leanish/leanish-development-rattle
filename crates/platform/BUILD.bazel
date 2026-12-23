@@ -14,6 +14,7 @@ cc_library(
 tested_library(
     name = "platform",
     cc_deps = [":start"],
+    const_eval = True,
     deps = [
         "//crates/data",
         "@rattle//library/std",

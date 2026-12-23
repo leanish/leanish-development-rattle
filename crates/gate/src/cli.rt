@@ -49,7 +49,7 @@ const INCOMPLETE: i32 = 2;
 pattern!(DEFINITION, r"^[\w.]+=.", "");
 
 /// Where a command writes for people.
-pub trait Console {
+pub trait Console: Sync {
     fn print(&self, line: &str);
     fn print_error(&self, line: &str);
 }

@@ -1,16 +1,9 @@
 //! Where the tool keeps what it has to be able to trust later: nowhere that a sandboxed command can write to.
 
-use agent::isolation::{is_inside, IsolationPolicy};
-use agent::workspace::WorkingCopy;
+use agent::isolation::is_inside;
 use data::failure::{fail, Outcome};
 use platform::files;
 use platform::paths;
-
-/// Every folder that the agent, or a command under the sandbox, can write to.
-#[unconfined]
-pub fn sandbox_writable(cache: &str, copy: &WorkingCopy, policy: &IsolationPolicy) -> Outcome<Vec<String>> {
-    Ok(vec![cache.to_string(), copy.path.clone(), files::temporary_root()?, "/tmp".to_string(), policy.build_cache.clone()])
-}
 
 /// The real path of `path`, for all later uses: a link to it could be pointed elsewhere between a check and what follows
 /// it. `what` lives there, and it fails if that's in one of the folders of `writable`.

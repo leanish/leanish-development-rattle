@@ -169,6 +169,18 @@ struct Change {
 }
 
 impl GitHubApi<'_> {
+    /// The name of the repository's default branch.
+    #[unconfined]
+    pub fn default_branch(&self, repo: &str) -> Answer<String> {
+        let operation = "defaultBranch";
+        check_repo(operation, repo)?;
+        let found = self.read(operation, &format!("/repos/{}", repo))?;
+        match found.get("default_branch").and_then(|branch| branch.as_text()).filter(|branch| !branch.is_empty()) {
+            Some(branch) => Ok(branch.to_string()),
+            None => Err(GitHubFailure::new(operation, "it names none")),
+        }
+    }
+
     #[unconfined]
     pub(crate) fn read(&self, operation: &'static str, path: &str) -> Answer<Json> {
         self.ask(operation, path, Change { method: "GET", body: None })

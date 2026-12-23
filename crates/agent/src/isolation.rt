@@ -45,7 +45,7 @@ pub struct IsolationSettings<'a> {
     /// The folder with the guards, which comes first in the `PATH` of the agent's commands, and only of theirs.
     pub guards: &'a str,
     /// The repository's release age, for npm.
-    pub release_age_days: u32,
+    pub release_age_days: u64,
     /// The npm packages it doesn't apply to.
     pub release_age_exclude: &'a [String],
     /// Where build tools keep their caches, instead of in the home, whose files later builds would run.

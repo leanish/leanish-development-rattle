@@ -16,8 +16,10 @@ tested_library(
     foreign = True,
     test_modules = [
         "action_pins-tests",
+        "agent_workspace-tests",
         "branches-tests",
         "ci_state-tests",
+        "command-tests",
         "config-tests",
         "edit_checks-tests",
         "exception_cleanup-tests",
@@ -25,6 +27,7 @@ tested_library(
         "git_copies-tests",
         "github_requests-tests",
         "gradle_reference-tests",
+        "guards-tests",
         "inventories-tests",
         "keychain-tests",
         "local_files-tests",
