@@ -6,9 +6,16 @@ use std::time::Duration;
 use data::failure::{fail, Outcome};
 use data::json::Json;
 use data::moment::Moment;
+use platform::files::{self, TemporaryFolder};
 use platform::http::{Request, Response, Unanswered};
-use platform::machine::Machine;
-use platform::process::{Command, Environment, Finished};
+use platform::machine::{Machine, Running, ThisMachine};
+use platform::process::{self, Command, Environment, Finished};
+
+use crate::agent::{Call, Ran, TIME_LIMIT};
+use crate::isolation::IsolationPolicy;
+use crate::redaction::Secret;
+use crate::skill::Skill;
+use crate::workspace::WorkingCopy;
 
 /// What `outcome` holds; the test fails with the message otherwise.
 pub fn done<T: Drop>(outcome: Outcome<T>) -> T {
@@ -88,4 +95,106 @@ impl Machine for FakeMachine {
     }
 
     fn pause(&self, _duration: Duration) {}
+}
+
+/// This machine with other variables.
+#[derive(Drop)]
+pub struct Shell {
+    pub environment: Environment,
+}
+
+impl Machine for Shell {
+    fn environment(&self) -> &Environment {
+        &self.environment
+    }
+
+    fn run(&self, command: &Command) -> Outcome<Finished> {
+        process::run(command)
+    }
+
+    fn start(&self, command: &Command) -> Outcome<Box<dyn Running>> {
+        ThisMachine::new().start(command)
+    }
+
+    fn request(&self, _request: &Request) -> Result<Response, Unanswered> {
+        unanswered("it has no network")
+    }
+
+    fn now(&self) -> Moment {
+        Moment::read("2026-01-31T00:00:00Z").unwrap()
+    }
+
+    fn pause(&self, _duration: Duration) {}
+}
+
+pub const SKILL: &str = "---\nname: ask\ninputSchema: { type: object, properties: { question: { type: string } } }\noutputSchema: { type: object, required: [answer] }\n---\n\n# ask\n";
+
+/// All that a run of an agent needs, with stand-ins for the programs.
+#[derive(Drop)]
+pub struct Stage {
+    pub folder: TemporaryFolder,
+    pub machine: Shell,
+    pub copy: WorkingCopy,
+    pub policy: IsolationPolicy,
+    pub time_limit: Duration,
+}
+
+impl Stage {
+    pub fn new() -> Stage {
+        let folder = done(TemporaryFolder::new("stage-"));
+        for name in ["home", "bin", "copy", "metadata"] {
+            done(files::make_folders(&folder.file(name)));
+        }
+        let mut environment = Environment::new();
+        for (name, value) in [
+            ("HOME", folder.file("home")),
+            ("PATH", format!("{}:/usr/bin:/bin", folder.file("bin"))),
+            ("RECORD", folder.file("record")),
+            ("MY_SECRET", "s3cret".to_string()),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1000000".to_string()),
+        ] {
+            environment.insert(name.to_string(), value);
+        }
+        let copy = WorkingCopy {
+            url: "https://github.com/a/b.git".to_string(),
+            path: folder.file("copy"),
+            branch: "main".to_string(),
+            head: "0".repeat(40),
+            metadata: folder.file("metadata"),
+        };
+        let policy = IsolationPolicy {
+            read_denied: Vec::new(),
+            environment: Environment::new(),
+            build_cache: folder.file("cache"),
+            login_home: folder.file("home/.codex"),
+        };
+        Stage { machine: Shell { environment }, copy, policy, time_limit: TIME_LIMIT, folder }
+    }
+
+    pub fn install(&self, program: &str, script: &str) {
+        let path = self.folder.file(&format!("bin/{}", program));
+        done(files::write(&path, format!("#!/bin/sh\n{}\n", script).as_bytes()));
+        done(files::make_executable(&path));
+    }
+
+    pub fn run(&self, run: fn(&dyn Machine, &Call<'_>) -> Ran, model: &str, effort: &str) -> Ran {
+        let skill = done(Skill::read("ask", SKILL));
+        let read_token = Secret { name: "GH_TOKEN".to_string(), value: "read-token".to_string() };
+        let call = Call {
+            skill: &skill,
+            input: "question: why",
+            copy: &self.copy,
+            model,
+            effort,
+            read_token: &read_token,
+            policy: &self.policy,
+            time_limit: self.time_limit,
+        };
+        run(&self.machine, &call)
+    }
+
+    /// What a stand-in noted.
+    pub fn record(&self) -> String {
+        done(files::read_text(&self.folder.file("record")))
+    }
 }

@@ -1,0 +1,280 @@
+//! Running an agent's program: its output line by line, a time limit, and nothing left behind when it ends.
+
+use std::marker::Unconditional;
+use std::time::Instant;
+
+use data::failure::{fail, Failure, Outcome};
+use pattern::pattern;
+use platform::files;
+use platform::machine::{Machine, Running};
+use platform::process::{Command, Environment, Event};
+
+use crate::redaction::Redactor;
+
+/// Credentials of the machine, or where it finds them, which no agent gets.
+const CLOUD_VARIABLES: [&str; 12] = [
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_PROFILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+];
+
+// Tokens, passwords, keys, files that hold them, and the SSH agent, which signs as the user.
+pattern!(CREDENTIAL_NAME, r"TOKEN|SECRET|PASSW|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|_AUTH(_|$)", "i");
+
+/// `environment` without anything that looks like a credential, so that an agent only holds what it's given on purpose.
+pub fn without_ambient_credentials(environment: &Environment) -> Environment {
+    environment
+        .iter()
+        .filter(|(name, _)| !CLOUD_VARIABLES.contains(&name.as_str()) && !CREDENTIAL_NAME.test(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+/// `environment` with `more`, whose values win.
+pub fn joined(mut environment: Environment, more: &Environment) -> Environment {
+    for (name, value) in more {
+        environment.insert(name.clone(), value.clone());
+    }
+    environment
+}
+
+/// A diagnostic holds this much of what a program wrote.
+const TAIL: usize = 4096;
+/// How much of its output is kept: the end, where the answer and a failure's reason are.
+const MOST_OUTPUT: usize = 8 * 1024 * 1024;
+
+/// The end of `text`.
+pub fn tail(text: &str) -> &str {
+    let mut start = text.len().saturating_sub(TAIL);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start = start.saturating_add(1);
+    }
+    text.get(start..).unwrap_or(text)
+}
+
+/// What a program that succeeded wrote, without the secrets.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Captured {
+    pub output: String,
+    /// The end of its error output, if it wrote any.
+    pub errors_tail: Option<String>,
+}
+
+/// Runs `command` within its time limit. `label` starts the failures' texts. `on_line` gets each line of its output,
+/// without the secrets, as it comes; also when the run then fails. All that it started is gone when this returns.
+#[unconfined]
+pub fn capture<F: FnMut(&str) + Drop + Unconditional>(
+    machine: &dyn Machine,
+    command: &Command,
+    label: &str,
+    redactor: &Redactor,
+    mut on_line: F,
+) -> Outcome<Captured> {
+    let deadline = command.time_limit.map(|limit| Instant::now() + limit);
+    let mut running = machine.start(&command.clone().alone()).map_err(|failure| not_started(command, label, failure))?;
+    let mut output = Vec::new();
+    let mut errors = Vec::new();
+    let mut line = Line::new();
+    let mut code = None;
+    let mut has_exited = false;
+    loop {
+        match running.next_event(deadline) {
+            Some(Event::Output(bytes)) => {
+                add_bounded(&mut output, &bytes);
+                for text in line.add(&bytes) {
+                    on_line(&redactor.redacted(&text));
+                }
+            }
+            Some(Event::Errors(bytes)) => add_bounded(&mut errors, &bytes),
+            Some(Event::Exited(exited)) => {
+                has_exited = true;
+                code = exited;
+            }
+            Some(Event::Closed) => break,
+            None => {
+                end(&mut *running, has_exited);
+                if let Some(text) = line.rest() {
+                    on_line(&redactor.redacted(&text));
+                }
+                let limit = command.time_limit.map_or(0, |limit| limit.as_millis());
+                return fail(format!("{}: '{}' did not return within {}ms", label, command.program, limit));
+            }
+        }
+    }
+    if let Some(text) = line.rest() {
+        on_line(&redactor.redacted(&text));
+    }
+    // What it left running in the background goes with it.
+    running.end_group();
+    let errors = files::text_of(&errors);
+    let errors_tail = redactor.redacted(tail(&errors));
+    if code != Some(0) {
+        let code = code.map_or("null".to_string(), |code| code.to_string());
+        return fail(format!("{}: '{}' exited with code {}; stderr tail: {}", label, command.program, code, errors_tail));
+    }
+    Ok(Captured {
+        output: redactor.redacted(&files::text_of(&output)),
+        errors_tail: if errors.is_empty() { None } else { Some(errors_tail) },
+    })
+}
+
+/// Ends a program that took too long, with all that it started. Something may still hold its output afterwards.
+#[unconfined]
+pub fn end(running: &mut dyn Running, has_exited: bool) {
+    running.kill();
+    let mut has_exited = has_exited;
+    while !has_exited {
+        has_exited = matches!(running.next_event(None), Some(Event::Exited(_)) | Some(Event::Closed) | None);
+    }
+    running.end_group();
+}
+
+fn not_started(command: &Command, label: &str, failure: Failure) -> Failure {
+    if failure.message().ends_with(" ENOENT") {
+        return Failure::new(format!("{}: '{}' not found on PATH — install the coding-agent CLI", label, command.program));
+    }
+    failure
+}
+
+fn add_bounded(kept: &mut Vec<u8>, bytes: &[u8]) {
+    kept.extend_from_slice(bytes);
+    let extra = kept.len().saturating_sub(MOST_OUTPUT);
+    if extra > 0 {
+        *kept = kept.get(extra..).unwrap_or(&[]).to_vec();
+    }
+}
+
+/// Splits what comes into lines. One that's too long is cut, and can't be read as what it was.
+#[derive(Drop)]
+pub struct Line {
+    pending: Vec<u8>,
+    is_too_long: bool,
+}
+
+impl Line {
+    pub fn new() -> Line {
+        Line { pending: Vec::new(), is_too_long: false }
+    }
+
+    /// The lines that `bytes` complete.
+    pub fn add(&mut self, bytes: &[u8]) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut pieces = bytes.split(|byte| *byte == b'\n').peekable();
+        while let Some(piece) = pieces.next() {
+            if !self.is_too_long {
+                self.pending.extend_from_slice(piece);
+                if self.pending.len() > MOST_OUTPUT {
+                    self.pending.truncate(MOST_OUTPUT);
+                    self.is_too_long = true;
+                }
+            }
+            if pieces.peek().is_some() {
+                lines.push(files::text_of(&self.pending));
+                self.pending.clear();
+                self.is_too_long = false;
+            }
+        }
+        lines
+    }
+
+    /// The last one, if nothing ended it.
+    pub fn rest(&mut self) -> Option<String> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let text = files::text_of(&self.pending);
+        self.pending.clear();
+        Some(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    use platform::machine::ThisMachine;
+
+    use crate::fake::{done, texts};
+    use crate::redaction::Secret;
+
+    /// How a script ended, and its lines.
+    fn ran(script: &str, input: &str, milliseconds: u64) -> (Result<String, String>, Vec<String>) {
+        let secrets = Redactor::new(&[Secret { name: "TOKEN".to_string(), value: "tok-123".to_string() }]);
+        let command = Command::new("sh", &["-c", script]).with_input(input.as_bytes()).limited_to(Duration::from_millis(milliseconds));
+        let mut lines = Vec::new();
+        let outcome = capture(&ThisMachine::new(), &command, "Test", &secrets, |line| lines.push(line.to_string()));
+        (outcome.map(|captured| captured.output.clone()).map_err(|failure| failure.message().to_string()), lines)
+    }
+
+    #[test]
+    fn leaves_out_credentials() {
+        let names = ["AWS_PROFILE", "GH_TOKEN", "my_password", "OPENAI_API_KEY", "SSH_AUTH_SOCK", "X_AUTH", "AUTHOR", "PATH", "GRADLE_KEYSTORE"];
+        let environment: Environment = names.iter().map(|name| (name.to_string(), "x".to_string())).collect();
+        let kept: Vec<String> = without_ambient_credentials(&environment).keys().cloned().collect();
+        assert_eq!(kept, texts(&["AUTHOR", "GRADLE_KEYSTORE", "PATH"]));
+    }
+
+    #[test]
+    fn gives_lines_as_they_come_without_secrets() {
+        let (outcome, lines) = ran("printf 'one\\ntw'; sleep 0.1; printf 'o tok-123\\nthree'; echo bad tok-123 >&2; exit 3", "", 20_000);
+        assert_eq!(lines, texts(&["one", "two <redacted:TOKEN>", "three"]));
+        assert_eq!(outcome, Err("Test: 'sh' exited with code 3; stderr tail: bad <redacted:TOKEN>\n".to_string()));
+    }
+
+    #[test]
+    fn gives_its_input_and_output() {
+        assert_eq!(ran("cat", "café tok-123\n", 20_000).0, Ok("café <redacted:TOKEN>\n".to_string()));
+        assert_eq!(ran("echo done", &"x".repeat(1_000_000), 20_000).0, Ok("done\n".to_string()));
+    }
+
+    #[test]
+    fn ends_what_takes_too_long_with_all_it_started() {
+        let late = Err("Test: 'sh' did not return within 1500ms".to_string());
+        for script in ["echo $$; exec sleep 60", "sleep 60 & echo $!; wait", "sleep 60 & echo $!; exit 0"] {
+            let (outcome, lines) = ran(script, "", 1500);
+            assert_eq!(outcome, late);
+            assert!(!is_running(&lines[0]));
+        }
+        // One that succeeds takes its background with it too.
+        let (outcome, lines) = ran("sleep 60 >/dev/null 2>&1 & echo $!", "", 20_000);
+        assert!(outcome.is_ok() && !is_running(&lines[0]));
+    }
+
+    fn is_running(number: &str) -> bool {
+        let state = done(files::read_text_if_there(&format!("/proc/{}/stat", number)));
+        state.is_some_and(|state| !state.contains(") Z "))
+    }
+
+    #[test]
+    fn cuts_a_line_that_never_ends() {
+        let mut line = Line::new();
+        assert!(line.add(&vec![b'x'; MOST_OUTPUT]).is_empty());
+        assert!(line.add(b"yyy").is_empty());
+        let lines = line.add(b"zz\nnext\n");
+        assert_eq!((lines.len(), lines[0].len(), lines[1].as_str()), (2, MOST_OUTPUT, "next"));
+        assert_eq!(line.rest(), None);
+    }
+
+    #[test]
+    fn says_when_the_program_is_missing() {
+        let command = Command::new("no-such-agent", &[]);
+        let failure = capture(&ThisMachine::new(), &command, "Test", &Redactor::new(&[]), |_line| {}).unwrap_err();
+        assert_eq!(failure.message(), "Test: 'no-such-agent' not found on PATH — install the coding-agent CLI");
+    }
+
+    #[test]
+    fn keeps_the_end() {
+        assert_eq!(tail("short"), "short");
+        assert_eq!(tail(&format!("é{}", "a".repeat(4095))).len(), 4095);
+    }
+}

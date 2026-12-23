@@ -9,7 +9,7 @@ use data::moment::Moment;
 use data::order::by_locale;
 use pattern::pattern;
 use platform::http::{Request, Response, Unanswered};
-use platform::machine::Machine;
+use platform::machine::{Machine, Running};
 use platform::process::{Command, Environment, Finished};
 
 const API: &str = "https://api.github.com";
@@ -56,6 +56,10 @@ impl Machine for CountingMachine<'_> {
 
     fn run(&self, command: &Command) -> Outcome<Finished> {
         self.machine.run(command)
+    }
+
+    fn start(&self, command: &Command) -> Outcome<Box<dyn Running>> {
+        self.machine.start(command)
     }
 
     fn request(&self, request: &Request) -> Result<Response, Unanswered> {

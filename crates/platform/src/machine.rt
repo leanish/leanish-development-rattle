@@ -29,11 +29,13 @@ pub trait Machine: Sync {
 }
 
 /// A program that was started.
-pub trait Running {
+pub trait Running: Drop {
     /// The next event, or nothing when none comes before `deadline`. `Closed` is always the last.
     fn next_event(&mut self, deadline: Option<Instant>) -> Option<Event>;
     /// Adds to its input, which must have been kept open.
     fn write(&mut self, bytes: &[u8]);
+    /// Nothing more comes after what was already given.
+    fn close_input(&mut self);
     /// Kills it, with its group if it has one of its own.
     fn kill(&mut self);
     /// Kills whatever it left in its group, once it has ended, and waits until that's gone.
@@ -48,6 +50,10 @@ impl Running for Child {
 
     fn write(&mut self, bytes: &[u8]) {
         Child::write(self, bytes);
+    }
+
+    fn close_input(&mut self) {
+        Child::close_input(self);
     }
 
     #[unconfined]
@@ -74,6 +80,8 @@ impl Running for Replayed {
     }
 
     fn write(&mut self, _bytes: &[u8]) {}
+
+    fn close_input(&mut self) {}
 
     fn kill(&mut self) {}
 

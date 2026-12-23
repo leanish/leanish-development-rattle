@@ -1,0 +1,168 @@
+//! One run of a skill, from its input to its checked answer, with a record of what it consumed however it ends.
+
+use data::failure::{Failure, Outcome};
+use data::json::{Json, Object};
+use platform::machine::Machine;
+use platform::time;
+
+use crate::agent::{Call, CodingAgent, TIME_LIMIT};
+use crate::isolation::IsolationPolicy;
+use crate::log::{Level, Log};
+use crate::prices::{cost_of, ModelPrice};
+use crate::redaction::Secret;
+use crate::report::{RunReport, SkillRecord};
+use crate::skill::{answer_of, problem_text, Skill};
+use crate::usage::{text_list, Usage};
+use crate::workspace::WorkingCopy;
+use crate::{claude, codex};
+
+/// The agent that a tool's configuration chooses, and what all of its runs share.
+#[derive(Drop)]
+pub struct SkillRunner<'a> {
+    pub machine: &'a dyn Machine,
+    pub log: &'a dyn Log,
+    pub report: &'a RunReport,
+    pub prices: &'a [ModelPrice],
+    pub agent: CodingAgent,
+    pub model: &'a str,
+    pub effort: &'a str,
+    /// The token that its commands read GitHub with.
+    pub read_token: &'a Secret,
+    pub policy: &'a IsolationPolicy,
+}
+
+impl SkillRunner<'_> {
+    /// Has the agent do what the skill says in the working copy, and gives its answer.
+    #[unconfined]
+    pub fn run(&self, skill: &Skill, input: &Json, copy: &WorkingCopy) -> Outcome<Json> {
+        skill.require_agent(self.agent.name())?;
+        let problems = skill.input_problems(input);
+        if !problems.is_empty() {
+            let failure = Failure::new(format!("input failed validation against {}.inputSchema: {}", skill.name, problem_text(&problems)));
+            self.log_failure(skill, "input-validation-fail", &failure);
+            return Err(failure);
+        }
+        let id = time::uuid()?;
+        let rendered = skill.rendered(input);
+        let call = Call {
+            skill,
+            input: &rendered,
+            copy,
+            model: self.model,
+            effort: self.effort,
+            read_token: self.read_token,
+            policy: self.policy,
+            time_limit: TIME_LIMIT,
+        };
+        self.report.skill_started();
+        let ran = match self.agent {
+            CodingAgent::Codex => codex::run(self.machine, &call),
+            CodingAgent::ClaudeCode => claude::run(self.machine, &call),
+        };
+        let (outcome, answer) = match &ran.reply {
+            Err(failure) => ("runner-failed", Err(failure.clone())),
+            Ok(reply) => {
+                if let Some(model) = &reply.model {
+                    let fields = vec![("entrypoint", Json::text(&skill.name)), ("requested", Json::text(self.model)), ("model", Json::text(model))];
+                    self.log.write(Level::Info, "runSkill model resolved", fields);
+                }
+                let answer = answer_of(skill, &reply.text);
+                if let Err(failure) = &answer {
+                    self.log_failure(skill, "output-rejected", failure);
+                }
+                (if answer.is_ok() { "succeeded" } else { "output-rejected" }, answer)
+            }
+        };
+        self.record(skill, &id, outcome, &ran.usage);
+        answer
+    }
+
+    fn log_failure(&self, skill: &Skill, reason: &str, failure: &Failure) {
+        let fields = vec![("entrypoint", Json::text(&skill.name)), ("reason", Json::text(reason)), ("error", Json::text(failure.message()))];
+        self.log.write(Level::Error, "runSkill failed", fields);
+    }
+
+    fn record(&self, skill: &Skill, id: &str, outcome: &str, usage: &Usage) {
+        let cost = cost_of(usage, self.prices, self.machine.now());
+        let mut fields =
+            Object::of(vec![("invocationId", Json::text(id)), ("entrypoint", Json::text(&skill.name)), ("outcome", Json::text(outcome))]);
+        for (name, value) in usage.fields().entries() {
+            fields.set(name, value.clone());
+        }
+        fields.set("apiCost", cost.json());
+        fields.set("gaps", text_list(&usage.gaps));
+        let logged = fields.entries().iter().map(|(name, value)| (name.as_str(), value.clone())).collect();
+        self.log.write(Level::Info, "runSkill usage", logged);
+        self.report.skill_ended(SkillRecord { fields: fields.clone(), tokens: usage.tokens, is_complete: usage.is_complete, cost });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use crate::fake::{done, Stage, SKILL};
+    use crate::report::Ending;
+
+    #[derive(Drop)]
+    struct Lines(Mutex<Vec<String>>);
+
+    impl Log for Lines {
+        fn write(&self, _level: Level, message: &str, _fields: Vec<(&str, Json)>) {
+            self.0.lock().push(message.to_string());
+        }
+    }
+
+    /// The answer to `input`, what was logged, and the report's line.
+    fn ran(result: &str, input: &str) -> (Result<String, String>, String, Json) {
+        let stage = Stage::new();
+        let event = Json::Object(Object::of(vec![("type", Json::text("result")), ("result", Json::text(result))]));
+        stage.install("claude", &format!("cat <<'EOF'\n{}\nEOF", event.compact()));
+        let (log, report) = (Lines(Mutex::new(Vec::new())), RunReport::new());
+        let token = Secret { name: "GH_TOKEN".to_string(), value: "read-token".to_string() };
+        let runner = SkillRunner {
+            machine: &stage.machine,
+            log: &log,
+            report: &report,
+            prices: &[],
+            agent: CodingAgent::ClaudeCode,
+            model: "m",
+            effort: "low",
+            read_token: &token,
+            policy: &stage.policy,
+        };
+        let answer = runner.run(&done(Skill::read("ask", SKILL)), &done(Json::parse(input)), &stage.copy);
+        let mut line = String::new();
+        report.finish(stage.machine.now(), &Ending::Done(Object::new()), |text| line = text.to_string());
+        let logged = log.0.lock().join(", ");
+        (answer.map(|answer| answer.compact()).map_err(|failure| failure.message().to_string()), logged, done(Json::parse(&line)))
+    }
+
+    fn outcome(line: &Json) -> String {
+        let skills = line.get("skills").unwrap().as_list().unwrap();
+        skills.iter().map(|skill| skill.get("outcome").unwrap().as_text().unwrap().to_string()).collect::<Vec<String>>().join(", ")
+    }
+
+    #[test]
+    fn gives_the_checked_answer_and_records_its_use() {
+        let (answer, logged, line) = ran("```json\n{\"answer\":1}\n```", r#"{"question":"why"}"#);
+        assert_eq!((answer, logged.as_str(), outcome(&line).as_str()), (Ok("{\"answer\":1}".to_string()), "runSkill usage", "succeeded"));
+        let names: Vec<String> = line.get("skills").unwrap().as_list().unwrap()[0].as_object().unwrap().entries().iter().map(|(name, _)| name.clone()).collect();
+        assert_eq!(names.join(" "), "invocationId entrypoint outcome codingAgent requestedModel durationMs synthetic measurement models quota apiCost gaps");
+    }
+
+    #[test]
+    fn records_a_rejected_answer() {
+        let (answer, logged, line) = ran("nothing", "{}");
+        assert!(answer.unwrap_err().contains("missing a fenced-json block"));
+        assert_eq!((logged.as_str(), outcome(&line).as_str()), ("runSkill failed, runSkill usage", "output-rejected"));
+    }
+
+    #[test]
+    fn refuses_an_input_that_isnt_the_skills() {
+        let (answer, logged, line) = ran("", r#"{"question":1}"#);
+        assert_eq!(answer, Err("input failed validation against ask.inputSchema: /question must be string".to_string()));
+        assert_eq!((logged.as_str(), outcome(&line).as_str()), ("runSkill failed", ""));
+    }
+}

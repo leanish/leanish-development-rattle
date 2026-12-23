@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 use data::failure::{fail, Failure, Outcome};
@@ -156,6 +156,19 @@ pub fn make_folders(path: &str) -> Outcome<()> {
     fs::create_dir_all(path).map_err(|error| failure(&error, "mkdir", path))
 }
 
+/// The same, but nobody else can look into those that it makes.
+#[unconfined]
+pub fn make_private_folders(path: &str) -> Outcome<()> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(path).map_err(|error| failure(&error, "mkdir", path))
+}
+
+/// Makes a file that nobody else can read. It mustn't be there yet.
+#[unconfined]
+pub fn write_new_private(path: &str, bytes: &[u8]) -> Outcome<()> {
+    let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
+    file.and_then(|mut file| file.write_all(bytes)).map_err(|error| failure(&error, "open", path))
+}
+
 /// Removes a file, or a folder and all it holds, if it's there.
 #[unconfined]
 pub fn remove(path: &str) -> Outcome<()> {
@@ -176,6 +189,7 @@ fn temporary_root() -> Outcome<String> {
 /// A new folder of its own, removed when this is dropped.
 pub struct TemporaryFolder {
     path: String,
+    is_kept: bool,
 }
 
 impl TemporaryFolder {
@@ -183,7 +197,7 @@ impl TemporaryFolder {
     pub fn new(prefix: &str) -> Outcome<TemporaryFolder> {
         let path = paths::join(&[&temporary_root()?, &format!("{}{}", prefix, time::uuid()?)]);
         fs::create_dir(path.as_str()).map_err(|error| failure(&error, "mkdtemp", &path))?;
-        let folder = TemporaryFolder { path };
+        let folder = TemporaryFolder { path, is_kept: false };
         // Only this user may look inside.
         fs::set_permissions(folder.path.as_str(), fs::Permissions::from_mode(0o700)).map_err(|error| failure(&error, "chmod", &folder.path))?;
         Ok(folder)
@@ -191,6 +205,11 @@ impl TemporaryFolder {
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// Leaves it there for good.
+    pub fn keep(mut self) {
+        self.is_kept = true;
     }
 
     pub fn file(&self, name: &str) -> String {
@@ -202,7 +221,9 @@ impl Drop for TemporaryFolder {
     #[unconfined]
     fn drop(&mut self) {
         // What is left of it does no harm, and there's no one to tell.
-        let _ = remove(&self.path);
+        if !self.is_kept {
+            let _ = remove(&self.path);
+        }
     }
 }
 
@@ -251,6 +272,19 @@ mod tests {
         let kept = folder.path().to_string();
         drop(folder);
         assert_eq!(entry(&kept), Ok(None));
+    }
+
+    #[test]
+    fn keeps_some_things_private() {
+        let folder = TemporaryFolder::new("files-").unwrap();
+        make_private_folders(&folder.file("a/b")).unwrap();
+        write_new_private(&folder.file("a/secret"), b"x").unwrap();
+        assert_eq!([folder.file("a"), folder.file("a/secret")].map(|path| entry(&path).unwrap().unwrap().mode), [0o700, 0o600]);
+        assert!(write_new_private(&folder.file("a/secret"), b"y").is_err());
+        let path = folder.path().to_string();
+        folder.keep();
+        assert!(entry(&path).unwrap().is_some());
+        remove(&path).unwrap();
     }
 
     #[test]

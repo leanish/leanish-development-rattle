@@ -1,0 +1,142 @@
+//! What the runs of any agent share: what's asked of it, what it answers, and the environment of its commands.
+
+use std::time::{Duration, Instant};
+
+use data::failure::{fail, Outcome};
+use platform::files::{self, Kind};
+use platform::machine::Machine;
+use platform::paths;
+use platform::process::Environment;
+
+use crate::capture::{joined, without_ambient_credentials};
+use crate::isolation::{cache_environment, given_value, is_inside, require_outside_denied, IsolationPolicy};
+use crate::redaction::Secret;
+use crate::skill::Skill;
+use crate::usage::Usage;
+use crate::workspace::WorkingCopy;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CodingAgent {
+    Codex,
+    ClaudeCode,
+}
+
+impl CodingAgent {
+    pub fn name(self) -> &'static str {
+        match self {
+            CodingAgent::Codex => "codex",
+            CodingAgent::ClaudeCode => "claude-code",
+        }
+    }
+}
+
+/// How long a run may take.
+pub const TIME_LIMIT: Duration = Duration::from_secs(14 * 60);
+
+/// One run of an agent, which may change the files of a working copy.
+#[derive(Drop)]
+pub struct Call<'a> {
+    pub skill: &'a Skill,
+    /// The skill's input, as the agent reads it.
+    pub input: &'a str,
+    pub copy: &'a WorkingCopy,
+    pub model: &'a str,
+    pub effort: &'a str,
+    /// The token that the agent's commands read GitHub with.
+    pub read_token: &'a Secret,
+    pub policy: &'a IsolationPolicy,
+    pub time_limit: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Reply {
+    pub text: String,
+    /// The end of what it wrote as errors.
+    pub errors_tail: Option<String>,
+    /// The model that ran, when it isn't the one that was asked for by name.
+    pub model: Option<String>,
+}
+
+/// How a run ended, and what it consumed either way.
+#[derive(Drop)]
+pub struct Ran {
+    pub reply: Outcome<Reply>,
+    pub usage: Usage,
+}
+
+impl Call<'_> {
+    /// Refuses a run that couldn't work, or that could change what it mustn't.
+    #[unconfined]
+    pub fn check(&self) -> Outcome<()> {
+        let copy = self.copy;
+        require_outside_denied(std::slice::from_ref(&copy.path), &self.policy.read_denied, "working copy")?;
+        require_outside_denied(std::slice::from_ref(&self.policy.build_cache), &self.policy.read_denied, "writable root")?;
+        if files::link_entry(&copy.metadata)?.is_none_or(|entry| entry.kind != Kind::Folder) {
+            return fail(format!("an agent that writes needs {}'s git metadata in a separate directory", copy.path));
+        }
+        if copy.metadata == copy.path || is_inside(&copy.metadata, &copy.path) {
+            return fail(format!("{}'s git metadata must live outside the working tree", copy.path));
+        }
+        Ok(())
+    }
+
+    /// The working copy's git folder and its `.git`.
+    pub fn git_paths(&self) -> Vec<String> {
+        vec![self.copy.metadata.clone(), paths::join(&[&self.copy.path, ".git"])]
+    }
+
+    /// The environment of the agent and its commands. `staged` is the run's own folder. The machine's credentials aren't
+    /// in it, and nothing of the run can replace what isolates it.
+    #[unconfined]
+    pub fn environment(&self, machine: &dyn Machine, staged: &str) -> Outcome<Environment> {
+        let mut environment = joined(without_ambient_credentials(machine.environment()), &self.policy.environment);
+        environment.insert(self.read_token.name.clone(), self.read_token.value.clone());
+        environment = joined(environment, &cache_environment(&self.policy.build_cache));
+        environment = joined(environment, &shell_environment(staged)?);
+        joined_with_github(environment, staged)
+    }
+}
+
+/// zsh reads its startup file on every start, so the user's could change the environment. It gets an empty folder of its
+/// own to look in, and bash no file.
+#[unconfined]
+fn shell_environment(staged: &str) -> Outcome<Environment> {
+    let folder = paths::join(&[staged, "zdotdir"]);
+    files::make_folders(&folder)?;
+    Ok(Environment::from([("ZDOTDIR".to_string(), folder), ("BASH_ENV".to_string(), String::new())]))
+}
+
+const ASK_PASS: &str = "#!/bin/sh\ncase \"$1\" in\n  Username*) echo x-access-token ;;\n  *) printf '%s\\n' \"$GH_TOKEN\" ;;\nesac\n";
+
+/// git asks a script for the token, so it's never in an address, a setting or a command line. `gh` reads it by itself, and
+/// gets settings of its own, since the user's hold their login.
+#[unconfined]
+fn joined_with_github(environment: Environment, staged: &str) -> Outcome<Environment> {
+    let ask_pass = paths::join(&[staged, "git-askpass"]);
+    files::write(&ask_pass, ASK_PASS.as_bytes())?;
+    files::make_executable(&ask_pass)?;
+    let settings = paths::join(&[staged, "gh"]);
+    files::make_folders(&settings)?;
+    let more = [
+        ("GIT_ASKPASS", ask_pass.as_str()),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GH_CONFIG_DIR", settings.as_str()),
+        ("GH_PROMPT_DISABLED", "1"),
+        ("GH_NO_UPDATE_NOTIFIER", "1"),
+    ];
+    Ok(joined(environment, &more.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect()))
+}
+
+/// Refuses a setting of the user's that would move what a run has to find.
+pub fn require_unset(environment: &Environment, name: &str, reason: &str) -> Outcome<()> {
+    match given_value(environment, name) {
+        // Its value isn't shown, since it could be anything.
+        Some(_) => fail(format!("{} isn't supported; {}", name, reason)),
+        None => Ok(()),
+    }
+}
+
+#[unconfined]
+pub fn milliseconds_since(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}

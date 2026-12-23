@@ -1,0 +1,130 @@
+//! The user's own login of Codex, which a run borrows through a link, so that a refreshed one gets to the user's file.
+
+use data::failure::{fail, Failure, Outcome};
+use platform::files::{self, Kind};
+use platform::{paths, time};
+
+const LOGIN: &str = "auth.json";
+
+/// Refuses a run that would have no login at all.
+#[unconfined]
+pub fn require_login(login_home: &str, has_key: bool) -> Outcome<()> {
+    if has_key || is_file(&paths::join(&[login_home, LOGIN]))? {
+        return Ok(());
+    }
+    fail(format!("CodexRunner: no file-backed Codex login under {} (keyring-only logins aren't reused) — run `codex login` or set CODEX_API_KEY", login_home))
+}
+
+/// Links the login, if there's one, into the run's own home.
+#[unconfined]
+pub fn link_login(staged_home: &str, login_home: &str) -> Outcome<()> {
+    let login = paths::join(&[login_home, LOGIN]);
+    if is_file(&login)? { files::link(&login, &paths::join(&[staged_home, LOGIN])) } else { Ok(()) }
+}
+
+/// What went wrong with a login, and whether the run's home still holds the only copy of one.
+#[derive(Debug, Drop)]
+pub struct LoginProblem {
+    pub failure: Failure,
+    pub is_kept: bool,
+}
+
+/// Checks the link once Codex has ended. Codex may have put a file with a new login in its place. That's saved next to the
+/// user's own, which is never overwritten: which one to keep is up to the user.
+#[unconfined]
+pub fn settle_login(staged_home: &str, login_home: &str) -> Result<(), LoginProblem> {
+    let staged = paths::join(&[staged_home, LOGIN]);
+    let login = paths::join(&[login_home, LOGIN]);
+    let problem = |text: String, is_kept: bool| Err(LoginProblem { failure: Failure::new(text), is_kept });
+    let entry = match files::link_entry(&staged) {
+        Ok(entry) => entry,
+        // It may still hold a login, for all that's known.
+        Err(failure) => return Err(LoginProblem { failure, is_kept: true }),
+    };
+    match entry.map(|entry| entry.kind) {
+        None | Some(Kind::Link) => return Ok(()),
+        Some(Kind::File) => {}
+        Some(_) => return problem(format!("CodexRunner: {} is neither the linked login nor a file", staged), false),
+    }
+    match saved(&staged, &login) {
+        Ok(target) => problem(
+            format!(
+                "CodexRunner: Codex replaced the linked login during the run; its credentials were saved to {} and {} was left as is — keep whichever is newer",
+                target, login
+            ),
+            false,
+        ),
+        Err(failure) => problem(
+            format!(
+                "CodexRunner: Codex replaced the linked login during the run and saving it next to {} failed ({}); the refreshed credentials were kept at {}",
+                login,
+                failure.message(),
+                staged
+            ),
+            true,
+        ),
+    }
+}
+
+#[unconfined]
+fn saved(staged: &str, login: &str) -> Outcome<String> {
+    let stamp = time::now().iso().replace([':', '.'], "-");
+    let id: String = time::uuid()?.chars().take(8).collect();
+    let target = format!("{}.agent-runtime-{}-{}", login, stamp, id);
+    files::write_new_private(&target, &files::read(staged)?)?;
+    Ok(target)
+}
+
+#[unconfined]
+fn is_file(path: &str) -> Outcome<bool> {
+    Ok(files::entry(path)?.is_some_and(|entry| entry.kind == Kind::File))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use platform::files::TemporaryFolder;
+
+    use crate::fake::done;
+
+    fn homes() -> (TemporaryFolder, TemporaryFolder) {
+        (done(TemporaryFolder::new("staged-")), done(TemporaryFolder::new("login-")))
+    }
+
+    #[test]
+    fn needs_a_login() {
+        let (_, login) = homes();
+        assert!(require_login(login.path(), true).is_ok());
+        assert!(require_login(login.path(), false).unwrap_err().message().contains("run `codex login` or set CODEX_API_KEY"));
+        done(files::write(&login.file("auth.json"), b"{}"));
+        assert!(require_login(login.path(), false).is_ok());
+    }
+
+    #[test]
+    fn writes_through_the_link() {
+        let (staged, login) = homes();
+        done(link_login(staged.path(), login.path()));
+        assert!(settle_login(staged.path(), login.path()).is_ok());
+        done(files::write(&login.file("auth.json"), b"old"));
+        done(link_login(staged.path(), login.path()));
+        done(files::write(&staged.file("auth.json"), b"new"));
+        assert!(settle_login(staged.path(), login.path()).is_ok());
+        assert_eq!(done(files::read_text(&login.file("auth.json"))), "new");
+    }
+
+    #[test]
+    fn saves_a_login_that_took_the_links_place() {
+        let (staged, login) = homes();
+        done(files::write(&login.file("auth.json"), b"old"));
+        done(files::write(&staged.file("auth.json"), b"new"));
+        let problem = settle_login(staged.path(), login.path()).unwrap_err();
+        assert!(!problem.is_kept && problem.failure.message().contains("keep whichever is newer"));
+        assert_eq!(done(files::read_text(&login.file("auth.json"))), "old");
+        let names = done(files::names(login.path()));
+        let saved = names.iter().find(|name| name.starts_with("auth.json.agent-runtime-")).unwrap();
+        assert_eq!(done(files::read_text(&login.file(saved))), "new");
+        assert_eq!(done(files::entry(&login.file(saved))).unwrap().mode, 0o600);
+        let lost = settle_login(staged.path(), &login.file("missing")).unwrap_err();
+        assert!(lost.is_kept && lost.failure.message().contains("the refreshed credentials were kept at"));
+    }
+}

@@ -23,6 +23,7 @@
 //!
 //! A field that isn't known fails, so that a typo can't turn something off.
 
+use agent::agent::CodingAgent;
 use agent::workspace::CommitIdentity;
 use data::failure::{fail, Outcome};
 use data::json::{Json, Object};
@@ -43,12 +44,6 @@ pub struct ToolRepo {
     pub repo: String,
     /// The repository's default one without it.
     pub branch: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum CodingAgent {
-    Codex,
-    ClaudeCode,
 }
 
 /// The Keychain's items.

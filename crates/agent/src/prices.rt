@@ -1,0 +1,355 @@
+//! What a run would have cost through the provider's API at list prices. It's an estimate: a subscription isn't charged
+//! by the token.
+
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::moment::Moment;
+
+use crate::usage::{text_list, ModelUsage, RequestUsage, Tokens, Usage, UNATTRIBUTED_MODEL};
+
+/// Millionths of a dollar.
+pub type Micros = u64;
+
+const MICROS_IN_A_DOLLAR: u64 = 1_000_000;
+
+/// Millionths of a dollar per million tokens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TokenPrices {
+    pub input: Micros,
+    pub cached_input: Micros,
+    pub cache_write: Micros,
+    pub output: Micros,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct ModelPrice {
+    pub model: String,
+    pub prices: TokenPrices,
+    /// What the prices assume.
+    pub basis: String,
+    /// For a request with more input than this many tokens. Without its prices, such a request can't be priced.
+    pub long_context: Option<(u64, Option<TokenPrices>)>,
+    pub source: String,
+    /// The day the prices were checked.
+    pub as_of: String,
+}
+
+/// The model, when its prices were checked, and those of input, of cached input and of output.
+const STANDARD_PRICES: [(&str, &str, [Micros; 3]); 8] = [
+    ("gpt-6.2-sol", "2026-12-04", [2_000_000, 100_000, 10_000_000]),
+    ("gpt-6.1-sol", "2026-10-08", [2_000_000, 100_000, 10_000_000]),
+    ("gpt-6-sol", "2026-10-08", [2_000_000, 200_000, 10_000_000]),
+    ("gpt-6-astra", "2026-10-08", [10_000_000, 1_000_000, 50_000_000]),
+    ("gpt-6-luna", "2026-10-08", [100_000, 10_000, 500_000]),
+    ("gpt-5.6-sol", "2026-10-08", [4_000_000, 400_000, 20_000_000]),
+    ("gpt-5.6-terra", "2026-10-08", [2_000_000, 200_000, 12_000_000]),
+    ("gpt-5.6-luna", "2026-10-08", [200_000, 20_000, 1_200_000]),
+];
+
+/// OpenAI's Standard prices, with no regional premium: https://developers.openai.com/api/docs/pricing. Above 272K tokens
+/// of input, the whole request costs twice as much for its input and half more for its output.
+pub fn standard_prices() -> Vec<ModelPrice> {
+    let price = |(model, as_of, [input, cached_input, output]): &(&str, &str, [Micros; 3])| ModelPrice {
+        model: model.to_string(),
+        prices: TokenPrices { input: *input, cached_input: *cached_input, cache_write: input.saturating_mul(5) / 4, output: *output },
+        basis: "OpenAI Standard API equivalent, request context tiers, no regional premium".to_string(),
+        long_context: Some((
+            272_000,
+            Some(TokenPrices {
+                input: input.saturating_mul(2),
+                cached_input: cached_input.saturating_mul(2),
+                cache_write: input.saturating_mul(5) / 2,
+                output: output.saturating_mul(3) / 2,
+            }),
+        )),
+        source: format!("https://developers.openai.com/api/docs/models/{}", model),
+        as_of: as_of.to_string(),
+    };
+    STANDARD_PRICES.iter().map(price).collect()
+}
+
+const PRICE_KEYS: [&str; 4] = ["inputPerMTok", "cachedInputPerMTok", "cacheWritePerMTok", "outputPerMTok"];
+const ENTRY_KEYS: [&str; 5] = ["basis", "longContextThresholdTokens", "longContext", "source", "asOf"];
+
+/// The prices in the user's own file, an object with each model's in dollars. `place` names the file.
+pub fn read_prices(value: &Json, place: &str) -> Outcome<Vec<ModelPrice>> {
+    let Some(entries) = value.as_object() else {
+        return fail(format!("{}: expected an object keyed by model id", place));
+    };
+    entries.entries().iter().map(|(model, entry)| read_price(model, entry, &format!("{}: {}", place, model))).collect()
+}
+
+fn read_price(model: &str, entry: &Json, place: &str) -> Outcome<ModelPrice> {
+    require_keys(entry, &[PRICE_KEYS.as_slice(), ENTRY_KEYS.as_slice()].concat(), place)?;
+    let text = |key: &str| match entry.get(key).and_then(|text| text.as_text()).filter(|text| !text.trim().is_empty()) {
+        Some(text) => Ok(text.to_string()),
+        None => fail(format!("{}: {} must be a non-empty string", place, key)),
+    };
+    let long_prices = match entry.get("longContext") {
+        Some(prices) => {
+            let place = format!("{}: longContext", place);
+            require_keys(prices, &PRICE_KEYS, &place)?;
+            Some(token_prices(prices, &place)?)
+        }
+        None => None,
+    };
+    let long_context = match entry.get("longContextThresholdTokens") {
+        Some(threshold) => match threshold.as_whole().filter(|threshold| *threshold > 0) {
+            Some(threshold) => Some((threshold, long_prices)),
+            None => return fail(format!("{}: longContextThresholdTokens must be a positive integer", place)),
+        },
+        None if long_prices.is_some() => return fail(format!("{}: longContext prices need longContextThresholdTokens", place)),
+        None => None,
+    };
+    let as_of = text("asOf")?;
+    if checked_on(&as_of).is_none_or(|checked| checked.day() != as_of) {
+        return fail(format!("{}: asOf must be the date the prices were checked, as YYYY-MM-DD", place));
+    }
+    Ok(ModelPrice { model: model.to_string(), prices: token_prices(entry, place)?, basis: text("basis")?, long_context, source: text("source")?, as_of })
+}
+
+fn require_keys(value: &Json, known: &[&str], place: &str) -> Outcome<()> {
+    let Some(object) = value.as_object() else {
+        return fail(format!("{}: expected an object", place));
+    };
+    let unknown: Vec<&str> = object.entries().iter().map(|(key, _)| key.as_str()).filter(|key| !known.contains(key)).collect();
+    if unknown.is_empty() { Ok(()) } else { fail(format!("{}: unknown keys {}", place, unknown.join(", "))) }
+}
+
+fn token_prices(value: &Json, place: &str) -> Outcome<TokenPrices> {
+    let price = |key: &str| match value.get(key).and_then(|price| price.as_number()).and_then(micros_of) {
+        Some(micros) => Ok(micros),
+        None => fail(format!("{}: {} must be a non-negative number", place, key)),
+    };
+    Ok(TokenPrices { input: price("inputPerMTok")?, cached_input: price("cachedInputPerMTok")?, cache_write: price("cacheWritePerMTok")?, output: price("outputPerMTok")? })
+}
+
+/// By its text, since a cast can't be proved exact.
+fn micros_of(dollars: f64) -> Option<Micros> {
+    format!("{:.6}", dollars).replace('.', "").parse().ok()
+}
+
+fn checked_on(as_of: &str) -> Option<Moment> {
+    Moment::read(&format!("{}T00:00:00Z", as_of))
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Cost {
+    /// Missing when a part of it can't be priced.
+    pub micros: Option<Micros>,
+    /// Whether it covers the whole run.
+    pub is_complete: bool,
+    pub by_model: Vec<ModelCost>,
+    pub gaps: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct ModelCost {
+    pub model: String,
+    pub micros: Option<Micros>,
+    pub price: Option<ModelPrice>,
+    pub long_context_requests: usize,
+}
+
+impl Cost {
+    fn of(micros: Option<Micros>, is_complete: bool, gaps: Vec<String>) -> Cost {
+        Cost { micros, is_complete, by_model: Vec::new(), gaps }
+    }
+
+    pub fn json(&self) -> Json {
+        let by_model = self.by_model.iter().map(|cost| {
+            let mut object = Object::of(vec![("model", Json::text(&cost.model)), ("usd", dollars_json(cost.micros))]);
+            if let Some(price) = &cost.price {
+                object.set("basis", Json::text(&price.basis));
+                object.set("source", Json::text(&price.source));
+                object.set("asOf", Json::text(&price.as_of));
+            }
+            if cost.long_context_requests > 0 {
+                object.set("longContextRequests", Json::count(cost.long_context_requests));
+            }
+            Json::Object(object)
+        });
+        let by_model = Json::List(by_model.collect());
+        let fields = vec![("usd", dollars_json(self.micros)), ("complete", Json::Bool(self.is_complete)), ("byModel", by_model), ("gaps", text_list(&self.gaps))];
+        Json::Object(Object::of(fields))
+    }
+}
+
+pub fn dollars_json(micros: Option<Micros>) -> Json {
+    micros.map_or(Json::Null, |micros| {
+        // By its text, since a cast can't be proved exact.
+        let text = format!("{}.{:06}", micros / MICROS_IN_A_DOLLAR, micros % MICROS_IN_A_DOLLAR);
+        text.parse().map_or(Json::Null, Json::Number)
+    })
+}
+
+/// Prices checked longer ago than this still price a run, and it says so.
+const STALE_AFTER_DAYS: i64 = 90;
+
+pub fn cost_of(usage: &Usage, prices: &[ModelPrice], now: Moment) -> Cost {
+    if usage.tokens.is_none() {
+        return Cost::of(None, false, vec!["no token counts, so no cost estimate".to_string()]);
+    }
+    if usage.models.is_empty() {
+        return Cost::of(Some(0), usage.is_complete, Vec::new());
+    }
+    let mut gaps = Vec::new();
+    let by_model: Vec<ModelCost> = usage.models.iter().map(|model| model_cost(model, prices, now, &mut gaps)).collect();
+    let mut micros = Some(0u64);
+    for cost in &by_model {
+        micros = micros.zip(cost.micros).map(|(total, more)| total.saturating_add(more));
+    }
+    Cost { micros, is_complete: micros.is_some() && usage.is_complete, by_model, gaps }
+}
+
+fn model_cost(usage: &ModelUsage, prices: &[ModelPrice], now: Moment, gaps: &mut Vec<String>) -> ModelCost {
+    let unpriced = ModelCost { model: usage.model.clone(), micros: None, price: None, long_context_requests: 0 };
+    if usage.model == UNATTRIBUTED_MODEL {
+        gaps.push(format!("{} tokens aren't tied to a model, so they can't be priced", usage.tokens.total));
+        return unpriced;
+    }
+    let Some(price) = prices.iter().find(|price| price.model == usage.model) else {
+        gaps.push(format!("no price for {}", usage.model));
+        return unpriced;
+    };
+    let mut cost = ModelCost { price: Some(price.clone()), ..unpriced };
+    // In millionths of a millionth, to round only once.
+    let mut total = Some(0u64);
+    for request in &usage.requests {
+        match request_cost(request, price) {
+            Ok((more, is_long)) => {
+                total = total.map(|total| total.saturating_add(more));
+                cost.long_context_requests = cost.long_context_requests.saturating_add(usize::from(is_long));
+            }
+            Err(reason) => {
+                gaps.push(format!("{}: {}", usage.model, reason));
+                total = None;
+                break;
+            }
+        }
+    }
+    cost.micros = total.map(|total| total.saturating_add(MICROS_IN_A_DOLLAR / 2) / MICROS_IN_A_DOLLAR);
+    if is_stale(price, now) {
+        gaps.push(format!("{}: prices checked on {}, over {} days ago", usage.model, price.as_of, STALE_AFTER_DAYS));
+    }
+    cost
+}
+
+fn is_stale(price: &ModelPrice, now: Moment) -> bool {
+    let limit = checked_on(&price.as_of).and_then(|checked| checked.plus_days(STALE_AFTER_DAYS));
+    limit.is_none_or(|limit| now.day() > limit.day())
+}
+
+/// A request's cost, in millionths of a millionth of a dollar, and whether it had the prices for a long context.
+fn request_cost(request: &RequestUsage, price: &ModelPrice) -> Result<(u64, bool), String> {
+    let tokens = request.tokens;
+    if tokens.cached_input.saturating_add(tokens.cache_write_input) > tokens.input {
+        return Err("a request has more cached and cache-write input tokens than input tokens, so it can't be priced".to_string());
+    }
+    if tokens.reasoning_output > tokens.output {
+        return Err("a request has more reasoning tokens than output tokens, so it can't be priced".to_string());
+    }
+    match price.long_context {
+        Some((threshold, _)) if tokens.input > threshold && !request.is_exact => Err(format!(
+            "a usage entry folding several requests has {} input tokens, over the {}-token long-context threshold, and can't be split per request",
+            tokens.input, threshold
+        )),
+        Some((threshold, Some(prices))) if tokens.input > threshold => Ok((cost_at(tokens, &prices), true)),
+        Some((threshold, None)) if tokens.input > threshold => Err(format!(
+            "a request with {} input tokens is over the {}-token long-context threshold and no long-context prices are configured",
+            tokens.input, threshold
+        )),
+        _ => Ok((cost_at(tokens, &price.prices), false)),
+    }
+}
+
+fn cost_at(tokens: Tokens, prices: &TokenPrices) -> u64 {
+    let uncached = tokens.input.saturating_sub(tokens.cached_input).saturating_sub(tokens.cache_write_input);
+    let parts = [(uncached, prices.input), (tokens.cached_input, prices.cached_input), (tokens.cache_write_input, prices.cache_write), (tokens.output, prices.output)];
+    parts.iter().fold(0, |total: u64, (count, price)| total.saturating_add(count.saturating_mul(*price)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::texts;
+
+    fn price(model: &str, long_context: Option<(u64, Option<TokenPrices>)>) -> ModelPrice {
+        let prices = TokenPrices { input: 2_000_000, cached_input: 500_000, cache_write: 2_500_000, output: 10_000_000 };
+        ModelPrice { model: model.to_string(), prices, basis: "standard".to_string(), long_context, source: "test".to_string(), as_of: "2026-01-01".to_string() }
+    }
+
+    const LONG: TokenPrices = TokenPrices { input: 4_000_000, cached_input: 1_000_000, cache_write: 5_000_000, output: 20_000_000 };
+
+    fn prices() -> Vec<ModelPrice> {
+        vec![price("a", None), price("long", Some((1000, Some(LONG)))), price("short", Some((1000, None)))]
+    }
+
+    fn request(input: u64, cached: u64, written: u64, output: u64, reasoning: u64) -> RequestUsage {
+        RequestUsage { tokens: Tokens::of([input, cached, written, output, reasoning, input + output]), is_exact: true }
+    }
+
+    fn cost(models: Vec<(&str, Vec<RequestUsage>)>, day: &str) -> Cost {
+        let mut usage = Usage::none("codex", None, None, 1);
+        usage.models = models.into_iter().map(|(model, requests)| ModelUsage::of(model, requests)).collect();
+        cost_of(&usage, &prices(), Moment::read(&format!("{}T12:00:00Z", day)).unwrap())
+    }
+
+    #[test]
+    fn prices_each_kind_of_token() {
+        let cost = cost(vec![("a", vec![request(1_000_000, 200_000, 100_000, 50_000, 20_000)])], "2026-01-15");
+        assert_eq!(
+            cost.json().compact(),
+            r#"{"usd":2.25,"complete":true,"byModel":[{"model":"a","usd":2.25,"basis":"standard","source":"test","asOf":"2026-01-01"}],"gaps":[]}"#
+        );
+    }
+
+    #[test]
+    fn prices_a_long_context() {
+        let long = cost(vec![("long", vec![request(1000, 0, 0, 0, 0), request(500_000, 0, 0, 0, 0)])], "2026-01-15");
+        assert_eq!((long.micros, long.by_model[0].long_context_requests), (Some(2_002_000), 1));
+        let folded = cost(vec![("long", vec![RequestUsage { is_exact: false, ..request(2000, 0, 0, 0, 0) }])], "2026-01-15");
+        assert_eq!((folded.micros, folded.is_complete), (None, false));
+        assert!(cost(vec![("short", vec![request(2000, 0, 0, 1, 0)])], "2026-01-15").gaps[0].ends_with("and no long-context prices are configured"));
+        assert_eq!(folded.gaps, texts(&["long: a usage entry folding several requests has 2000 input tokens, over the 1000-token long-context threshold, and can't be split per request"]));
+    }
+
+    #[test]
+    fn reads_the_users_prices() {
+        let read = |text: &str| read_prices(&Json::parse(text).unwrap(), "p").map_err(|failure| failure.message().to_string());
+        let entry = r#""inputPerMTok":2,"cachedInputPerMTok":0.5,"cacheWritePerMTok":2.5,"outputPerMTok":10,"basis":"standard","source":"test""#;
+        let long = r#""longContextThresholdTokens":1000,"longContext":{"inputPerMTok":4,"cachedInputPerMTok":1,"cacheWritePerMTok":5,"outputPerMTok":20}"#;
+        assert_eq!(read(&format!(r#"{{"a":{{{entry},"asOf":"2026-01-01"}},"long":{{{entry},"asOf":"2026-01-01",{long}}}}}"#)), Ok(prices()[..2].to_vec()));
+        assert_eq!(read(&format!(r#"{{"a":{{{entry},"asOf":"2026-02-30"}}}}"#)), Err("p: a: asOf must be the date the prices were checked, as YYYY-MM-DD".to_string()));
+        assert_eq!(read(r#"{"a":{"price":1}}"#), Err("p: a: unknown keys price".to_string()));
+        assert_eq!(read(&format!(r#"{{"a":{{{},"asOf":"2026-01-01"}}}}"#, entry.replace("0.5", "-1"))), Err("p: a: cachedInputPerMTok must be a non-negative number".to_string()));
+    }
+
+    #[test]
+    fn has_the_usual_prices() {
+        let prices = standard_prices();
+        let sol = prices.iter().find(|price| price.model == "gpt-5.6-luna").unwrap();
+        assert_eq!(sol.prices, TokenPrices { input: 200_000, cached_input: 20_000, cache_write: 250_000, output: 1_200_000 });
+        assert_eq!(sol.long_context, Some((272_000, Some(TokenPrices { input: 400_000, cached_input: 40_000, cache_write: 500_000, output: 1_800_000 }))));
+    }
+
+    #[test]
+    fn says_what_it_cant_price() {
+        let partly = cost(vec![("a", vec![request(1_000_000, 0, 0, 0, 0)]), ("x", vec![request(1, 0, 0, 1, 0)]), (UNATTRIBUTED_MODEL, vec![request(40, 0, 0, 2, 0)])], "2026-01-15");
+        assert_eq!((partly.micros, partly.by_model[0].micros), (None, Some(2_000_000)));
+        assert_eq!(partly.gaps, texts(&["no price for x", "42 tokens aren't tied to a model, so they can't be priced"]));
+        assert!(cost(vec![("a", vec![request(10, 8, 5, 1, 0)])], "2026-01-15").gaps[0].contains("more cached and cache-write"));
+        assert!(cost(vec![("a", vec![request(10, 0, 0, 1, 2)])], "2026-01-15").gaps[0].contains("more reasoning tokens"));
+    }
+
+    #[test]
+    fn says_when_the_prices_are_old() {
+        assert!(cost(vec![("a", vec![request(1, 0, 0, 0, 0)])], "2026-04-01").gaps.is_empty());
+        assert_eq!(cost(vec![("a", vec![request(1, 0, 0, 0, 0)])], "2026-04-02").gaps, texts(&["a: prices checked on 2026-01-01, over 90 days ago"]));
+    }
+
+    #[test]
+    fn costs_nothing_without_calls() {
+        assert_eq!(cost(Vec::new(), "2026-01-15"), Cost::of(Some(0), true, Vec::new()));
+    }
+}

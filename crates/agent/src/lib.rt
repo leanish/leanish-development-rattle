@@ -1,9 +1,27 @@
 #![targets("x86_64-linux")]
 //! What a tool needs to have an agent change a repository: GitHub, the working copy and the agent's own program.
 
+pub mod agent;
+pub mod capture;
+pub mod claude;
+pub mod claude_stream;
+pub mod codex;
+pub mod codex_arguments;
+pub mod codex_login;
+pub mod codex_models;
+pub mod codex_quota;
 pub mod github;
+pub mod isolation;
 pub mod issues;
 pub mod log;
+pub mod prices;
+pub mod redaction;
+pub mod report;
+pub mod rollouts;
+pub mod run_skill;
+pub mod schema;
+pub mod skill;
+pub mod usage;
 pub mod workspace;
 
 #[cfg(test)]

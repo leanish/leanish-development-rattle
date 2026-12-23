@@ -1,0 +1,38 @@
+//! Keeping the secrets that a run was given out of what it tells.
+
+/// A secret's value, and the name that stands for it.
+#[derive(Clone, Drop)]
+pub struct Secret {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Clone, Drop)]
+pub struct Redactor {
+    /// The longest first, for when one is a part of another.
+    secrets: Vec<Secret>,
+}
+
+impl Redactor {
+    pub fn new(secrets: &[Secret]) -> Redactor {
+        let mut kept: Vec<Secret> = secrets.iter().filter(|secret| !secret.value.is_empty()).cloned().collect();
+        kept.sort_by(|left, right| right.value.len().cmp(&left.value.len()));
+        Redactor { secrets: kept }
+    }
+
+    pub fn redacted(&self, text: &str) -> String {
+        self.secrets.iter().fold(text.to_string(), |text, secret| text.replace(secret.value.as_str(), &format!("<redacted:{}>", secret.name)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_each_secret() {
+        let secret = |name: &str, value: &str| Secret { name: name.to_string(), value: value.to_string() };
+        let redactor = Redactor::new(&[secret("SHORT", "abc"), secret("LONG", "abcdef"), secret("EMPTY", "")]);
+        assert_eq!(redactor.redacted("abc abcdef x"), "<redacted:SHORT> <redacted:LONG> x");
+    }
+}

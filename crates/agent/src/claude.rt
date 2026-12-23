@@ -1,0 +1,436 @@
+//! Running a skill with Claude Code, in its own sandbox. No settings of the user's or the repository's are read, nor any
+//! instructions, memories, hooks or connected services: a run only gets what's here.
+
+use std::time::Instant;
+
+use data::failure::{fail, Failure, Outcome};
+use data::json::{Json, Object};
+use data::ordered::distinct;
+use pattern::pattern;
+use platform::files::{self, Kind};
+use platform::machine::Machine;
+use platform::process::{Command, Environment};
+use platform::{paths, time};
+
+use crate::agent::{milliseconds_since, require_unset, Call, Ran, Reply};
+use crate::capture::capture;
+use crate::claude_stream::ClaudeStream;
+use crate::isolation::{given_value, home_of};
+use crate::redaction::Redactor;
+use crate::skill::{staged, PLUGIN};
+use crate::usage::{text_list, Usage};
+
+const PROGRAM: &str = "claude";
+const AGENT: &str = "claude-code";
+
+/// Tools that it never gets, as Codex has none like them. They publish, message, schedule or read the web, leave the
+/// working copy, or start agents that choose their own model.
+const DENIED_TOOLS: [&str; 21] = [
+    "Artifact",
+    "ArtifactComments",
+    "ArtifactData",
+    "ShareOnboardingGuide",
+    "DesignSync",
+    "PushNotification",
+    "SendMessage",
+    "RemoteTrigger",
+    "CronCreate",
+    "CronDelete",
+    "ScheduleWakeup",
+    "Workflow",
+    "WebFetch",
+    "WebSearch",
+    "EnterWorktree",
+    "ExitWorktree",
+    "ListAgents",
+    "Monitor",
+    "Task",
+    "Agent",
+    "PublishPlugin",
+];
+
+/// The sandbox's proxy is told in `HTTPS_PROXY`, with a password. Java doesn't read that, so the commands' shell gives it
+/// the same as properties.
+const PROXY_FOR_JAVA: &str = include_str!("proxy_for_java.zsh");
+
+#[unconfined]
+pub fn run(machine: &dyn Machine, call: &Call<'_>) -> Ran {
+    let started = Instant::now();
+    let mut stream = ClaudeStream::new();
+    let mut has_started = false;
+    let reply = cleaned_run(machine, call, &mut stream, &mut has_started);
+    let milliseconds = milliseconds_since(started);
+    let requested_model = Some(call.model.to_string());
+    if !has_started {
+        return Ran { reply, usage: Usage::none(AGENT, requested_model, None, milliseconds) };
+    }
+    let used = stream.usage();
+    let usage = Usage {
+        agent: AGENT,
+        requested_model,
+        model: stream.model(),
+        milliseconds,
+        is_complete: used.is_complete,
+        tokens: used.tokens(),
+        models: used.models.clone(),
+        provider_cost: used.cost,
+        quota: used.quota.clone(),
+        gaps: used.gaps.clone(),
+    };
+    Ran { reply, usage }
+}
+
+/// Runs it, and removes what the session saved in the user's home.
+#[unconfined]
+fn cleaned_run(machine: &dyn Machine, call: &Call<'_>, stream: &mut ClaudeStream, has_started: &mut bool) -> Outcome<Reply> {
+    // It would move the login and the session's files to where they aren't looked for.
+    require_unset(machine.environment(), "CLAUDE_CONFIG_DIR", "unset it so the CLI uses ~/.claude")?;
+    call.check()?;
+    require_literal(&call.policy.read_denied, "readDenied")?;
+    require_literal(&call.git_paths(), "a working copy's git metadata")?;
+    files::make_private_folders(&call.policy.build_cache)?;
+    let home = home_of(machine.environment())?;
+    let session = time::uuid()?;
+    let project = paths::join(&[home, ".claude/projects", &NOT_IN_A_NAME.replace_all(&files::real_path(&call.copy.path)?, |_| "-".to_string())]);
+    let session_folder = paths::join(&[&project, &session]);
+    let reply = Run { machine, call, home, session: &session, session_folder: &session_folder }.reply(stream, has_started);
+    let removed = files::remove(&session_folder);
+    // Another session may still be using it.
+    if files::names_if_there(&project).is_ok_and(|names| names.is_some_and(|names| names.is_empty())) {
+        let _ = files::remove(&project);
+    }
+    match (reply, removed) {
+        (Ok(_), Err(failure)) => {
+            fail(format!("ClaudeCodeRunner: the run ended, but cleaning up failed: the session's saved outputs ({})", failure.message()))
+        }
+        (reply, _) => reply,
+    }
+}
+
+pattern!(NOT_IN_A_NAME, r"[^A-Za-z0-9]", "");
+
+#[derive(Drop)]
+struct Run<'a> {
+    machine: &'a dyn Machine,
+    call: &'a Call<'a>,
+    home: &'a str,
+    session: &'a str,
+    /// Where Claude Code keeps the session's long outputs.
+    session_folder: &'a str,
+}
+
+/// How much of a reason that Claude Code gives is told: its end.
+const MOST_REASON: usize = 2000;
+
+impl Run<'_> {
+    #[unconfined]
+    fn reply(&self, stream: &mut ClaudeStream, has_started: &mut bool) -> Outcome<Reply> {
+        let call = self.call;
+        let staged = staged(call.skill)?;
+        let environment = self.environment(staged.path())?;
+        let settings = Json::Object(self.settings()?).compact();
+        let prompt = self.prompt();
+        let arguments = [
+            "--print",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--session-id",
+            self.session,
+            "--no-session-persistence",
+            "--setting-sources",
+            "",
+            "--strict-mcp-config",
+            "--permission-mode",
+            "acceptEdits",
+            "--permission-prompts",
+            "none",
+            "--plugin-dir",
+            staged.path(),
+            "--settings",
+            &settings,
+            "--model",
+            call.model,
+            "--effort",
+            // The lowest one that it knows.
+            if call.effort == "minimal" { "low" } else { call.effort },
+            "--",
+            &prompt,
+        ];
+        let command = Command::new(PROGRAM, &arguments).within(&call.copy.path).with_environment(environment).limited_to(call.time_limit);
+        let redactor = Redactor::new(std::slice::from_ref(call.read_token));
+        *has_started = true;
+        let captured = capture(self.machine, &command, "ClaudeCodeRunner", &redactor, |line| stream.accept(line));
+        let captured = captured.map_err(|failure| {
+            // It says why on its output, which the failure's own text doesn't have.
+            let reason = without_proxy_password(stream.answer().map_or("", |answer| answer.text.as_str()));
+            let detail = if reason.is_empty() { String::new() } else { format!("; the CLI reported: {}", end_of(&reason)) };
+            Failure::new(format!("{}{}", without_proxy_password(failure.message()), detail))
+        })?;
+        let Some(answer) = stream.answer() else {
+            return fail("ClaudeCodeRunner: the CLI ended without a result event".to_string());
+        };
+        let text = without_proxy_password(&answer.text);
+        if answer.is_error {
+            return fail(format!("ClaudeCodeRunner: the run ended with {}: {}", answer.kind, end_of(&text)));
+        }
+        Ok(Reply {
+            text,
+            errors_tail: captured.errors_tail.as_ref().map(|tail| without_proxy_password(tail)),
+            model: stream.model().filter(|model| model != call.model),
+        })
+    }
+
+    #[unconfined]
+    fn environment(&self, staged: &str) -> Outcome<Environment> {
+        let mut environment = self.call.environment(self.machine, staged)?;
+        let shell = given_value(&environment, "ZDOTDIR").unwrap_or(staged).to_string();
+        files::write(&paths::join(&[&shell, ".zshenv"]), PROXY_FOR_JAVA.as_bytes())?;
+        // A command must end before the run does, so that the agent can still tell.
+        let command_limit = (self.call.time_limit.as_millis().saturating_mul(12) / 14).to_string();
+        // It would win over the settings.
+        environment.remove("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
+        for (name, value) in [
+            ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
+            ("DISABLE_AUTOUPDATER", "1"),
+            ("BASH_DEFAULT_TIMEOUT_MS", command_limit.as_str()),
+            ("BASH_MAX_TIMEOUT_MS", command_limit.as_str()),
+            ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1"),
+        ] {
+            environment.insert(name.to_string(), value.to_string());
+        }
+        Ok(environment)
+    }
+
+    /// Claude Code leaves out a skill's settings when it loads it, and the answer's schema is there.
+    fn prompt(&self) -> String {
+        let skill = self.call.skill;
+        let mut parts = vec![format!("/{}:{}", PLUGIN, skill.name)];
+        if !self.call.input.is_empty() {
+            parts.push(self.call.input.to_string());
+        }
+        parts.push(format!(
+            "The skill's frontmatter (not shown to you) defines its answer: end your final message with one ```json block valid against this JSON Schema.\n```json\n{}\n```",
+            skill.output_schema.pretty("  ")
+        ));
+        parts.join("\n")
+    }
+
+    #[unconfined]
+    fn settings(&self) -> Outcome<Object> {
+        let policy = self.call.policy;
+        let git_paths = self.call.git_paths();
+        let claude_home = paths::join(&[self.home, ".claude"]);
+        let mut writable = vec![policy.build_cache.clone()];
+        writable.extend(temporary_folders(self.machine.environment())?);
+        let mut places = Object::of(vec![
+            ("allowWrite", text_list(&writable)),
+            ("denyWrite", text_list(&git_paths)),
+            ("denyRead", text_list(&policy.read_denied)),
+        ]);
+        // The model is told where a long output was saved, so the commands may read that.
+        if policy.read_denied.contains(&claude_home) {
+            places.set("allowRead", text_list(&[self.session_folder.to_string()]));
+        }
+        let mut denied = Vec::new();
+        // The file tools can't leave the working copy anyway. A rule about its own folder would also hide the session's
+        // outputs from them.
+        for path in policy.read_denied.iter().filter(|path| **path != claude_home) {
+            denied.extend(read_rules(path)?);
+        }
+        denied.push(format!("Edit(/{}/**)", self.call.copy.metadata));
+        denied.push(format!("Edit(/{})", paths::join(&[&self.call.copy.path, ".git"])));
+        denied.extend(DENIED_TOOLS.iter().map(|tool| tool.to_string()));
+        let network = Object::of(vec![("allowedDomains", text_list(&["*".to_string()])), ("allowLocalBinding", Json::Bool(true))]);
+        let sandbox = Object::of(vec![
+            ("enabled", Json::Bool(true)),
+            ("failIfUnavailable", Json::Bool(true)),
+            ("allowUnsandboxedCommands", Json::Bool(false)),
+            ("autoAllowBashIfSandboxed", Json::Bool(true)),
+            ("filesystem", Json::Object(places)),
+            ("network", Json::Object(network)),
+            // `gh` and Node ask macOS's own service whether to trust a certificate.
+            ("enableWeakerNetworkIsolation", Json::Bool(true)),
+        ]);
+        // Every command runs in the sandbox. Without this it still asks about some, and nobody answers.
+        let permissions = Object::of(vec![("allow", text_list(&["Bash".to_string()])), ("deny", text_list(&denied))]);
+        let mut settings = Object::of(vec![("sandbox", Json::Object(sandbox)), ("permissions", Json::Object(permissions))]);
+        for (name, value) in common_settings(&claude_home) {
+            settings.set(name, value);
+        }
+        Ok(settings)
+    }
+}
+
+fn common_settings(claude_home: &str) -> Vec<(&'static str, Json)> {
+    let object = |name: &str, value: Json| Json::Object(Object::of(vec![(name, value)]));
+    let instructions = ["**/CLAUDE.md".to_string(), "**/CLAUDE.local.md".to_string(), paths::join(&[claude_home, "CLAUDE.md"])];
+    vec![
+        // Above it, Haiku costs several times more.
+        ("modelSettings", object("claude-haiku-5-5", object("autoCompactWindow", Json::count(100_000)))),
+        // The skill says to read the repository's own.
+        ("claudeMdExcludes", text_list(&instructions)),
+        ("includeCoAuthoredBy", Json::Bool(false)),
+        ("attribution", Json::Object(Object::of(vec![("commit", Json::text("")), ("pr", Json::text(""))]))),
+        ("autoMemoryEnabled", Json::Bool(false)),
+        ("disableAllHooks", Json::Bool(true)),
+        ("disableClaudeAiConnectors", Json::Bool(true)),
+        // They may read files or call services as they start, outside of the sandbox.
+        ("disableBundledSkills", Json::Bool(true)),
+        // That keeps this one.
+        ("enabledPlugins", object("cc-plugin-plugin-authoring@builtin", Json::Bool(false))),
+    ]
+}
+
+pattern!(GLOB, r"[*?\[\]{}!\\]", "");
+
+/// Claude Code reads its rules' paths as patterns, so one with such a character would deny something else.
+fn require_literal(paths: &[String], what: &str) -> Outcome<()> {
+    match paths.iter().find(|path| GLOB.test(path)) {
+        Some(path) => {
+            fail(format!("ClaudeCodeRunner: {} '{}' has a glob character, which Claude Code's permission rules would read as a pattern", what, path))
+        }
+        None => Ok(()),
+    }
+}
+
+/// The rules that deny a file, or a folder with all it holds. Both when it isn't there yet.
+#[unconfined]
+fn read_rules(path: &str) -> Outcome<Vec<String>> {
+    let (file, folder) = (format!("Read(/{})", path), format!("Read(/{}/**)", path));
+    Ok(match files::entry(path)?.map(|entry| entry.kind) {
+        None => vec![file, folder],
+        Some(Kind::Folder) => vec![folder],
+        Some(_) => vec![file],
+    })
+}
+
+#[unconfined]
+fn temporary_folders(environment: &Environment) -> Outcome<Vec<String>> {
+    let mut folders = Vec::new();
+    for folder in [given_value(environment, "TMPDIR").unwrap_or("/tmp"), "/tmp"] {
+        folders.push(files::real_path_if_there(folder)?.unwrap_or(folder.to_string()));
+    }
+    Ok(distinct(folders))
+}
+
+pattern!(PROXY_PROPERTY, r#"(proxy(?:User|Password)=)[^\s"\\]+"#, "");
+// It splits at the first colon that it can, so a long run of them takes no longer.
+pattern!(USER_IN_ADDRESS, r#"(//)[^\s/@"\\][^\s/@"\\:]*:[^\s/@"\\]+@"#, "");
+
+/// `text` without the password of the sandbox's proxy, which Java shows as it starts.
+fn without_proxy_password(text: &str) -> String {
+    let text = PROXY_PROPERTY.replace_all(text, |found| format!("{}<redacted>", found.group_or_empty(1)));
+    USER_IN_ADDRESS.replace_all(&text, |found| format!("{}<redacted>@", found.group_or_empty(1)))
+}
+
+fn end_of(text: &str) -> String {
+    let extra = text.chars().count().saturating_sub(MOST_REASON);
+    text.chars().skip(extra).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, texts, Stage};
+    use crate::usage::Tokens;
+
+    const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"result":"the answer","modelUsage":{"m":{"inputTokens":9,"outputTokens":5}}}"#;
+
+    fn stage(events: &str, then: &str) -> Stage {
+        let stage = Stage::new();
+        done(files::write(&stage.folder.file("events"), events.as_bytes()));
+        stage.install("claude", &format!(
+            r#"{{ echo "CWD=$PWD"; echo "ENV=[$GH_TOKEN][$MY_SECRET][$BASH_MAX_TIMEOUT_MS][$CLAUDE_CODE_AUTO_COMPACT_WINDOW]"; head -1 "$ZDOTDIR/.zshenv"; for a in "$@"; do printf 'ARG=%s\n' "$a"; done; }} > "$RECORD"
+cat "$(dirname "$RECORD")/events"
+{then}"#
+        ));
+        stage
+    }
+
+    fn settings_of(record: &str) -> Json {
+        let line = record.lines().skip_while(|line| *line != "ARG=--settings").nth(1).unwrap();
+        done(Json::parse(line.strip_prefix("ARG=").unwrap()))
+    }
+
+    #[test]
+    fn runs_the_skill_in_the_sandbox() {
+        let stage = stage(&format!("{}\n", RESULT), "echo note >&2");
+        done(files::make_folders(&stage.folder.file("home/.claude")));
+        let ran = stage.run(run, "m", "minimal");
+        assert_eq!(done(ran.reply), Reply { text: "the answer".to_string(), errors_tail: Some("note\n".to_string()), model: None });
+        assert_eq!((ran.usage.is_complete, ran.usage.tokens.map(|tokens| tokens.total)), (true, Some(14)));
+        let record = stage.record();
+        assert!(record.contains("ENV=[read-token][][720000][]\nif [[ -n \"${HTTPS_PROXY:-}\" ]]; then\n"));
+        assert!(record.contains("ARG=--setting-sources\nARG=\nARG=--strict-mcp-config\nARG=--permission-mode\nARG=acceptEdits\n"));
+        assert!(record.contains("ARG=--model\nARG=m\nARG=--effort\nARG=low\nARG=--\nARG=/agent-runtime-staged:ask\nquestion: why\nThe skill's frontmatter"));
+        let settings = settings_of(&record);
+        let git = [stage.copy.metadata.clone(), format!("{}/.git", stage.copy.path)];
+        assert_eq!(settings.dig(&["sandbox", "filesystem", "denyWrite"]), Some(&text_list(&git)));
+        assert_eq!(settings.dig(&["sandbox", "failIfUnavailable"]), Some(&Json::Bool(true)));
+        let denied = settings.dig(&["permissions", "deny"]).unwrap().as_list().unwrap().clone();
+        assert!(denied.contains(&Json::Text(format!("Edit(/{}/**)", stage.copy.metadata))) && denied.contains(&Json::text("WebFetch")));
+    }
+
+    #[test]
+    fn opens_only_the_sessions_folder_of_a_denied_home() {
+        let mut stage = stage(&format!("{}\n", RESULT), "");
+        let home = stage.folder.file("home");
+        let (claude, missing) = (format!("{home}/.claude"), format!("{home}/missing"));
+        done(files::make_folders(&claude));
+        stage.policy.read_denied = vec![claude.clone(), missing.clone()];
+        done(stage.run(run, "m", "low").reply);
+        let settings = settings_of(&stage.record());
+        let opened = settings.dig(&["sandbox", "filesystem", "allowRead"]).unwrap().as_list().unwrap()[0].as_text().unwrap().to_string();
+        assert!(opened.starts_with(&format!("{claude}/projects/-")));
+        let denied = settings.dig(&["permissions", "deny"]).unwrap().as_list().unwrap().clone();
+        assert_eq!(denied[..2].to_vec(), vec![Json::Text(format!("Read(/{missing})")), Json::Text(format!("Read(/{missing}/**)"))]);
+    }
+
+    #[test]
+    fn removes_what_the_session_saved() {
+        let stage = stage(&format!("{}\n", RESULT), r#"while [ "$1" != --session-id ]; do shift; done
+mkdir -p "$HOME/.claude/projects/$(echo "$PWD" | sed 's/[^A-Za-z0-9]/-/g')/$2""#);
+        done(stage.run(run, "m", "low").reply);
+        assert_eq!(done(files::names(&stage.folder.file("home/.claude/projects"))), texts(&[]));
+    }
+
+    #[test]
+    fn says_why_a_run_failed() {
+        let failure = |events: &str, then: &str| stage(events, then).run(run, "m", "low").reply.unwrap_err().message().to_string();
+        let limited = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["limit; proxyPassword=s3cret"]}"#;
+        assert_eq!(
+            failure(limited, "exit 1"),
+            "ClaudeCodeRunner: 'claude' exited with code 1; stderr tail: ; the CLI reported: limit; proxyPassword=<redacted>"
+        );
+        assert_eq!(failure(limited, ""), "ClaudeCodeRunner: the run ended with error_during_execution: limit; proxyPassword=<redacted>");
+        assert_eq!(failure("", ""), "ClaudeCodeRunner: the CLI ended without a result event");
+    }
+
+    #[test]
+    fn refuses_what_it_couldnt_deny() {
+        let mut stage = stage("", "");
+        stage.policy.read_denied = texts(&["/x/secrets[1]"]);
+        let ran = stage.run(run, "m", "low");
+        assert!(ran.reply.unwrap_err().message().contains("readDenied '/x/secrets[1]' has a glob character"));
+        assert_eq!(ran.usage.tokens, Some(Tokens::NONE));
+        stage.machine.environment.insert("CLAUDE_CONFIG_DIR".to_string(), "/s3cret".to_string());
+        assert_eq!(stage.run(run, "m", "low").reply.unwrap_err().message(), "CLAUDE_CONFIG_DIR isn't supported; unset it so the CLI uses ~/.claude");
+    }
+
+    #[test]
+    fn hides_the_proxys_password() {
+        let cases = [
+            ("http://u:p@h", "http://<redacted>@h"),
+            ("//a:b:c@h", "//<redacted>@h"),
+            ("//:p@h", "//:p@h"),
+            ("//u@h", "//u@h"),
+            ("x //a:b@h and //c:d@h", "x //<redacted>@h and //<redacted>@h"),
+            ("//a:b//c:d@h", "//a:b//<redacted>@h"),
+            ("proxyUser=srt.x proxyPassword=y", "proxyUser=<redacted> proxyPassword=<redacted>"),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(without_proxy_password(text), expected);
+        }
+    }
+}

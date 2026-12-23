@@ -1,0 +1,564 @@
+//! What a Codex run consumed, from the session files that it leaves in its home: the run's own session, and one for each
+//! agent that it started.
+//!
+//! Their format is Codex's own and may change. This reads it as seen in versions 0.159 and 0.160, and whatever it doesn't
+//! know is a gap. A session's requests come from its usage records. Its readings of a running total only check them, or
+//! stand in when there are none, which makes the counts partial, since readings alone have been seen to miss requests.
+
+use std::collections::BTreeMap;
+
+use data::failure::Outcome;
+use data::json::Json;
+use data::order::{by_locale, sorted};
+use data::ordered::{distinct, Ordered};
+use pattern::pattern;
+use platform::files::{self, Kind};
+use platform::paths;
+
+use crate::usage::{by_model, sum, LimitReading, ModelUsage, RequestUsage, Tokens, Window, WindowReading, UNATTRIBUTED_MODEL};
+
+#[derive(Debug, PartialEq, Drop)]
+pub struct RolloutUsage {
+    pub models: Vec<ModelUsage>,
+    /// The latest reading of each limit.
+    pub limits: Vec<LimitReading>,
+    /// How many sessions were counted.
+    pub sessions: usize,
+    /// Whether the counts cover all the files.
+    pub is_clean: bool,
+    pub gaps: Vec<String>,
+}
+
+#[derive(Clone, Drop)]
+pub struct RolloutFile {
+    pub name: String,
+    pub content: String,
+}
+
+pattern!(ROLLOUT_NAME, r"^rollout-.*\.jsonl$", "");
+
+/// Every session file in a Codex home.
+#[unconfined]
+pub fn rollout_files(codex_home: &str) -> Outcome<Vec<RolloutFile>> {
+    let root = paths::join(&[codex_home, "sessions"]);
+    let mut folders = vec![String::new()];
+    let mut found = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for name in files::names_if_there(&paths::join(&[&root, &folder]))?.unwrap_or_default() {
+            let path = if folder.is_empty() { name.clone() } else { paths::join(&[&folder, &name]) };
+            match files::link_entry(&paths::join(&[&root, &path]))?.map(|entry| entry.kind) {
+                Some(Kind::Folder) => folders.push(path),
+                Some(Kind::File) if ROLLOUT_NAME.test(&name) => found.push(path),
+                _ => {}
+            }
+        }
+    }
+    let mut read = Vec::new();
+    for name in sorted(found) {
+        read.push(RolloutFile { content: files::read_text(&paths::join(&[&root, &name]))?, name });
+    }
+    Ok(read)
+}
+
+/// The model of a request, or why it has none.
+#[derive(Clone, Debug, PartialEq, Drop)]
+enum Attribution {
+    Model(String),
+    /// The one that the run asked for, if it did.
+    BeforeAnyTurn,
+    Several,
+    UnknownTurn,
+}
+
+impl Attribution {
+    fn reason(&self) -> &'static str {
+        match self {
+            Attribution::Model(_) | Attribution::BeforeAnyTurn => "came before any turn named its model",
+            Attribution::Several => "fold several requests across a model switch",
+            Attribution::UnknownTurn => "belong to a turn that names no model",
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Record {
+    line: usize,
+    thread: Option<String>,
+    turn: Option<String>,
+    response: Option<String>,
+    usage: Tokens,
+    thread_total: Option<Tokens>,
+}
+
+/// One session file as it's read.
+#[derive(Drop)]
+struct Session {
+    name: String,
+    id: Option<String>,
+    parent: Option<String>,
+    model: Option<String>,
+    turn_models: BTreeMap<String, String>,
+    /// The models since the last reading, and the one that it was under.
+    models_since_reading: Vec<String>,
+    last_total: Option<Tokens>,
+    records: Vec<Record>,
+    reading_requests: Vec<(Attribution, RequestUsage)>,
+    /// With when each was, which may be missing.
+    limits: Vec<(String, LimitReading)>,
+    /// What may make its tokens incomplete.
+    problems: Vec<String>,
+    limit_problems: Vec<String>,
+}
+
+/// What the files say. `asked_model` is the one for requests that come before any turn names one.
+pub fn rollout_usage(files: &[RolloutFile], asked_model: Option<&str>) -> RolloutUsage {
+    if files.is_empty() {
+        let gaps = vec!["Codex left no session file, so its usage is unknown".to_string()];
+        return RolloutUsage { models: Vec::new(), limits: Vec::new(), sessions: 0, is_clean: false, gaps };
+    }
+    let mut sessions: Vec<(Session, Vec<(Attribution, RequestUsage)>)> = Vec::new();
+    for file in files {
+        let mut session = Session::read(file);
+        let requests = session.requests();
+        sessions.push((session, requests));
+    }
+    let mut gaps: Vec<String> = sessions.iter().flat_map(|(session, _)| named(&session.name, &session.problems)).collect();
+    let counted = counted_sessions(&sessions, &mut gaps);
+    let is_clean = gaps.is_empty();
+    let requests = counted.iter().flat_map(|(_, requests)| requests.iter().cloned()).collect();
+    let models = models_of(requests, asked_model, &mut gaps);
+    gaps.extend(counted.iter().flat_map(|(session, _)| named(&session.name, &session.limit_problems)));
+    RolloutUsage { models, limits: latest_limits(&counted), sessions: counted.len(), is_clean, gaps }
+}
+
+fn named(name: &str, problems: &[String]) -> Vec<String> {
+    problems.iter().map(|problem| format!("{}: {}", name, problem)).collect()
+}
+
+impl Session {
+    fn read(file: &RolloutFile) -> Session {
+        let mut session = Session {
+            name: file.name.clone(),
+            id: None,
+            parent: None,
+            model: None,
+            turn_models: BTreeMap::new(),
+            models_since_reading: Vec::new(),
+            last_total: None,
+            records: Vec::new(),
+            reading_requests: Vec::new(),
+            limits: Vec::new(),
+            problems: Vec::new(),
+            limit_problems: Vec::new(),
+        };
+        let mut lines = file.content.split('\n').enumerate().peekable();
+        while let Some((at, line)) = lines.next() {
+            let number = at.saturating_add(1);
+            if line.trim().is_empty() {
+                continue;
+            }
+            match Json::parse(line) {
+                Ok(event @ Json::Object(_)) => session.accept(&event, number),
+                _ if lines.peek().is_none() => session.problems.push("the last line is cut off (Codex stopped mid-write)".to_string()),
+                _ => session.problems.push(format!("line {} is not JSON", number)),
+            }
+        }
+        if session.id.is_none() {
+            session.problems.push("no session id (session_meta), so it can't be linked to the run".to_string());
+        }
+        session
+    }
+
+    fn accept(&mut self, event: &Json, line: usize) {
+        let Some(payload) = event.get("payload").filter(|payload| payload.as_object().is_some()) else {
+            return;
+        };
+        match event.get("type").and_then(|kind| kind.as_text()) {
+            Some("session_meta") => {
+                self.id = text(payload, &["id"]);
+                self.parent = text(payload, &["parent_thread_id"]).or_else(|| text(payload, &["source", "subagent", "thread_spawn", "parent_thread_id"]));
+            }
+            Some("turn_context") => self.accept_turn(payload),
+            Some("token_usage_record") => match counts(payload.get("usage")) {
+                Some(usage) => self.records.push(Record {
+                    line,
+                    thread: text(payload, &["thread_id"]),
+                    turn: text(payload, &["turn_id"]),
+                    response: text(payload, &["response_id"]),
+                    usage,
+                    thread_total: counts(payload.get("thread_token_usage")),
+                }),
+                None => self.problems.push(format!("line {} has a usage record without a valid usage", line)),
+            },
+            Some("event_msg") if text(payload, &["type"]).as_deref() == Some("token_count") => {
+                if let Some(limits) = present(payload.get("rate_limits")) {
+                    match limit_reading(limits) {
+                        Ok(reading) => self.limits.push((text(event, &["timestamp"]).unwrap_or_default(), reading)),
+                        Err(problem) => self.limit_problems.push(format!("line {} has {}", line, problem)),
+                    }
+                }
+                if let Some(info) = present(payload.get("info")) {
+                    self.accept_reading(info, line);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn accept_turn(&mut self, payload: &Json) {
+        if let Some(model) = text(payload, &["model"]) {
+            self.model = Some(model);
+        }
+        let Some(model) = self.model.clone() else {
+            return;
+        };
+        if let Some(turn) = text(payload, &["turn_id"]) {
+            self.turn_models.insert(turn, model.clone());
+        }
+        self.models_since_reading.push(model);
+    }
+
+    /// A reading's growth since the last one is a request's, or that of several.
+    fn accept_reading(&mut self, info: &Json, line: usize) {
+        let Some(total) = counts(info.get("total_token_usage")) else {
+            self.problems.push(format!("line {} has a token reading without a valid cumulative usage", line));
+            return;
+        };
+        let growth = total.beyond(self.last_total.unwrap_or(Tokens::NONE));
+        self.last_total = Some(total);
+        let Ok(growth) = growth else {
+            self.problems.push(format!("line {}: the cumulative usage went down; the requests before it are counted, the drop isn't", line));
+            return;
+        };
+        if growth.total == 0 && growth.input == 0 && growth.output == 0 {
+            return;
+        }
+        let is_exact = counts(info.get("last_token_usage")) == Some(growth);
+        let attribution = if !is_exact && distinct(self.models_since_reading.clone()).len() > 1 {
+            Attribution::Several
+        } else {
+            self.model.clone().map_or(Attribution::BeforeAnyTurn, Attribution::Model)
+        };
+        self.reading_requests.push((attribution, RequestUsage { tokens: growth, is_exact }));
+        self.models_since_reading = self.model.clone().into_iter().collect();
+    }
+
+    fn requests(&mut self) -> Vec<(Attribution, RequestUsage)> {
+        if self.records.is_empty() {
+            if !self.reading_requests.is_empty() {
+                self.problems.push("only cumulative readings, no per-request usage records, and readings alone have been seen to miss requests".to_string());
+            }
+            return self.reading_requests.clone();
+        }
+        let mut seen: Vec<&String> = Vec::new();
+        let mut requests = Vec::new();
+        for record in &self.records {
+            if let Some(response) = &record.response {
+                if seen.contains(&response) {
+                    continue;
+                }
+                seen.push(response);
+            }
+            if record.thread.is_some() && self.id.is_some() && record.thread != self.id {
+                self.problems.push(format!("line {} has a usage record of another thread, not counted", record.line));
+                continue;
+            }
+            let model = record.turn.as_ref().and_then(|turn| self.turn_models.get(turn));
+            let attribution = model.map_or(Attribution::UnknownTurn, |model| Attribution::Model(model.clone()));
+            requests.push((attribution, RequestUsage { tokens: record.usage, is_exact: true }));
+        }
+        let counted = sum(requests.iter().map(|(_, request)| request.tokens));
+        if let Some(total) = self.records.iter().rev().find_map(|record| record.thread_total) {
+            if total != counted {
+                self.problems.push(format!("the usage records add up to {} tokens but the thread's running total says {}", counted.total, total.total));
+            }
+        }
+        if let Some(reading) = self.last_total {
+            if reading.total > counted.total {
+                self.problems.push(format!("the cumulative readings show {} tokens, more than the {} the usage records add up to", reading.total, counted.total));
+            }
+        }
+        requests
+    }
+}
+
+type ReadSession = (Session, Vec<(Attribution, RequestUsage)>);
+
+/// The one without a parent and those that descend from it.
+fn counted_sessions<'a>(sessions: &'a [ReadSession], gaps: &mut Vec<String>) -> Vec<&'a ReadSession> {
+    let known: Vec<&ReadSession> = sessions.iter().filter(|(session, _)| session.id.is_some()).collect();
+    let roots: Vec<&ReadSession> = known.iter().filter(|(session, _)| session.parent.is_none()).copied().collect();
+    let [root] = roots.as_slice() else {
+        gaps.push(if roots.is_empty() {
+            "no root session (one without a parent) among Codex's session files, so none is counted".to_string()
+        } else {
+            format!("{} root sessions among Codex's session files where one was expected, so none is counted", roots.len())
+        });
+        return Vec::new();
+    };
+    let mut counted = vec![*root];
+    let mut left: Vec<&ReadSession> = known.iter().filter(|(session, _)| session.id != root.0.id).copied().collect();
+    loop {
+        let (next, others): (Vec<&ReadSession>, Vec<&ReadSession>) =
+            left.iter().copied().partition(|(session, _)| counted.iter().any(|(parent, _)| session.parent == parent.id));
+        left = others;
+        if next.is_empty() {
+            break;
+        }
+        counted.extend(next);
+    }
+    if !left.is_empty() {
+        gaps.push(format!("{} session file(s) don't descend from the root session and weren't counted", left.len()));
+    }
+    counted
+}
+
+fn models_of(requests: Vec<(Attribution, RequestUsage)>, asked_model: Option<&str>, gaps: &mut Vec<String>) -> Vec<ModelUsage> {
+    let mut unattributed: Ordered<usize> = Ordered::new();
+    let mut tied = Vec::new();
+    for (attribution, request) in requests {
+        let model = match (&attribution, asked_model) {
+            (Attribution::Model(model), _) => model.clone(),
+            (Attribution::BeforeAnyTurn, Some(model)) => model.to_string(),
+            _ => {
+                let count = unattributed.get_or_add(attribution.reason(), || 0);
+                *count = count.saturating_add(1);
+                UNATTRIBUTED_MODEL.to_string()
+            }
+        };
+        tied.push((model, request));
+    }
+    for (reason, count) in unattributed.entries() {
+        gaps.push(format!("{} request(s) {}, so their tokens can't be tied to a model or priced", count, reason));
+    }
+    by_model(tied)
+}
+
+/// Each limit's latest reading. Of two at the same moment, the one that comes later in the files is.
+fn latest_limits(sessions: &[&ReadSession]) -> Vec<LimitReading> {
+    let mut readings: Vec<&(String, LimitReading)> = sessions.iter().flat_map(|(session, _)| session.limits.iter()).collect();
+    readings.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut latest: Ordered<LimitReading> = Ordered::new();
+    for (_, reading) in readings {
+        latest.set(&reading.limit, reading.clone());
+    }
+    let mut latest = latest.into_values();
+    latest.sort_by(|left, right| by_locale(&left.limit, &right.limit));
+    latest
+}
+
+fn limit_reading(limits: &Json) -> Result<LimitReading, String> {
+    let Some(limit) = text(limits, &["limit_id"]) else {
+        return Err("rate limits without a bucket id".to_string());
+    };
+    let mut windows = Vec::new();
+    for window in Window::BOTH {
+        let Some(raw) = present(limits.get(window.name())) else {
+            continue;
+        };
+        let number = |name: &str| raw.get(name).and_then(|value| value.as_number());
+        let Some(used_percent) = number("used_percent") else {
+            return Err(format!("a malformed {} rate-limit window", window.name()));
+        };
+        windows.push(WindowReading { window, used_percent, minutes: number("window_minutes"), resets_at: number("resets_at") });
+    }
+    Ok(LimitReading { limit, plan: text(limits, &["plan_type"]), windows })
+}
+
+/// Codex's counts. The one for cache writes is newer than the others, and may be missing.
+fn counts(value: Option<&Json>) -> Option<Tokens> {
+    let value = value?;
+    let count = |name: &str| value.get(name).and_then(|count| count.as_whole());
+    let written = match present(value.get("cache_write_input_tokens")) {
+        Some(written) => written.as_whole()?,
+        None => 0,
+    };
+    Some(Tokens {
+        input: count("input_tokens")?,
+        cached_input: count("cached_input_tokens")?,
+        cache_write_input: written,
+        output: count("output_tokens")?,
+        reasoning_output: count("reasoning_output_tokens")?,
+        total: count("total_tokens")?,
+    })
+}
+
+pub fn present(value: Option<&Json>) -> Option<&Json> {
+    value.filter(|value| !value.is_null())
+}
+
+/// The text at `keys`, unless it's empty.
+pub fn text(value: &Json, keys: &[&str]) -> Option<String> {
+    value.dig(keys).and_then(|value| value.as_text()).filter(|text| !text.is_empty()).map(|text| text.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use platform::files::TemporaryFolder;
+
+    use crate::fake::{done, texts};
+
+    /// Input, cached input and output.
+    type Counts = (u64, u64, u64);
+
+    fn usage_text(counts: Counts) -> String {
+        let (input, cached, output) = counts;
+        format!(r#"{{"input_tokens":{input},"cached_input_tokens":{cached},"output_tokens":{output},"reasoning_output_tokens":0,"total_tokens":{}}}"#, input + output)
+    }
+
+    fn session(id: &str, parent: Option<&str>) -> String {
+        let parent = parent.map_or(String::new(), |parent| format!(r#","source":{{"subagent":{{"thread_spawn":{{"parent_thread_id":"{parent}"}}}}}}"#));
+        format!(r#"{{"type":"session_meta","payload":{{"id":"{id}"{parent}}}}}"#)
+    }
+
+    fn turn(model: &str) -> String {
+        format!(r#"{{"type":"turn_context","payload":{{"turn_id":"turn-{model}","model":"{model}"}}}}"#)
+    }
+
+    fn record(thread: &str, turn: &str, response: &str, usage: Counts, total: Counts) -> String {
+        format!(
+            r#"{{"type":"token_usage_record","payload":{{"thread_id":"{thread}","turn_id":"turn-{turn}","response_id":"{response}","usage":{},"thread_token_usage":{}}}}}"#,
+            usage_text(usage),
+            usage_text(total)
+        )
+    }
+
+    fn reading(total: Counts, last: Counts) -> String {
+        format!(
+            r#"{{"type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{},"last_token_usage":{}}},"rate_limits":null}}}}"#,
+            usage_text(total),
+            usage_text(last)
+        )
+    }
+
+    fn limits(time: &str, id: &str, percent: u32) -> String {
+        format!(
+            r#"{{"timestamp":"{time}","type":"event_msg","payload":{{"type":"token_count","info":null,"rate_limits":{{"limit_id":"{id}","plan_type":"team","primary":{{"used_percent":{percent},"window_minutes":300,"resets_at":1900000000}},"secondary":null}}}}}}"#
+        )
+    }
+
+    fn file(name: &str, lines: &[String]) -> RolloutFile {
+        RolloutFile { name: name.to_string(), content: format!("{}\n", lines.join("\n")) }
+    }
+
+    fn inputs(usage: &RolloutUsage) -> Vec<(String, u64, usize)> {
+        usage.models.iter().map(|model| (model.model.clone(), model.tokens.input, model.requests.len())).collect()
+    }
+
+    #[test]
+    fn adds_a_session_and_the_agents_it_started() {
+        let root = file(
+            "a",
+            &[
+                session("r", None),
+                turn("sol"),
+                limits("1", "codex", 10),
+                record("r", "sol", "1", (1000, 200, 100), (1000, 200, 100)),
+                reading((1000, 200, 100), (1000, 200, 100)),
+                record("r", "sol", "2", (2000, 1000, 50), (3000, 1200, 150)),
+                // Recorded twice.
+                record("r", "sol", "2", (2000, 1000, 50), (3000, 1200, 150)),
+                limits("3", "codex", 12),
+            ],
+        );
+        let child = file("b", &[session("c", Some("r")), turn("luna"), record("c", "luna", "3", (500, 0, 40), (500, 0, 40)), limits("2", "codex", 11), limits("2", "premium", 3)]);
+        let grandchild = file("c", &[session("g", Some("c")), turn("luna"), record("g", "luna", "4", (70, 0, 7), (70, 0, 7))]);
+        let usage = rollout_usage(&[grandchild, root, child], None);
+        assert_eq!((usage.gaps.clone(), usage.is_clean, usage.sessions), (Vec::new(), true, 3));
+        assert_eq!(inputs(&usage), vec![("luna".to_string(), 570, 2), ("sol".to_string(), 3000, 2)]);
+        let read: Vec<(String, f64)> = usage.limits.iter().map(|limit| (limit.limit.clone(), limit.windows[0].used_percent)).collect();
+        assert_eq!(read, vec![("codex".to_string(), 12.0), ("premium".to_string(), 3.0)]);
+    }
+
+    #[test]
+    fn checks_the_records() {
+        let gaps = |lines: &[String]| {
+            let start = [session("r", None), turn("m"), record("r", "m", "1", (100, 0, 1), (100, 0, 1))];
+            let usage = rollout_usage(&[file("a", &[start.as_slice(), lines].concat())], None);
+            assert!(!usage.is_clean);
+            usage.gaps.clone()
+        };
+        assert_eq!(gaps(&[record("r", "m", "2", (100, 0, 1), (150, 0, 1))]), texts(&["a: the usage records add up to 202 tokens but the thread's running total says 151"]));
+        assert_eq!(gaps(&[reading((300, 0, 3), (200, 0, 2))]), texts(&["a: the cumulative readings show 303 tokens, more than the 101 the usage records add up to"]));
+        assert_eq!(gaps(&[record("x", "m", "2", (5, 0, 1), (100, 0, 1))]), texts(&["a: line 4 has a usage record of another thread, not counted"]));
+        assert_eq!(gaps(&[r#"{"type":"token_usage_record","payload":{"usage":null}}"#.to_string()]), texts(&["a: line 4 has a usage record without a valid usage"]));
+    }
+
+    #[test]
+    fn counts_what_it_cant_tie_to_a_model() {
+        let usage = rollout_usage(&[file("a", &[session("r", None), turn("m"), record("r", "gone", "1", (100, 0, 1), (100, 0, 1))])], Some("m"));
+        assert_eq!((inputs(&usage), usage.is_clean), (vec![(UNATTRIBUTED_MODEL.to_string(), 100, 1)], true));
+        assert_eq!(usage.gaps, texts(&["1 request(s) belong to a turn that names no model, so their tokens can't be tied to a model or priced"]));
+    }
+
+    const READINGS_ONLY: &str = "a: only cumulative readings, no per-request usage records, and readings alone have been seen to miss requests";
+
+    #[test]
+    fn falls_back_to_the_readings() {
+        let lines = [session("r", None), turn("sol"), reading((100, 0, 10), (100, 0, 10)), reading((100, 0, 10), (100, 0, 10)), turn("astra"), reading((300, 0, 30), (200, 0, 20))];
+        let usage = rollout_usage(&[file("a", &lines)], None);
+        assert_eq!(inputs(&usage), vec![("astra".to_string(), 200, 1), ("sol".to_string(), 100, 1)]);
+        assert_eq!((usage.is_clean, usage.gaps.clone()), (false, texts(&[READINGS_ONLY])));
+        // Several requests in one reading, across two models.
+        let lines = [session("r", None), turn("sol"), reading((100, 0, 10), (100, 0, 10)), turn("astra"), reading((400, 0, 40), (150, 0, 15))];
+        let usage = rollout_usage(&[file("a", &lines)], None);
+        assert_eq!(inputs(&usage), vec![("sol".to_string(), 100, 1), (UNATTRIBUTED_MODEL.to_string(), 300, 1)]);
+        assert!(usage.gaps[1].starts_with("1 request(s) fold several requests across a model switch"));
+        // Before any turn.
+        let early = [file("a", &[session("r", None), reading((100, 0, 10), (100, 0, 10))])];
+        assert_eq!(inputs(&rollout_usage(&early, Some("asked")))[0].0, "asked");
+        assert!(rollout_usage(&early, None).gaps[1].starts_with("1 request(s) came before any turn named its model"));
+    }
+
+    #[test]
+    fn says_what_it_cant_read() {
+        let lines = [
+            session("r", None),
+            turn("m"),
+            "not json".to_string(),
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":null}}}"#.to_string(),
+            reading((100, 0, 10), (100, 0, 10)),
+            reading((50, 0, 5), (50, 0, 5)),
+            reading((80, 0, 8), (30, 0, 3)),
+            r#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":null}}}"#.to_string(),
+        ];
+        let usage = rollout_usage(&[file("a", &lines)], None);
+        assert_eq!(usage.models[0].tokens.input, 130);
+        assert_eq!(
+            usage.gaps,
+            texts(&[
+                "a: line 3 is not JSON",
+                "a: line 4 has a token reading without a valid cumulative usage",
+                "a: line 6: the cumulative usage went down; the requests before it are counted, the drop isn't",
+                READINGS_ONLY,
+                "a: line 8 has rate limits without a bucket id",
+            ])
+        );
+        let mut cut = file("a", &[session("r", None)]);
+        cut.content.push_str("{\"type\":\"tok");
+        assert_eq!(rollout_usage(&[cut], None).gaps, texts(&["a: the last line is cut off (Codex stopped mid-write)"]));
+        assert_eq!(rollout_usage(&[], None).gaps, texts(&["Codex left no session file, so its usage is unknown"]));
+    }
+
+    #[test]
+    fn counts_only_the_runs_sessions() {
+        let one = |id: &str, parent: Option<&str>| file(id, &[session(id, parent)]);
+        assert_eq!(rollout_usage(&[one("a", None), one("b", None)], None).gaps, texts(&["2 root sessions among Codex's session files where one was expected, so none is counted"]));
+        assert_eq!(rollout_usage(&[one("a", Some("gone"))], None).gaps, texts(&["no root session (one without a parent) among Codex's session files, so none is counted"]));
+        let stray = rollout_usage(&[one("a", None), one("b", Some("gone"))], None);
+        assert_eq!((stray.sessions, stray.gaps.clone()), (1, texts(&["1 session file(s) don't descend from the root session and weren't counted"])));
+    }
+
+    #[test]
+    fn finds_the_files() {
+        let home = done(TemporaryFolder::new("rollouts-"));
+        assert!(done(rollout_files(home.path())).is_empty());
+        done(files::make_folders(&home.file("sessions/2026/01")));
+        for name in ["2026/01/rollout-b.jsonl", "2026/01/rollout-a.jsonl", "2026/01/notes.txt"] {
+            done(files::write(&home.file(&format!("sessions/{}", name)), name.as_bytes()));
+        }
+        let found: Vec<String> = done(rollout_files(home.path())).iter().map(|file| format!("{} {}", file.name, file.content)).collect();
+        assert_eq!(found, texts(&["2026/01/rollout-a.jsonl 2026/01/rollout-a.jsonl", "2026/01/rollout-b.jsonl 2026/01/rollout-b.jsonl"]));
+    }
+}

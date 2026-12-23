@@ -1,0 +1,234 @@
+//! What an agent's commands may not read, and the environment they run in.
+
+use data::failure::{fail, Outcome};
+use data::ordered::distinct;
+use platform::files;
+use platform::paths;
+use platform::process::Environment;
+
+use crate::workspace::CommitIdentity;
+
+/// Where a home usually keeps credentials and private settings: keys, logins, and the shell's startup files and history.
+const SENSITIVE_HOME_PATHS: [&str; 24] = [
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".codex",
+    ".claude",
+    ".claude.json",
+    ".config",
+    ".netrc",
+    ".npmrc",
+    ".gitconfig",
+    ".git-credentials",
+    ".docker",
+    ".kube",
+    ".gradle",
+    ".m2",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".zsh_history",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_history",
+    ".profile",
+    "Library/Keychains",
+];
+
+#[derive(Drop)]
+pub struct IsolationSettings<'a> {
+    /// Who the tool's commits are by, and so the agent's own ones in tests.
+    pub identity: &'a CommitIdentity,
+    /// More paths that the agent's commands may not read.
+    pub read_deny: &'a [String],
+    /// The folder with the guards, which comes first in the `PATH` of the agent's commands, and only of theirs.
+    pub guards: &'a str,
+    /// The repository's release age, for npm.
+    pub release_age_days: u32,
+    /// The npm packages it doesn't apply to.
+    pub release_age_exclude: &'a [String],
+    /// Where build tools keep their caches, instead of in the home, whose files later builds would run.
+    pub build_cache: &'a str,
+}
+
+/// How an agent's commands are isolated, whichever agent it is.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct IsolationPolicy {
+    pub read_denied: Vec<String>,
+    /// What's added to the environment that they'd have.
+    pub environment: Environment,
+    pub build_cache: String,
+    /// The folder with Codex's own login.
+    pub login_home: String,
+}
+
+/// The policy on the machine whose variables are `environment`. The denied paths are the sensitive ones that are there,
+/// `read_deny`, and Codex's login: whatever a command reads reaches the model's provider.
+#[unconfined]
+pub fn isolation_policy(settings: &IsolationSettings<'_>, environment: &Environment) -> Outcome<IsolationPolicy> {
+    let given: Vec<&str> = settings.read_deny.iter().map(|path| path.as_str()).chain([settings.guards, settings.build_cache]).collect();
+    if let Some(path) = given.iter().find(|path| !path.starts_with('/')) {
+        return fail(format!("isolation paths must be absolute; got '{}'", path));
+    }
+    // npm splits its variable on commas.
+    if let Some(pattern) = settings.release_age_exclude.iter().find(|pattern| pattern.trim().is_empty() || pattern.contains(',')) {
+        return fail(format!("releaseAgeExclude patterns must be non-empty and have no comma; got '{}'", pattern));
+    }
+    let home = home_of(environment)?;
+    let login_home = match given_value(environment, "CODEX_HOME") {
+        Some(folder) => folder.to_string(),
+        None => paths::join(&[home, ".codex"]),
+    };
+    if !login_home.starts_with('/') {
+        return fail(format!("CODEX_HOME must be absolute; got '{}'", login_home));
+    }
+    let mut denied = Vec::new();
+    for path in SENSITIVE_HOME_PATHS {
+        let path = paths::join(&[home, path]);
+        if files::entry(&path)?.is_some() {
+            denied.push(path);
+        }
+    }
+    denied.extend(settings.read_deny.iter().cloned());
+    let login = paths::join(&[&login_home, "auth.json"]);
+    let real_login = files::real_path_if_there(&login)?;
+    denied.push(login);
+    denied.extend(real_login);
+    Ok(IsolationPolicy {
+        read_denied: distinct(denied),
+        environment: command_environment(settings, given_value(environment, "PATH")),
+        build_cache: settings.build_cache.to_string(),
+        login_home,
+    })
+}
+
+/// The home's git and npm settings, which can't be read, are replaced. The system's git settings are left out too, since
+/// their credential helper would ask the Keychain.
+fn command_environment(settings: &IsolationSettings<'_>, path: Option<&str>) -> Environment {
+    let identity = settings.identity;
+    let path = path.map_or(settings.guards.to_string(), |path| format!("{}:{}", settings.guards, path));
+    let days = settings.release_age_days.to_string();
+    let mut environment: Environment = [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        // Its default is under the home too.
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "core.excludesFile"),
+        ("GIT_CONFIG_VALUE_0", "/dev/null"),
+        ("npm_config_userconfig", "/dev/null"),
+        ("npm_config_ignore_scripts", "true"),
+        ("npm_config_min_release_age", days.as_str()),
+        ("PATH", path.as_str()),
+        ("GIT_AUTHOR_NAME", identity.name.as_str()),
+        ("GIT_AUTHOR_EMAIL", identity.email.as_str()),
+        ("GIT_COMMITTER_NAME", identity.name.as_str()),
+        ("GIT_COMMITTER_EMAIL", identity.email.as_str()),
+    ]
+    .iter()
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .collect();
+    if !settings.release_age_exclude.is_empty() {
+        environment.insert("npm_config_min_release_age_exclude".to_string(), settings.release_age_exclude.join(","));
+    }
+    environment
+}
+
+/// The variables that put the build tools' caches in `build_cache`.
+pub fn cache_environment(build_cache: &str) -> Environment {
+    let place = |name: &str, folder: &str| (name.to_string(), paths::join(&[build_cache, folder]));
+    Environment::from([place("GRADLE_USER_HOME", "gradle"), place("npm_config_cache", "npm")])
+}
+
+/// The user's home folder.
+pub fn home_of(environment: &Environment) -> Outcome<&str> {
+    match given_value(environment, "HOME") {
+        Some(home) if home.starts_with('/') => Ok(home),
+        _ => fail("HOME must be the user's home folder".to_string()),
+    }
+}
+
+/// A variable's value, unless it's empty.
+pub fn given_value<'a>(environment: &'a Environment, name: &str) -> Option<&'a str> {
+    environment.get(name).map(|value| value.as_str()).filter(|value| !value.is_empty())
+}
+
+/// Whether `path` is below `parent`. Both are absolute.
+pub fn is_inside(path: &str, parent: &str) -> bool {
+    let relative = paths::relative(parent, path);
+    !relative.is_empty() && relative != ".." && !relative.starts_with("../")
+}
+
+/// Refuses a path that an agent works in but can't read. Below a denied folder the system refuses to resolve real paths
+/// too, which breaks tools even where the path itself could be read.
+pub fn require_outside_denied(paths: &[String], denied: &[String], what: &str) -> Outcome<()> {
+    for path in paths {
+        if let Some(root) = denied.iter().find(|root| *root == path || is_inside(path, root)) {
+            return fail(format!("{} {} is inside the read-denied {}; tools can't resolve paths under a denied directory — move it outside", what, path, root));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use platform::files::TemporaryFolder;
+
+    use crate::fake::{done, texts};
+
+    fn identity() -> CommitIdentity {
+        CommitIdentity { name: "Bot".to_string(), email: "bot@example.com".to_string() }
+    }
+
+    fn settings<'a>(identity: &'a CommitIdentity, deny: &'a [String], exclude: &'a [String]) -> IsolationSettings<'a> {
+        IsolationSettings { identity, read_deny: deny, guards: "/guard", release_age_days: 7, release_age_exclude: exclude, build_cache: "/cache" }
+    }
+
+    fn variables(pairs: &[(&str, &str)]) -> Environment {
+        pairs.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect()
+    }
+
+    #[test]
+    fn denies_what_the_home_has_and_the_login() {
+        let home = done(TemporaryFolder::new("home-"));
+        done(files::make_folders(&home.file(".ssh")));
+        done(files::make_folders(&home.file("real")));
+        done(files::make_folders(&home.file(".codex")));
+        done(files::write(&home.file("real/login"), b"{}"));
+        done(files::link(&home.file("real/login"), &home.file(".codex/auth.json")));
+        let deny = texts(&["/private/notes"]);
+        let policy = done(isolation_policy(&settings(&identity(), &deny, &[]), &variables(&[("HOME", home.path()), ("PATH", "/bin")])));
+        let expected = vec![home.file(".ssh"), home.file(".codex"), "/private/notes".to_string(), home.file(".codex/auth.json"), done(files::real_path(&home.file("real/login")))];
+        assert_eq!(policy.read_denied, expected);
+        assert_eq!(policy.login_home, home.file(".codex"));
+        assert_eq!((policy.environment["PATH"].as_str(), policy.environment["GIT_AUTHOR_EMAIL"].as_str()), ("/guard:/bin", "bot@example.com"));
+        assert!(!policy.environment.contains_key("npm_config_min_release_age_exclude"));
+        // A login elsewhere stays denied, even before it's there.
+        let elsewhere = done(isolation_policy(&settings(&identity(), &[], &texts(&["@a/*", "@b/*"])), &variables(&[("HOME", home.path()), ("CODEX_HOME", "/logins")])));
+        assert_eq!(elsewhere.read_denied, vec![home.file(".ssh"), home.file(".codex"), "/logins/auth.json".to_string()]);
+        assert_eq!((elsewhere.environment["PATH"].as_str(), elsewhere.environment["npm_config_min_release_age_exclude"].as_str()), ("/guard", "@a/*,@b/*"));
+    }
+
+    #[test]
+    fn refuses_settings_that_mean_something_else() {
+        let refusal = |deny: &[&str], exclude: &[&str], home: &str| {
+            let identity = identity();
+            let (deny, exclude) = (texts(deny), texts(exclude));
+            isolation_policy(&settings(&identity, &deny, &exclude), &variables(&[("HOME", home)])).unwrap_err().message().to_string()
+        };
+        assert_eq!(refusal(&["notes"], &[], "/h"), "isolation paths must be absolute; got 'notes'");
+        assert_eq!(refusal(&[], &["a,b"], "/h"), "releaseAgeExclude patterns must be non-empty and have no comma; got 'a,b'");
+        assert_eq!(refusal(&[], &[], ""), "HOME must be the user's home folder");
+    }
+
+    #[test]
+    fn keeps_the_work_out_of_denied_folders() {
+        let denied = texts(&["/home/me/.config"]);
+        assert!(require_outside_denied(&texts(&["/home/me/.configs/a", "/home/me"]), &denied, "working copy").is_ok());
+        for path in ["/home/me/.config", "/home/me/.config/a/b"] {
+            let failure = require_outside_denied(&texts(&[path]), &denied, "working copy").unwrap_err();
+            assert_eq!(failure.message(), format!("working copy {} is inside the read-denied /home/me/.config; tools can't resolve paths under a denied directory — move it outside", path));
+        }
+    }
+}
