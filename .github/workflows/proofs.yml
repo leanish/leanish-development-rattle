@@ -1,0 +1,89 @@
+name: proofs
+
+# Proves every crate and runs its tests. This is where a verdict comes from: tools/rattle.sh only tries.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: proofs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  library:
+    name: Rattle's library
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch Rattle and its compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(cat toolchain/RATTLE_COMMIT)
+          git init --quiet rattle-source
+          git -C rattle-source fetch --quiet --depth 1 https://github.com/anthropics/rattle.git "$commit"
+          git -C rattle-source checkout --quiet FETCH_HEAD
+          gh release download "rattle-toolchain-${commit:0:12}" --pattern '*.tar.zst'
+          sha256sum --check toolchain/SHA256
+          tar --zstd -xf rattle-toolchain-x86_64-linux.tar.zst -C "$RUNNER_TEMP"
+          install -D -m 755 "$RUNNER_TEMP/rattle-toolchain/rattle" rattle-source/rattle/build/rattle
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/bazel-disk
+          key: library-${{ hashFiles('toolchain/RATTLE_COMMIT', 'toolchain/SHA256') }}
+
+      - name: Check the logic and the library's contracts
+        run: bazel build --disk_cache="$HOME/bazel-disk" //crates/pattern:pattern.dev
+
+  crate:
+    needs: library
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [pattern, data, codec, platform, versions, gate, probe]
+    name: ${{ matrix.crate }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch Rattle and its compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(cat toolchain/RATTLE_COMMIT)
+          git init --quiet rattle-source
+          git -C rattle-source fetch --quiet --depth 1 https://github.com/anthropics/rattle.git "$commit"
+          git -C rattle-source checkout --quiet FETCH_HEAD
+          gh release download "rattle-toolchain-${commit:0:12}" --pattern '*.tar.zst'
+          sha256sum --check toolchain/SHA256
+          tar --zstd -xf rattle-toolchain-x86_64-linux.tar.zst -C "$RUNNER_TEMP"
+          install -D -m 755 "$RUNNER_TEMP/rattle-toolchain/rattle" rattle-source/rattle/build/rattle
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/bazel-disk
+          key: library-${{ hashFiles('toolchain/RATTLE_COMMIT', 'toolchain/SHA256') }}
+
+      - name: Prove it and run its tests
+        env:
+          CRATE: ${{ matrix.crate }}
+        run: |
+          bazel build --disk_cache="$HOME/bazel-disk" "//crates/$CRATE"
+          bazel test --disk_cache="$HOME/bazel-disk" "//crates/$CRATE/..."

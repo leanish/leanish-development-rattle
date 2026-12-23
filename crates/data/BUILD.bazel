@@ -1,9 +1,20 @@
-load("@rattle//bazel:rules.bzl", "rattle_library")
+load("//crates:defs.bzl", "tested_library")
 
-rattle_library(
+tested_library(
     name = "data",
     deps = [
         "//crates/pattern",
         "@rattle//library/std",
+    ],
+    test_modules = [
+        "json-tests",
+        "moment-tests",
+        "order-tests",
+        "ordered-tests",
+        "toml-tests",
+        "url-tests",
+        "xml-tests",
+        "yaml-tests",
+        "yaml_tokens-tests",
     ],
 )

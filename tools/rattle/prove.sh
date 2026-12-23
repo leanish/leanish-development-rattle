@@ -34,4 +34,5 @@ for d in $(closure $crate); do
 done
 for d in $(closure $crate); do records+=(--records $st/$d.contracts.records); done
 rm -f $st/$crate.theorem
-$rattle theorem --threads 8 "$@" --untracked --trial --crate-name $crate --output $st/$crate.theorem "${logic[@]}" "${layouts[@]}" "${contracts[@]}" "${records[@]}" $(direct $crate) $(antt $crate proofs --antt) $(antt $crate specs --spec) /repo/crates/$crate/src/lib.rt && echo "$crate passes its trial"
+root=/repo/crates/$crate/src/lib.rt; [ -f $root ] || root=/repo/crates/$crate/src/main.rt
+$rattle theorem --threads 8 "$@" --untracked --trial --crate-name $crate --output $st/$crate.theorem "${logic[@]}" "${layouts[@]}" "${contracts[@]}" "${records[@]}" $(direct $crate) $(antt $crate proofs --antt) $(antt $crate specs --spec) $root && echo "$crate passes its trial"

@@ -1,4 +1,4 @@
-#![dialect(Rust)]
+#![targets("x86_64-linux")]
 //! Answers questions about single functions, so `tools/probe.mjs` can compare them with the
 //! original's. It isn't part of the tools.
 //!
@@ -20,6 +20,7 @@ use platform::paths;
 use versions::scheme::Ecosystem;
 use versions::{advisory, gradle, maven, npm};
 
+#[unconfined]
 fn main() {
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
@@ -144,7 +145,7 @@ fn node(node: &yaml::Node, aliases: &yaml::Aliases<'_>) -> Json {
 /// Bytes written in hexadecimal.
 fn bytes(hex: &str) -> Vec<u8> {
     let digits: Vec<u8> = hex.chars().map(|digit| digit.to_digit(16).unwrap_or(0) as u8).collect();
-    digits.chunks(2).map(|pair| pair[0] * 16 + pair[1]).collect()
+    digits.as_chunks::<2>().0.iter().map(|[high, low]| high << 4 | low).collect()
 }
 
 /// The unpacked length and digest, or why it can't be unpacked.
@@ -195,12 +196,13 @@ fn matches(source: &str, flags: &str, text: &str) -> Json {
 /// How many groups a test pattern has; those have no classes with parentheses.
 fn source_groups(source: &str) -> usize {
     let mut count = 0;
-    let chars: Vec<char> = source.chars().collect();
-    for (i, c) in chars.iter().enumerate() {
-        let is_escaped = i > 0 && chars[i - 1] == '\\';
-        if *c == '(' && !is_escaped && chars.get(i + 1) != Some(&'?') {
-            count += 1;
+    let mut is_escaped = false;
+    let mut chars = source.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '(' && !is_escaped && chars.peek() != Some(&'?') {
+            count = usize::saturating_add(count, 1);
         }
+        is_escaped = c == '\\';
     }
     count
 }
