@@ -10,6 +10,7 @@ pub mod npm_pins;
 pub mod own_pr;
 pub mod plan_blocks;
 pub mod pr_text;
+pub mod publication;
 pub mod publication_text;
 pub mod record_signature;
 pub mod undecided_moves;

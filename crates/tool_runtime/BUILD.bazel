@@ -23,6 +23,7 @@ tested_library(
         "own_pr-tests",
         "plan_blocks-tests",
         "pr_text-tests",
+        "publication-tests",
         "publication_text-tests",
         "record_signature-tests",
         "undecided_moves-tests",
