@@ -417,3 +417,193 @@ fn direct_gradle(planning: &Planning) -> Outcome<DirectGradle> {
     found.notes.extend(pins.iter().map(|(name, locations)| strict_pin_note(name, locations)));
     Ok(found)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, texts, Reply};
+    use crate::npm_peers::PeerMove;
+    use crate::worlds::{lock, World, MALFORMED};
+
+    fn found(world: &World) -> BumpCandidates {
+        world.plan(|planning: &Planning| done(candidates(planning)))
+    }
+
+    /// `lib@1.0.0 > 1.2.0 | 2.0.0`: where it goes in its line, and past it.
+    fn moves(found: &BumpCandidates) -> Vec<String> {
+        let shown = |to: &Option<BumpMove>| to.as_ref().map_or("-".to_string(), |to| to.version.clone());
+        found.bumps.iter().map(|bump| format!("{} > {} | {}", bump.from.label(), shown(&bump.minor), shown(&bump.major))).collect()
+    }
+
+    /// Whose root needs `lib`.
+    fn lib(versions: &str) -> World {
+        World::new(&lock(r#"{"dependencies":{"lib":"^1.0.0"}}"#, "lib@1.0.0", "")).publishes("lib", versions)
+    }
+
+    #[test]
+    fn moves_what_is_declared_in_its_line_and_past_it() {
+        let root = r#"{"dependencies":{"lib":"^1.0.0"},"devDependencies":{"dev":"~0.5.0"}}"#;
+        let world = World::new(&lock(root, "lib@1.0.0 dev@0.5.0 transitive@1.0.0", "")).publishes("transitive", "1.0.0 1.5.0");
+        let found = found(&world.publishes("lib", "1.0.0 1.2.0 1.3.0~ 2.0.0 3.0.0 3.1.0").publishes("dev", "0.5.0 0.5.1 0.6.0"));
+        assert_eq!(moves(&found), texts(&["dev@0.5.0 > 0.5.1 | 0.6.0", "lib@1.0.0 > 1.2.0 | 3.1.0"]));
+        let json = r#"{"ecosystem":"npm","name":"dev","from":"0.5.0","locations":["package-lock.json#."],"declarations":[{"lockfile":"package-lock.json","workspace":".","declaredAs":"dev","spec":"~0.5.0"}],"minor":{"version":"0.5.1","line":"0.5"},"major":{"version":"0.6.0","line":"0.6"},"problems":[]}"#;
+        assert_eq!(found.bumps[0].to_json().compact(), json);
+    }
+
+    #[test]
+    fn passes_over_what_adds_an_advisory() {
+        let world = lib("1.0.0 1.1.0 1.2.0 2.0.0").affected("lib@1.0.0", "GHSA-old").affected("lib@1.1.0", "GHSA-old").affected("lib@1.2.0", "GHSA-new").affected("lib@2.0.0", "MAL-2026-9");
+        let bumps = found(&world);
+        assert_eq!(moves(&bumps), texts(&["lib@1.0.0 > 1.1.0 | -"]));
+        assert_eq!(bumps.bumps[0].problems, texts(&["each of the 1 newest versions of line 2 old enough adds an advisory, is malicious or breaks identity"]));
+        // From the highest line down.
+        assert_eq!(moves(&found(&lib("1.0.0 2.0.0 3.0.0 4.0.0~").affected("lib@3.0.0", "GHSA-three"))), texts(&["lib@1.0.0 > - | 2.0.0"]));
+    }
+
+    #[test]
+    fn weighs_only_the_newest() {
+        let versions = (0..13).map(|minor| format!("1.{}.0", minor)).collect::<Vec<_>>().join(" ");
+        let bad = ["lib@1.3.0", "lib@1.4.0", "lib@1.5.0", "lib@1.6.0", "lib@1.7.0", "lib@1.8.0", "lib@1.9.0", "lib@1.10.0", "lib@1.11.0", "lib@1.12.0"];
+        let bumps = found(&bad.iter().fold(lib(&versions), |world, label| world.affected(label, "GHSA-new")));
+        assert_eq!((moves(&bumps), bumps.bumps[0].problems.len()), (texts(&["lib@1.0.0 > - | -"]), 1));
+        assert!(bumps.bumps[0].problems[0].starts_with("each of the 10 newest versions of line 1"));
+    }
+
+    #[test]
+    fn deprecated_releases_dont_count() {
+        let world = lib("1.0.0 1.1.0 1.2.0 3.0.0").manifest("lib@1.2.0", r#""deprecated":"Bad release""#).manifest("lib@3.0.0", r#""deprecated":"Published accidentally""#);
+        assert_eq!(moves(&found(&world)), texts(&["lib@1.0.0 > 1.1.0 | -"]));
+    }
+
+    #[test]
+    fn nothing_moves_when_its_publisher_cant_be_judged() {
+        for broken in ["1.1.0", "2.0.0"] {
+            let world = World::new(&lock(r#"{"dependencies":{"lib":"^1.0.0","dev":"^1.0.0"}}"#, "lib@1.0.0 dev@1.0.0", "")).publishes("lib", "1.0.0 1.1.0 2.0.0").publishes("dev", "1.0.0 1.0.1");
+            let bumps = found(&world.manifest(&format!("lib@{}", broken), MALFORMED));
+            assert_eq!(moves(&bumps), texts(&["dev@1.0.0 > 1.0.1 | -", "lib@1.0.0 > - | -"]));
+            let problem = format!("lib@{}'s publisher identity can't be decided, so no move is proposed: registry has malformed attestations for lib@{}", broken, broken);
+            assert_eq!((&bumps.bumps[1].problems, &bumps.bumps[1].undecided, &bumps.bumps[0].undecided), (&vec![problem.clone()], &Some(problem), &None));
+        }
+        // One that breaks is only passed over.
+        let stranger = found(&lib("1.0.0:2025-10-01 1.1.0 1.2.0").publisher("stranger", "lib@1.2.0"));
+        assert_eq!(moves(&stranger), texts(&["lib@1.0.0 > 1.1.0 | -"]));
+        assert!(stranger.bumps[0].problems[0].contains("stranger"));
+    }
+
+    #[test]
+    fn reads_workspaces_and_aliases() {
+        let root = r#"{"workspaces":["apps/a","apps/a/b"],"dependencies":{"@acme/kit":"^1.0.0","local":"file:../local","compat":"npm:lib@^1.0.0"},"devDependencies":{"any":"npm:lib"}}"#;
+        let alias = |name: &str| format!(r#""node_modules/{}":{{"name":"lib","version":"1.0.0","resolved":"https://registry.npmjs.org/lib/-/lib-1.0.0.tgz","integrity":"sha512-AAAA"}}"#, name);
+        let workspaces = r#""apps/a":{"name":"a","dependencies":{"lib":"^1.0.0","gh":"github:owner/repo"}},"apps/a/b":{"name":"b","dependencies":{"lib":"^1.0.0"}},"node_modules/a":{"resolved":"apps/a","link":true},"apps/a/node_modules/lib":{"version":"1.0.0","resolved":"https://registry.npmjs.org/lib/-/lib-1.0.0.tgz","integrity":"sha512-AAAA"}"#;
+        let world = World::new(&lock(root, "@acme/kit@1.0.0 lib@2.0.0", &[alias("compat"), alias("any"), workspaces.to_string()].join(",")));
+        let world = world.publishes("lib", "1.0.0 1.1.0 2.0.0").publishes("@acme/kit", "1.0.0 1.0.1~").file(".github/supply-chain.json", r#"{"trustedPackages":{"npm":{"scopes":["@acme"]}}}"#);
+        let bumps = found(&world);
+        assert_eq!(moves(&bumps), texts(&["@acme/kit@1.0.0 > 1.0.1 | -", "lib@1.0.0 > 1.1.0 | 2.0.0"]));
+        let declared = bumps.bumps[1].declarations.iter().map(|own| format!("{}:{}={}", own.workspace, own.declared_as, own.spec)).collect();
+        assert_eq!(sorted(declared), texts(&[".:any=npm:lib", ".:compat=npm:lib@^1.0.0", "apps/a/b:lib=^1.0.0", "apps/a:lib=^1.0.0"]));
+        assert_eq!(bumps.bumps[1].locations, texts(&["package-lock.json#.", "package-lock.json#apps/a", "package-lock.json#apps/a/b"]));
+    }
+
+    #[test]
+    fn nodes_types_stay_within_the_runtime() {
+        let types = |from: &str, engines: &str| {
+            let root = format!(r#"{{{}"devDependencies":{{"@types/node":"^{}"}}}}"#, engines, from);
+            World::new(&lock(&root, &format!("@types/node@{}", from), "")).file("package.json", &root).publishes("@types/node", "22.0.0 22.1.0 24.19.0 24.20.0 26.0.0 26.6.3")
+        };
+        let supports = r#""engines":{"node":">=24"},"#;
+        for (from, expected) in [("24.19.0", "24.20.0 | -"), ("22.0.0", "22.1.0 | 24.20.0"), ("26.0.0", "- | -")] {
+            let bumps = found(&types(from, supports));
+            assert_eq!(moves(&bumps), [format!("@types/node@{} > {}", from, expected)]);
+            assert!(bumps.bumps[0].problems[0].contains("lowest supported Node major (24"), "{}", bumps.bumps[0].problems[0]);
+        }
+        let unread = found(&types("24.19.0", "").file(".nvmrc", "lts/*"));
+        assert_eq!(moves(&unread), texts(&["@types/node@24.19.0 > 24.20.0 | -"]));
+        assert!(unread.bumps[0].problems[0].contains("cannot read a supported Node major"));
+    }
+
+    /// Running the builds gave this: each configuration, with more fields.
+    fn configuration(id: &str, declared: &[(&str, &str)], more: &str) -> String {
+        let declared: Vec<String> = declared.iter().map(|(name, more)| {
+            let (group, name) = name.split_once(':').unwrap();
+            format!(r#"{{"group":"{}","name":"{}","version":"1.0"{}}}"#, group, name, more)
+        }).collect();
+        format!(r#"{{"id":"{}","kind":"project","resolved":[],"unresolved":[],"edges":[],"declared":[{}]{}}}"#, id, declared.join(","), more)
+    }
+
+    fn bumped(world: &World, builds: &[(&str, &[String])]) -> BumpCandidates {
+        let builds: Vec<String> = builds.iter().map(|(path, all)| format!(r#"{{"build":"{}","configurations":[{}]}}"#, path, all.join(","))).collect();
+        world.plan_with(Some(&format!("[{}]", builds.join(","))), |planning: &Planning| done(candidates(planning)))
+    }
+
+    #[test]
+    fn moves_only_the_gradle_dependencies_that_the_sources_name() {
+        let world = World::without_lock().file("settings.gradle.kts", r#"includeBuild("included")"#).file("included/build.gradle.kts", "plugins { java }");
+        let world = world.file("build.gradle.kts", r#"dependencies { implementation("com.acme:shared:1.0") }"#).reply("https://repo1.maven.org/maven2/com/acme/shared/maven-metadata.xml", Reply::json("<metadata><versioning><versions><version>1.0</version></versions></versioning></metadata>"));
+        let bumps = bumped(&world, &[
+            (".", &[configuration(":compile", &[("com.acme:shared", ""), ("org.jetbrains.kotlin:kotlin-stdlib", "")], "")]),
+            ("included", &[configuration(":compile", &[("com.acme:shared", "")], "")]),
+        ]);
+        assert_eq!((moves(&bumps), &bumps.bumps[0].locations), (texts(&["com.acme:shared@1.0 > - | -"]), &texts(&[":compile", "included/:compile"])));
+        assert_eq!(bumps.notes, texts(&["org.jetbrains.kotlin:kotlin-stdlib@1.0: not named in the repository's Gradle sources (:compile), so it isn't moved automatically; a plugin may add it, or it uses notation bump-it doesn't read"]));
+    }
+
+    #[test]
+    fn a_strict_pin_never_moves() {
+        let world = World::without_lock().file("build.gradle.kts", r#"dependencies { implementation("com.acme:shared:1.0"); implementation("com.acme:pinned:1.0"); implementation("com.acme:free:1.0") }"#);
+        let all = |pinned: &'static str| [("com.acme:pinned", pinned), ("com.acme:shared", ""), ("com.acme:free", "")];
+        let strict = |name: &str| format!(r#","strictConstraints":[{{"group":"com.acme","name":"{}","version":"1.0"}}]"#, name);
+        let bumps = bumped(&world, &[(".", &[
+            configuration(":compile", &all(r#","strict":true"#), ""),
+            configuration(":test", &all(""), &strict("shared")),
+            // Nothing declares it here, as with the Kotlin that Gradle pins for itself.
+            configuration(":buildscript", &[], &strict("free")),
+        ])]);
+        assert_eq!(bumps.bumps.iter().map(|bump| bump.from.name().to_string()).collect::<Vec<_>>(), texts(&["com.acme:free"]));
+        assert_eq!(bumps.bumps[0].problems, texts(&["the registry doesn't list com.acme:free's versions completely"]));
+        assert_eq!(bumps.notes, texts(&[
+            "com.acme:pinned is pinned with strictly(...) at :compile: the owner's pin, which the tools never move",
+            "com.acme:shared is pinned with strictly(...) at :test: the owner's pin, which the tools never move",
+        ]));
+    }
+
+    /// `acme/tool` with its releases, immutable unless they end with `~`.
+    fn action(releases: &str, config: &str) -> BumpCandidates {
+        let sha = "1".repeat(40);
+        let records: Vec<String> = releases.split(' ').map(|tag| {
+            format!(r#"{{"tag_name":"{}","published_at":"2025-12-01T00:00:00Z","draft":false,"immutable":{}}}"#, tag.trim_end_matches('~'), !tag.ends_with('~'))
+        }).collect();
+        let world = World::without_lock().file(".github/workflows/ci.yml", &format!("jobs:\n  test:\n    steps:\n      - uses: acme/tool@{} # v1.0.0\n", sha)).file(".github/supply-chain.json", config);
+        let world = world.reply("https://api.github.com/repos/acme/tool/git/ref/tags/v1.0.0", Reply::json(&format!(r#"{{"object":{{"type":"commit","sha":"{}"}}}}"#, sha)));
+        let world = world.reply("https://api.github.com/repos/acme/tool/releases?per_page=100&page=1", Reply::json(&format!("[{}]", records.join(","))));
+        found(&["v1.0.0", "v1.0.1", "v1.3.0", "v2.2.0", "v1.1"].iter().fold(world, |world, version| {
+            ["reviewed", "malware"].iter().fold(world, |world, kind| {
+                world.reply(&format!("https://api.github.com/advisories?ecosystem=actions&affects=acme%2Ftool%40{}&type={}&per_page=100", version, kind), Reply::json("[]"))
+            })
+        }).reply("https://api.github.com/repos/acme/tool/security-advisories?state=published&per_page=100", Reply::json("[]")))
+    }
+
+    #[test]
+    fn moves_actions_between_their_releases() {
+        assert_eq!(moves(&action("v1.0.0 v1.3.0 v2.2.0", r#"{"compatibleLines":{"GitHub Actions:acme/tool":1}}"#)), texts(&["acme/tool@v1.0.0 > v1.3.0 | v2.2.0"]));
+        // A pin's comment can't name a partial tag.
+        assert_eq!(moves(&action("v1.0.0 v1.0.1 v1.1", "{}")), texts(&["acme/tool@v1.0.0 > v1.0.1 | -"]));
+        let undated = action("v1.0.0 v1.0.1 v1.3.0~ v2.2.0~", "{}");
+        assert_eq!(moves(&undated), texts(&["acme/tool@v1.0.0 > v1.0.1 | -"]));
+        assert_eq!(undated.bumps[0].problems, texts(&["acme/tool v1.3.0, v2.2.0: no immutable GitHub release, so the age can't be trusted and the tools don't pick it; update it by hand, or wait for immutable releases"]));
+        assert!(action("v1.0.0 v1.3.0~", r#"{"trustedPackages":{"GitHub Actions":{"owners":["acme"]}}}"#).bumps[0].problems.is_empty());
+    }
+
+    #[test]
+    fn companions_move_too() {
+        let root = r#"{"devDependencies":{"vitest":"^4.1.7","@vitest/ui":"^4.1.7"}}"#;
+        let ui = r#""node_modules/@vitest/ui":{"version":"4.1.7","resolved":"https://registry.npmjs.org/@vitest/ui/-/ui-4.1.7.tgz","integrity":"sha512-AAAA","peerDependencies":{"vitest":"4.1.7"}}"#;
+        let world = World::new(&lock(root, "vitest@4.1.7", ui)).publishes("vitest", "4.1.7 4.1.12").publishes("@vitest/ui", "4.1.7 4.1.12");
+        let world = ["4.1.7", "4.1.12"].iter().fold(world, |world, version| world.manifest(&format!("@vitest/ui@{}", version), &format!(r#""peerDependencies":{{"vitest":"{}"}}"#, version)));
+        world.plan(|planning: &Planning| {
+            let found = done(candidates(planning));
+            let anchor = PeerMove { name: "vitest".to_string(), from: "4.1.7".to_string(), to: "4.1.12".to_string(), locations: texts(&["node_modules/vitest"]) };
+            let additions = done(found.peers.as_ref().unwrap().resolve(&[anchor], planning)).additions;
+            assert_eq!((additions.len(), additions[0].movement.to.as_str()), (1, "4.1.12"));
+        });
+    }
+}
