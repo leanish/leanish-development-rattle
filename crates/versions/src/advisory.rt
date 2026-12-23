@@ -5,17 +5,17 @@
 use std::cmp::Ordering;
 
 use data::failure::Outcome;
-use pattern::Lazy;
+use pattern::pattern;
 
 use crate::scheme::Ecosystem;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Bound {
     pub version: String,
     pub is_inclusive: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Interval {
     pub lower: Option<Bound>,
     pub upper: Option<Bound>,
@@ -44,16 +44,16 @@ pub fn parse(range: &str, partials_are_x_ranges: bool) -> Option<Vec<Interval>> 
     if intervals.is_empty() { None } else { Some(intervals) }
 }
 
-static SPACES_BEFORE_DASH: Lazy = Lazy::new("(?<!\\s)\\s+(?=[–—])", "");
-static DASH: Lazy = Lazy::new("[–—]\\s*", "");
-static HYPHEN_RANGE: Lazy = Lazy::new(r"(?<!\S)(\S+)\s+-\s+(\S+)", "");
-static SEPARATOR: Lazy = Lazy::new("[,;]", "");
-static GLUED_OPERATOR: Lazy = Lazy::new("([0-9A-Za-z])(<=|>=|<|>)", "");
-static OPERATOR_SPACE: Lazy = Lazy::new(r"(<=|>=|<|>|=)\s+", "");
-static X_PART: Lazy = Lazy::new(r"(^|\s)(\d+(?:\.\d+)?)\.[xX*](?=\s|$)", "");
-static SPACE: Lazy = Lazy::new(r"\s+", "");
-static TOKEN: Lazy = Lazy::new(r"^(<=|>=|<|>|=)?v?(\d[0-9A-Za-z.+_-]*)$", "");
-static PARTIAL: Lazy = Lazy::new(r"^\d+(\.\d+)?$", "");
+pattern!(SPACES_BEFORE_DASH, "(?<!\\s)\\s+(?=[–—])", "");
+pattern!(DASH, "[–—]\\s*", "");
+pattern!(HYPHEN_RANGE, r"(?<!\S)(\S+)\s+-\s+(\S+)", "");
+pattern!(SEPARATOR, "[,;]", "");
+pattern!(GLUED_OPERATOR, "([0-9A-Za-z])(<=|>=|<|>)", "");
+pattern!(OPERATOR_SPACE, r"(<=|>=|<|>|=)\s+", "");
+pattern!(X_PART, r"(^|\s)(\d+(?:\.\d+)?)\.[xX*](?=\s|$)", "");
+pattern!(SPACE, r"\s+", "");
+pattern!(TOKEN, r"^(<=|>=|<|>|=)?v?(\d[0-9A-Za-z.+_-]*)$", "");
+pattern!(PARTIAL, r"^\d+(\.\d+)?$", "");
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Operator {
@@ -71,6 +71,7 @@ impl Operator {
     }
 }
 
+#[derive(Drop)]
 struct Token {
     operator: Operator,
     version: String,
@@ -105,6 +106,7 @@ fn tokens(segment: &str) -> Option<Vec<Token>> {
 }
 
 /// A lower bound that no upper bound has closed yet.
+#[derive(Drop)]
 struct Pending {
     lower: Bound,
     implied_upper: Option<Bound>,
@@ -112,6 +114,7 @@ struct Pending {
     completes: Option<usize>,
 }
 
+#[derive(Drop)]
 struct Intervals {
     done: Vec<Interval>,
     pending: Option<Pending>,
@@ -125,7 +128,7 @@ impl Intervals {
         };
         match pending.completes {
             // The same interval written upper bound first (`< 2.0.0, >= 1.0.0`).
-            Some(index) => self.done[index].lower = Some(pending.lower),
+            Some(index) => self.done.get_mut(index).expect("the interval to complete is done").lower = Some(pending.lower),
             None => self.done.push(Interval { lower: Some(pending.lower), upper: pending.implied_upper }),
         }
     }
@@ -161,7 +164,7 @@ fn parse_segment(segment: &str, partials_are_x_ranges: bool) -> Option<Vec<Inter
             }
             Operator::None | Operator::Exactly => {
                 intervals.flush();
-                let is_next_upper = tokens.get(i + 1).is_some_and(|next| next.operator.is_upper());
+                let is_next_upper = tokens.get(i.saturating_add(1)).is_some_and(|next| next.operator.is_upper());
                 if partials_are_x_ranges && PARTIAL.test(version) {
                     let (lower, upper) = x_range(version)?;
                     intervals.pending = Some(Pending {
@@ -228,7 +231,9 @@ fn comparable_to<'v>(ecosystem: Ecosystem, version: &'v str, bound: &str) -> &'v
     // The flavor is in lower case, so it may take a different number of bytes here.
     let mut plain = version;
     for _ in flavor.chars() {
-        plain = plain.char_indices().next_back().map_or(plain, |(at, _)| &plain[..at]);
+        let mut characters = plain.chars();
+        characters.next_back();
+        plain = characters.as_str();
     }
     plain.strip_suffix('-').or_else(|| plain.strip_suffix('.')).unwrap_or(version)
 }

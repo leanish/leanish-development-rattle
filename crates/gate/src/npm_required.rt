@@ -13,7 +13,7 @@ use data::failure::{fail, Outcome};
 use data::json::{Json, Object};
 use data::moment::Moment;
 use data::ordered::Ordered;
-use pattern::Lazy;
+use pattern::pattern;
 use versions::npm;
 use versions::scheme::Ecosystem;
 
@@ -261,7 +261,7 @@ pub fn is_deprecated(manifest: &Json, name: &str, version: &str, what: &str) -> 
 
 // ---- Requirements ----
 
-static ALIAS: Lazy = Lazy::new(r"^npm:((?:@[^/]+\/)?[^@]+)@(.+)$", "");
+pattern!(ALIAS, r"^npm:((?:@[^/]+\/)?[^@]+)@(.+)$", "");
 
 /// The real package's name and the range. A tag, a URL or a path can't prove that no other version would do.
 pub fn requirement_spec(key: &str, spec: &str) -> Outcome<(String, String)> {

@@ -52,6 +52,7 @@ const NO_SUCH_FILE: c_int = 2;
 const NOT_PERMITTED: c_int = 13;
 
 /// One end of a pipe, closed when it's dropped.
+#[derive(Drop)]
 struct End(c_int);
 
 impl Drop for End {
@@ -70,6 +71,7 @@ fn pipe() -> Outcome<(End, End)> {
 }
 
 /// What can still be done to a program that was started.
+#[derive(Drop)]
 pub struct Handle {
     pid: c_int,
     /// Its number may name another program from then on.

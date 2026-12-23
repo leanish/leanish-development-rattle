@@ -147,6 +147,7 @@ fn temporary_root() -> Outcome<String> {
 }
 
 /// A new folder of its own, removed when this is dropped.
+#[derive(Drop)]
 pub struct TemporaryFolder {
     path: String,
 }

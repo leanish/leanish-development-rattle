@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, VecDeque};
 use data::failure::{fail, Outcome};
 use data::json::Json;
 use data::yaml::{Aliases, Content, Document, Node};
-use pattern::{trim, Lazy, Match};
+use pattern::{pattern, trim, Match};
 use platform::paths;
 
 use crate::actions_github::ActionsGitHub;
@@ -72,13 +72,13 @@ fn key_of(parts: &[Option<&String>]) -> String {
     Json::List(parts.iter().map(|part| part.map_or(Json::Null, |text| Json::text(text))).collect()).compact()
 }
 
-static SPACE: Lazy = Lazy::new(r"\s+", "");
-static USES: Lazy = Lazy::new(r"^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(\/[^@\s]+)?@([^@\s]+)$", "");
+pattern!(SPACE, r"\s+", "");
+pattern!(USES, r"^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(\/[^@\s]+)?@([^@\s]+)$", "");
 // GitHub calls reusable workflows only from the folder itself.
-static LOCAL_WORKFLOW: Lazy = Lazy::new(r"^\.github\/workflows\/[^/]+\.ya?ml$", "");
-static COMMIT: Lazy = Lazy::new(r"^[0-9a-f]{40}$", "");
+pattern!(LOCAL_WORKFLOW, r"^\.github\/workflows\/[^/]+\.ya?ml$", "");
+pattern!(COMMIT, r"^[0-9a-f]{40}$", "");
 // A full release version: a floating major tag (`v7`) can't say what's pinned.
-static TAG: Lazy = Lazy::new(r"^(?:tag=)?(v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$", "");
+pattern!(TAG, r"^(?:tag=)?(v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$", "");
 
 /// YAML aliases can nest into exponentially many copies. No real workflow comes near this.
 const MOST_NODES: usize = 100_000;

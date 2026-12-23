@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use data::failure::{fail, Outcome};
 use data::json::{Json, Object};
 use data::ordered::distinct;
-use pattern::{trim, Lazy};
+use pattern::{pattern, trim};
 use platform::paths;
 use versions::scheme::Ecosystem;
 use versions::semver::is_semver;
@@ -65,7 +65,7 @@ impl Floor {
     }
 }
 
-static ADVISORY_ID: Lazy = Lazy::new(r"^(?:GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}|CVE-\d{4}-\d{4,}|MAL-\d{4}-\d+)$", "");
+pattern!(ADVISORY_ID, r"^(?:GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}|CVE-\d{4}-\d{4,}|MAL-\d{4}-\d+)$", "");
 
 pub fn read(raw: &Json) -> Outcome<Vec<Floor>> {
     let entries = raw.as_object().filter(|record| record.len() == 1).and_then(|record| record.get("floors")).and_then(|floors| floors.as_list());
@@ -259,7 +259,7 @@ fn unrecorded_reasons(floors: &[Floor], inventory: &Inventory) -> Vec<String> {
 
 // ---- npm ----
 
-static PINNED: Lazy = Lazy::new(r"^(?:\^|~|>=\s*)?v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$", "");
+pattern!(PINNED, r"^(?:\^|~|>=\s*)?v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$", "");
 
 fn npm_problems(floor: &Floor, override_paths: &[Vec<String>], inventory: &Inventory, tree: &dyn Tree) -> Outcome<Vec<String>> {
     if !is_semver(&floor.version) {

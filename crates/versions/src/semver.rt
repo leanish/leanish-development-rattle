@@ -4,18 +4,18 @@ use std::cmp::Ordering;
 
 use data::failure::{fail, Outcome};
 use data::order::by_code_units;
-use pattern::Lazy;
+use pattern::pattern;
 
 use crate::natural::Natural;
 
-static VERSION: Lazy = Lazy::new(
+pattern!(VERSION, 
     r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$",
     "",
 );
 
-static ACTION_TAG: Lazy = Lazy::new(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?([-+].*)?$", "");
+pattern!(ACTION_TAG, r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?([-+].*)?$", "");
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub struct SemVer {
     pub major: Natural,
     pub minor: Natural,

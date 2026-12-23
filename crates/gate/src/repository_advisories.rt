@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use data::failure::{fail, Outcome};
 use data::json::{Json, Object};
-use pattern::{trim, Lazy};
+use pattern::{pattern, trim};
 use platform::work::map_limited;
 use versions::advisory;
 use versions::scheme::Ecosystem;
@@ -109,7 +109,7 @@ pub fn affects(vulnerabilities: &[Vulnerability], version: &PackageVersion) -> O
     if is_unreadable { None } else { Some(false) }
 }
 
-static PLAIN_VERSION: Lazy = Lazy::new(r"^\d[0-9A-Za-z.+_-]*$", "");
+pattern!(PLAIN_VERSION, r"^\d[0-9A-Za-z.+_-]*$", "");
 
 impl Vulnerability {
     /// The same ecosystem and a matching name. A Maven one may be just the artifact's.

@@ -10,13 +10,14 @@
 use std::cmp::Ordering;
 
 use data::order::by_code_units;
-use pattern::Lazy;
+use pattern::pattern;
 
 use crate::natural::Natural;
 
-static PART: Lazy = Lazy::new(r"\d+|[^\d.\-_+]+", "");
+pattern!(PART, r"\d+|[^\d.\-_+]+", "");
 const SPECIAL_HIGH: [&str; 6] = ["rc", "snapshot", "final", "ga", "release", "sp"];
 
+#[derive(Drop)]
 enum Part {
     Number(Natural),
     Text(String),

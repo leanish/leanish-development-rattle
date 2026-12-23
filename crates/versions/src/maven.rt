@@ -4,10 +4,11 @@
 use std::cmp::Ordering;
 
 use data::order::by_code_units;
+use pattern::Parts;
 
 use crate::natural::Natural;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub enum Item {
     Number(Natural),
     Qualifier(String),
@@ -26,14 +27,14 @@ pub fn parse(version: &str) -> Vec<Item> {
     let mut start = 0;
     for (i, c) in chars.iter().enumerate() {
         if *c == '.' || *c == '-' {
-            lists.push(if i == start { Item::Number(Natural::zero()) } else { item(is_digit, &chars[start..i], false) });
-            start = i + 1;
+            lists.push(if i == start { Item::Number(Natural::zero()) } else { item(is_digit, chars.part(start, i), false) });
+            start = i.saturating_add(1);
             if *c == '-' {
                 lists.start();
             }
         } else if c.is_ascii_digit() != is_digit {
             if i > start {
-                lists.push(item(is_digit, &chars[start..i], true));
+                lists.push(item(is_digit, chars.part(start, i), true));
                 start = i;
                 lists.start();
             }
@@ -45,12 +46,13 @@ pub fn parse(version: &str) -> Vec<Item> {
         if !is_digit && !lists.is_innermost_empty() {
             lists.start();
         }
-        lists.push(item(is_digit, &chars[start..], false));
+        lists.push(item(is_digit, chars.rest(start), false));
     }
     lists.closed()
 }
 
 /// The lists being read: each is the last item of the one before it.
+#[derive(Drop)]
 struct Lists {
     open: Vec<Vec<Item>>,
 }
@@ -126,13 +128,13 @@ fn is_null(item: &Item) -> bool {
 /// Drops the null items (`0`, a release's qualifiers, empty lists) after the last other item
 /// that isn't a list.
 fn normalize(items: &mut Vec<Item>) {
-    let mut i = items.len();
-    while i > 0 {
-        i -= 1;
-        if is_null(&items[i]) {
-            items.remove(i);
-        } else if !matches!(items[i], Item::List(_)) {
-            break;
+    for i in (0..items.len()).rev() {
+        match items.get(i) {
+            Some(item) if is_null(item) => {
+                items.remove(i);
+            }
+            Some(Item::List(_)) => {}
+            _ => break,
         }
     }
 }

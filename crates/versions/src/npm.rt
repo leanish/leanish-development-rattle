@@ -2,6 +2,7 @@
 //! series of rewrites of the range's text, since its corner cases come from it.
 
 use std::cmp::Ordering;
+use std::marker::Unconditional;
 use std::sync::OnceLock;
 
 use data::order::by_code_units;
@@ -11,6 +12,7 @@ use pattern::Regex;
 pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_LENGTH: usize = 256;
 
+#[derive(Drop)]
 struct Patterns {
     space: Regex,
     build: Regex,
@@ -67,7 +69,7 @@ fn patterns() -> &'static Patterns {
     })
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Version {
     major: u64,
     minor: u64,
@@ -243,7 +245,7 @@ impl Operator {
 }
 
 /// One condition on a version; with no version, any will do.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 struct Comparator {
     operator: Operator,
     version: Option<Version>,
@@ -316,7 +318,7 @@ impl Comparator {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub struct Range {
     /// A version is in the range if it meets every condition of any of these.
     sets: Vec<Vec<Comparator>>,
@@ -343,7 +345,7 @@ impl Range {
         }
         if sets.len() > 1 {
             let first = sets[0].clone();
-            sets.retain(|set| !set[0].is_none());
+            sets.retain(|set| !set.first().is_some_and(|first| first.is_none()));
             if sets.is_empty() {
                 sets.push(first);
             } else if let Some(any) = sets.iter().find(|set| set.len() == 1 && set[0].is_any()).cloned() {
@@ -430,7 +432,7 @@ fn highest_start(set: &[Comparator]) -> Option<Version> {
             if version.is_prerelease() {
                 version.prerelease.push("0".to_string());
             } else {
-                version.patch += 1;
+                version.patch = version.patch.saturating_add(1);
             }
         }
         if highest.as_ref().is_none_or(|known| version.compare(known) == Ordering::Greater) {
@@ -443,7 +445,7 @@ fn highest_start(set: &[Comparator]) -> Option<Version> {
 /// Whether some version can meet all of them.
 fn is_satisfiable(set: &[Comparator]) -> bool {
     for (i, one) in set.iter().enumerate() {
-        for other in &set[..i] {
+        for other in set.iter().take(i) {
             if !one.intersects(other) {
                 return false;
             }
@@ -453,11 +455,13 @@ fn is_satisfiable(set: &[Comparator]) -> bool {
 }
 
 /// Turns what a range can say into plain comparators.
+#[derive(Drop)]
 struct Rewriter {
     includes_prereleases: bool,
 }
 
 /// `major.minor.patch-prerelease` where any part can be `x` or missing.
+#[derive(Drop)]
 struct Partial<'t> {
     major: &'t str,
     minor: &'t str,
@@ -517,7 +521,7 @@ impl Rewriter {
         known.star.replace_first(pattern::trim(&text), |_| String::new())
     }
 
-    fn each<F: Fn(&str) -> String>(&self, text: &str, rewrite: F) -> String {
+    fn each<F: Fn(&str) -> String + Drop + Unconditional>(&self, text: &str, rewrite: F) -> String {
         let parts: Vec<String> = patterns().space.split(pattern::trim(text)).iter().map(|part| rewrite(part)).collect();
         parts.join(" ")
     }
@@ -630,9 +634,9 @@ impl Rewriter {
 fn partial<'t>(found: &pattern::Match<'t>, first: usize) -> Partial<'t> {
     Partial {
         major: found.group_or_empty(first),
-        minor: found.group_or_empty(first + 1),
-        patch: found.group_or_empty(first + 2),
-        prerelease: found.group_or_empty(first + 3),
+        minor: found.group_or_empty(first.saturating_add(1)),
+        patch: found.group_or_empty(first.saturating_add(2)),
+        prerelease: found.group_or_empty(first.saturating_add(3)),
     }
 }
 

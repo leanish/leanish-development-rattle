@@ -25,7 +25,7 @@ pub fn without_credentials(environment: &Environment) -> Environment {
 }
 
 /// A program to run. It gets no input and this process's environment unless told otherwise.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Command {
     /// A path, or a name to look up in the environment's `PATH`.
     pub program: String,
@@ -67,7 +67,7 @@ impl Command {
 }
 
 /// How a program ended and all that it wrote.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Finished {
     /// The exit code, or 128 when a signal ended it.
     pub code: i32,
@@ -88,7 +88,7 @@ impl Finished {
 const ENDED_BY_SIGNAL: i32 = 128;
 
 /// What a running program does, in order. `Closed` is always the last.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub enum Event {
     Output(Vec<u8>),
     Errors(Vec<u8>),
@@ -99,6 +99,7 @@ pub enum Event {
 }
 
 /// A running program.
+#[derive(Drop)]
 pub struct Child {
     pub(crate) events: Receiver<Event>,
     pub(crate) handle: direct::Handle,

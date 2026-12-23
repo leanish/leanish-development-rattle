@@ -1,17 +1,19 @@
 //! Whole numbers of any size: a version's part can be longer than any integer type.
 
-use std::cmp::Ordering;
 use std::fmt;
 
-/// Its decimal digits, without leading zeros; none for zero.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The derived order compares fields in turn, and of two numbers with as many digits the greater one's text is greater.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Drop)]
 pub struct Natural {
+    /// How many digits there are.
+    length: usize,
+    /// Without leading zeros; none for zero.
     digits: String,
 }
 
 impl Natural {
     pub fn zero() -> Natural {
-        Natural { digits: String::new() }
+        Natural { length: 0, digits: String::new() }
     }
 
     /// The number that `text` writes, which has to be ASCII digits only.
@@ -19,26 +21,12 @@ impl Natural {
         if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        Some(Natural { digits: text.trim_start_matches('0').to_string() })
+        let digits = text.trim_start_matches('0');
+        Some(Natural { length: digits.len(), digits: digits.to_string() })
     }
 
     pub fn is_zero(&self) -> bool {
         self.digits.is_empty()
-    }
-}
-
-impl PartialOrd for Natural {
-    fn partial_cmp(&self, other: &Natural) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Natural {
-    fn cmp(&self, other: &Natural) -> Ordering {
-        match self.digits.len().cmp(&other.digits.len()) {
-            Ordering::Equal => self.digits.cmp(&other.digits),
-            different => different,
-        }
     }
 }
 

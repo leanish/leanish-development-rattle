@@ -2,7 +2,7 @@
 
 use data::failure::{fail, Outcome};
 use data::json::Json;
-use pattern::Lazy;
+use pattern::pattern;
 use platform::http::{fetch, github_refusal, Request, Response};
 use platform::machine::Machine;
 
@@ -45,7 +45,7 @@ impl GitHub<'_> {
 }
 
 // A link starts the header or follows a comma, and its address holds no `<`.
-static NEXT: Lazy = Lazy::new(r#"(?:^|,)\s*<([^<>]+)>;\s*rel="next""#, "");
+pattern!(NEXT, r#"(?:^|,)\s*<([^<>]+)>;\s*rel="next""#, "");
 
 /// The next page that GitHub's `Link` header names. One that can't be read is a failure, since stopping
 /// there would lose pages, and so is one off GitHub's API, since the request carries the token.

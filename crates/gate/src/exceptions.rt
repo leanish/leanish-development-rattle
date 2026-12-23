@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use data::failure::{fail, Outcome};
 use data::json::{Json, Object};
 use data::moment::Moment;
-use pattern::{trim, Lazy};
+use pattern::{pattern, trim};
 
 use crate::findings::Finding;
 use crate::package::PackageVersion;
@@ -175,7 +175,7 @@ fn is_list_of_paths(paths: &[String]) -> bool {
     !paths.is_empty() && paths.iter().all(|path| is_trimmed(path)) && paths.iter().collect::<BTreeSet<_>>().len() == paths.len()
 }
 
-static DATE: Lazy = Lazy::new(r"^\d{4}-\d{2}-\d{2}$", "");
+pattern!(DATE, r"^\d{4}-\d{2}-\d{2}$", "");
 
 /// Whether it's `YYYY-MM-DD` and a day there is.
 pub fn is_iso_date(text: &str) -> bool {

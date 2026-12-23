@@ -7,7 +7,7 @@ use data::failure::{fail, Outcome};
 use data::json::{Json, Object};
 use data::ordered::Ordered;
 use data::url;
-use pattern::{trim, Lazy};
+use pattern::{pattern, trim};
 
 use crate::shape;
 
@@ -255,7 +255,7 @@ pub struct DirectDependency {
 }
 
 /// `npm:lib` and `npm:@acme/lib` (any version, as npm reads them), or with a range: `npm:lib@^1`.
-static ALIAS: Lazy = Lazy::new(r"^npm:((?:@[^/@]+\/)?[^@]+)(?:@(.+))?$", "");
+pattern!(ALIAS, r"^npm:((?:@[^/@]+\/)?[^@]+)(?:@(.+))?$", "");
 
 /// The registry dependencies the root and every workspace declare, each with the copy Node finds for it:
 /// the nearest `node_modules` going up from the workspace. Aliases count under their target's name.
@@ -317,8 +317,8 @@ fn installed_for(packages: &Object, workspace: &str, name: &str) -> Option<Strin
     Some(format!("node_modules/{}", name)).filter(|path| packages.has(path))
 }
 
-static RANGE: Lazy = Lazy::new(r"^[\^~<>=\d\s.xX*|-]+$", "");
-static PROTOCOL: Lazy = Lazy::new(r"^[a-z+]+:", "i");
+pattern!(RANGE, r"^[\^~<>=\d\s.xX*|-]+$", "");
+pattern!(PROTOCOL, r"^[a-z+]+:", "i");
 
 /// A range or tag that the registry resolves: no protocol, URL, path or `owner/repo`.
 fn is_registry_range(spec: &str) -> bool {

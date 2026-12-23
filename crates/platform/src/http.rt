@@ -26,7 +26,7 @@ pub enum Redirects {
     Report,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Request {
     pub method: String,
     pub url: String,
@@ -65,7 +65,7 @@ impl Request {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
@@ -97,7 +97,7 @@ impl Response {
 }
 
 /// Why a request got no complete answer.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Unanswered {
     pub reason: String,
     /// The connection failed in a way that may well pass.
@@ -180,6 +180,7 @@ fn settings(request: &Request) -> Outcome<String> {
     Ok(settings.text)
 }
 
+#[derive(Drop)]
 struct Settings {
     text: String,
 }
@@ -292,6 +293,7 @@ mod tests {
     use std::sync::Mutex;
 
     /// Answers each request with the next of these.
+    #[derive(Drop)]
     struct Scripted {
         environment: Environment,
         answers: Mutex<Vec<Result<Response, Unanswered>>>,

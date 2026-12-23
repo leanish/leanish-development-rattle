@@ -1,4 +1,4 @@
-#![dialect(Rust)]
+#![targets("x86_64-linux")]
 //! Version numbers and ranges, by each ecosystem's own rules.
 
 pub mod advisory;

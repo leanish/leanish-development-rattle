@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use data::failure::{fail, Outcome};
 use data::json::{Json, Object};
-use pattern::{trim, Lazy};
+use pattern::{pattern, trim};
 use platform::files::{self, TemporaryFolder};
 use platform::machine::Machine;
 use platform::process::Command;
@@ -31,7 +31,7 @@ pub struct OsvRecord {
 }
 
 const SUPPORTED_MAJOR: &str = "2";
-static VERSION: Lazy = Lazy::new(r"osv-scanner version: (\d+)\.(\d+)\.(\d+)", "");
+pattern!(VERSION, r"osv-scanner version: (\d+)\.(\d+)\.(\d+)", "");
 
 /// The version of the scanner at `program`, which must be one this gate was written for.
 pub fn scanner_version(machine: &dyn Machine, program: &str) -> Outcome<String> {

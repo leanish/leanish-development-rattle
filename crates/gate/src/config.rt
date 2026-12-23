@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use data::failure::{fail, Outcome};
 use data::json::{Json, Object};
-use pattern::{trim, Lazy};
+use pattern::{pattern, trim};
 use versions::scheme::{Ecosystem, ECOSYSTEMS};
 
 use crate::npm_lock::NPM_REGISTRY;
@@ -161,8 +161,8 @@ fn is_under(name: &str, prefix: &str, separator: char) -> bool {
 }
 
 const FILE: &str = "supply-chain.json";
-static SCOPE: Lazy = Lazy::new(r"^@[a-z0-9][\w.-]*$", "i");
-static OWNER_AND_REPOSITORY: Lazy = Lazy::new(r"^[\w.-]+\/[\w.-]+$", "");
+pattern!(SCOPE, r"^@[a-z0-9][\w.-]*$", "i");
+pattern!(OWNER_AND_REPOSITORY, r"^[\w.-]+\/[\w.-]+$", "");
 static NO_FIELDS: Object = Object::new();
 
 fn section<'j>(record: &'j Object, name: &str, place: &str, known: &[&str]) -> Outcome<&'j Object> {

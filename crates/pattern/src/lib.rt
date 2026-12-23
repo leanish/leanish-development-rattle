@@ -15,50 +15,26 @@ pub use parse::is_space;
 pub use parts::Parts;
 
 use std::marker::Unconditional;
-use std::sync::OnceLock;
 
 use compile::Program;
 
-/// A pattern that's compiled the first time it's used.
-#[derive(Drop)]
-pub struct Lazy {
-    source: &'static str,
-    flags: &'static str,
-    compiled: OnceLock<Regex>,
-}
+/// `pattern!(NAME, r"source", "flags")` names a pattern that's compiled the first time it's used. `NAME` can then be
+/// used as the `Regex` it stands for.
+#[macro_export]
+macro_rules! pattern {
+    ($NAME:ident, $source:expr, $flags:expr $(,)?) => {
+        #[derive(Clone, Copy)]
+        struct $NAME;
 
-impl Lazy {
-    pub const fn new(source: &'static str, flags: &'static str) -> Lazy {
-        Lazy { source, flags, compiled: OnceLock::new() }
-    }
+        impl std::ops::Deref for $NAME {
+            type Target = $crate::Regex;
 
-    pub fn get(&self) -> &Regex {
-        self.compiled.get_or_init(|| Regex::new(self.source, self.flags))
-    }
-
-    pub fn test(&self, text: &str) -> bool {
-        self.get().test(text)
-    }
-
-    pub fn exec<'t>(&self, text: &'t str) -> Option<Match<'t>> {
-        self.get().exec(text)
-    }
-
-    pub fn all<'t>(&self, text: &'t str) -> Vec<Match<'t>> {
-        self.get().all(text)
-    }
-
-    pub fn replace_all<F: FnMut(&Match) -> String + Drop + Unconditional>(&self, text: &str, replacement: F) -> String {
-        self.get().replace_all(text, replacement)
-    }
-
-    pub fn replace_first<F: FnMut(&Match) -> String + Drop + Unconditional>(&self, text: &str, replacement: F) -> String {
-        self.get().replace_first(text, replacement)
-    }
-
-    pub fn split(&self, text: &str) -> Vec<String> {
-        self.get().split(text)
-    }
+            fn deref(&self) -> &$crate::Regex {
+                static COMPILED: std::sync::OnceLock<$crate::Regex> = std::sync::OnceLock::new();
+                COMPILED.get_or_init(|| $crate::Regex::new($source, $flags))
+            }
+        }
+    };
 }
 
 #[derive(Drop)]

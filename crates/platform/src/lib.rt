@@ -1,4 +1,4 @@
-#![dialect(Rust)]
+#![targets("x86_64-linux")]
 //! What the tools need from the machine: other programs, HTTPS, files, time and randomness.
 
 mod direct;

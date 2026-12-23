@@ -11,7 +11,7 @@ use data::json::{Json, Object};
 use data::order::by_code_units;
 use data::ordered::{distinct, Ordered};
 use data::url::file_path;
-use pattern::{escaped, is_space, trim, Lazy, Match, Regex};
+use pattern::{escaped, is_space, pattern, trim, Match, Regex};
 use platform::files::{self, TemporaryFolder};
 use platform::machine::Machine;
 use platform::paths;
@@ -528,8 +528,8 @@ fn read_output(folder: &str, requested: &str) -> Outcome<Vec<BuildOutput>> {
     Ok(outputs)
 }
 
-static LINE_END: Lazy = Lazy::new(r"\r?\n", "");
-static NEXT_SECTION: Lazy = Lazy::new(r"^\s*(?:\* (?:Try:|Exception is:|Get more help)|BUILD FAILED|[Uu]sage:)", "");
+pattern!(LINE_END, r"\r?\n", "");
+pattern!(NEXT_SECTION, r"^\s*(?:\* (?:Try:|Exception is:|Get more help)|BUILD FAILED|[Uu]sage:)", "");
 const LAST_LINES: usize = 5;
 
 /// Gradle's own description of the problem, or else the line that says most.
@@ -552,7 +552,7 @@ pub fn failure_details(errors: &str) -> String {
 
 const REPOSITORY: &str = "<repository>";
 
-static PARENT: Lazy = Lazy::new(r"\/(?:\.|%2e){2}(?=\/|$)", "i");
+pattern!(PARENT, r"\/(?:\.|%2e){2}(?=\/|$)", "i");
 
 /// Replaces the repository's root in texts, as a path or in a `file:` URI. Builds of one repository run from
 /// different folders, and a failure that names a file in it must compare equal across them.

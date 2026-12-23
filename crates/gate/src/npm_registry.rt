@@ -16,7 +16,7 @@ use data::failure::{fail, Outcome};
 use data::json::{Json, Object};
 use data::moment::Moment;
 use data::ordered::{distinct, Ordered};
-use pattern::Lazy;
+use pattern::pattern;
 use platform::files::text_of;
 use platform::http::{fetch, Request};
 use platform::machine::Machine;
@@ -179,7 +179,7 @@ impl<'a> NpmRegistry<'a> {
 }
 
 const INSTALL_SCRIPTS: [&str; 3] = ["preinstall", "install", "postinstall"];
-static ISO_TIME: Lazy = Lazy::new(r"^\d{4}-\d{2}-\d{2}T", "");
+pattern!(ISO_TIME, r"^\d{4}-\d{2}-\d{2}T", "");
 
 impl Packument {
     fn manifest(&self, version: &str) -> Outcome<&Json> {
@@ -336,7 +336,7 @@ fn read_statement(json: &Json) -> Option<Statement> {
     })
 }
 
-static CONFIG_SOURCE: Lazy = Lazy::new(r"^git\+(https:\/\/[^\s/@?#]+\/[^\s/@?#]+\/[^\s/@?#]+)@\S+$", "");
+pattern!(CONFIG_SOURCE, r"^git\+(https:\/\/[^\s/@?#]+\/[^\s/@?#]+\/[^\s/@?#]+)@\S+$", "");
 
 /// The source in either version of SLSA that npm has used, written the same way for both so that they
 /// compare. A v0.2 URI is `git+https://<host>/<owner>/<repo>@<ref>`, and one with anything else is refused.
@@ -355,7 +355,7 @@ fn build_source(kind: &str, statement: &Json) -> Option<BuildSource> {
     }
 }
 
-static SPACES: Lazy = Lazy::new(r"\s+", "");
+pattern!(SPACES, r"\s+", "");
 
 /// The sha512 of a subresource integrity, in hexadecimal.
 pub fn sha512_hex(integrity: &str) -> Option<String> {
@@ -369,8 +369,8 @@ fn declared_repository(value: &Json) -> Option<String> {
     github_repository(if value.as_object().is_some() { dug_text(value, &["url"])? } else { value.as_text()? })
 }
 
-static GITHUB_URL: Lazy = Lazy::new(r"^(?:git\+)?(?:https?|ssh|git):\/\/(?:[^@/]+@)?github\.com\/([^/]+)\/([^/#?]+?)(?:\.git)?(?:[/#?].*)?$", "i");
-static GITHUB_SHORT: Lazy = Lazy::new(r"^(?:git@github\.com:|github:)?([\w.-]+)\/([\w.-]+?)(?:\.git)?$", "i");
+pattern!(GITHUB_URL, r"^(?:git\+)?(?:https?|ssh|git):\/\/(?:[^@/]+@)?github\.com\/([^/]+)\/([^/#?]+?)(?:\.git)?(?:[/#?].*)?$", "i");
+pattern!(GITHUB_SHORT, r"^(?:git@github\.com:|github:)?([\w.-]+)\/([\w.-]+?)(?:\.git)?$", "i");
 
 /// `owner/repo` in lower case. It's stricter than the lookup of source repositories, since identities are
 /// compared by it.

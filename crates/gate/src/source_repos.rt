@@ -9,7 +9,7 @@ use data::failure::{fail, Outcome};
 use data::json::{quoted, Json};
 use data::url;
 use data::xml::Element;
-use pattern::Lazy;
+use pattern::pattern;
 use platform::http::{fetch, Request};
 use platform::machine::Machine;
 use platform::work::map_limited;
@@ -163,7 +163,7 @@ fn pom_properties(project: &Element, version: &PackageVersion) -> Outcome<BTreeM
     Ok(properties)
 }
 
-static PROPERTY: Lazy = Lazy::new(r"\$\{([^}]+)\}", "");
+pattern!(PROPERTY, r"\$\{([^}]+)\}", "");
 
 fn expanded(value: &str, properties: &BTreeMap<String, String>) -> String {
     PROPERTY.replace_all(value, |found| properties.get(found.group_or_empty(1)).map_or(found.whole(), |value| value.as_str()).to_string())
@@ -175,8 +175,8 @@ fn github_repository(value: &Json) -> Option<String> {
     named_repository(text)
 }
 
-static IN_URL: Lazy = Lazy::new(r"github\.com[/:]([\w.-]+)\/([\w.-]+?)(?:\.git)?(?:[/#?]|$)", "i");
-static SHORTHAND: Lazy = Lazy::new(r"^(?:github:)?([\w.-]+)\/([\w.-]+?)(?:\.git)?$", "i");
+pattern!(IN_URL, r"github\.com[/:]([\w.-]+)\/([\w.-]+?)(?:\.git)?(?:[/#?]|$)", "i");
+pattern!(SHORTHAND, r"^(?:github:)?([\w.-]+)\/([\w.-]+?)(?:\.git)?$", "i");
 
 /// `owner/repo`, in lower case, of any text that names a GitHub repository: URLs (https, git+https, ssh,
 /// `scm:git:` connections) and npm's `owner/repo` and `github:owner/repo`.

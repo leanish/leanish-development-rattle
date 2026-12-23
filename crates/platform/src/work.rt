@@ -39,6 +39,7 @@ pub fn map_limited<T: Sync, R: Send, F: Fn(&T) -> Outcome<R> + Sync>(items: &[T]
 
 /// Answers that are looked up once each, failures included. Whoever asks for one that is being looked
 /// up waits for it.
+#[derive(Drop)]
 pub struct Memo<T> {
     answers: Mutex<BTreeMap<String, Arc<OnceLock<Outcome<T>>>>>,
 }

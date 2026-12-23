@@ -19,7 +19,7 @@ use data::failure::{fail, Outcome};
 use data::moment::Moment;
 use data::order::sorted;
 use data::ordered::distinct;
-use pattern::Lazy;
+use pattern::pattern;
 use versions::scheme::Ecosystem;
 
 use crate::age::has_aged;
@@ -49,7 +49,7 @@ impl<'a> Catalogs<'a> {
 
 // ---- Lines and moves ----
 
-static SEPARATOR: Lazy = Lazy::new(r"[.\-+]", "");
+pattern!(SEPARATOR, r"[.\-+]", "");
 
 /// The compatible line of `version`: as many leading numbers as the config says, or else the ecosystem's
 /// own rule.

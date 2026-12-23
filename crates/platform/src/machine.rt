@@ -22,6 +22,7 @@ pub trait Machine: Sync {
 }
 
 /// The machine this runs on.
+#[derive(Drop)]
 pub struct ThisMachine {
     environment: Environment,
 }
