@@ -17,7 +17,9 @@ case $what in prove | test) ;; *) echo "unknown command $what" >&2; exit 64 ;; e
 
 mkdir -p "$home/state"
 source_root="$(realpath "$home/source")/rattle"
+# The first run builds the image it runs in.
+docker image inspect leanish-rattle:local > /dev/null 2>&1 || docker build --quiet --platform linux/amd64 -t leanish-rattle:local "$root/tools/rattle" > /dev/null
 exec docker run --rm --platform linux/amd64 --network none \
   -v "$(realpath "$home/rattle-toolchain"):/bundle:ro" -v "$(realpath "$home/kit"):/kit:ro" -v "$home/state:/state" \
   -v "$source_root/bazel/harness:/harness:ro" -v "$source_root/bazel/run_tests.sh:/run_tests.sh:ro" \
-  -v "$root:/repo:ro" ubuntu:24.04 bash "/repo/tools/rattle/$what.sh" "$crate" "$@"
+  -v "$root:/repo:ro" leanish-rattle:local bash "/repo/tools/rattle/$what.sh" "$crate" "$@"

@@ -6,11 +6,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use data::failure::{fail, Outcome};
 use data::moment::Moment;
 
+#[unconfined]
 pub fn now() -> Moment {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
-    Moment { milliseconds: since.as_millis() as i64 }
+    i64::try_from(since.as_millis()).ok().and_then(Moment::at).expect("the clock shows a time that a `Date` holds")
 }
 
+#[unconfined]
 fn random_bytes<const N: usize>() -> Outcome<[u8; N]> {
     let mut bytes = [0u8; N];
     let read = std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes));
@@ -18,6 +20,7 @@ fn random_bytes<const N: usize>() -> Outcome<[u8; N]> {
 }
 
 /// A random UUID (version 4).
+#[unconfined]
 pub fn uuid() -> Outcome<String> {
     let mut bytes = random_bytes::<16>()?;
     bytes[6] = bytes[6] & 0x0f | 0x40;
@@ -32,11 +35,14 @@ pub fn uuid() -> Outcome<String> {
     Ok(text)
 }
 
-/// A random number from 0 up to 1.
-pub fn random() -> f64 {
+/// A random number below `limit`.
+#[unconfined]
+pub fn random_below(limit: u32) -> u32 {
     // Only waits are drawn from it, so without a source any fixed number does.
     let bytes = random_bytes::<4>().unwrap_or([0x80, 0, 0, 0]);
-    u32::from_be_bytes(bytes) as f64 / 4_294_967_296.0
+    // The high half of the product, which is below `limit`.
+    let [_, _, _, _, a, b, c, d] = (u32::from_be_bytes(bytes) as u64).wrapping_mul(limit as u64).rotate_left(32).to_be_bytes();
+    u32::from_be_bytes([a, b, c, d])
 }
 
 #[cfg(test)]
@@ -53,8 +59,12 @@ mod tests {
     }
 
     #[test]
-    fn draws_numbers_below_one() {
-        assert!((0..100).all(|_| (0.0..1.0).contains(&random())));
+    fn draws_numbers_below_a_limit() {
+        let mut drawn = Vec::new();
+        for _ in 0..100 {
+            drawn.push(random_below(10));
+        }
+        assert!(drawn.iter().all(|number| *number < 10) && drawn.iter().any(|number| *number != drawn[0]));
         assert!(now().iso().starts_with("20"));
     }
 }

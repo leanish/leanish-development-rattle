@@ -75,8 +75,8 @@ pub fn relative(from: &str, to: &str) -> String {
     let parts = |path: &str| -> Vec<String> { path.split('/').filter(|part| !part.is_empty()).map(|part| part.to_string()).collect() };
     let (from, to) = (parts(&from), parts(&to));
     let shared = from.iter().zip(to.iter()).take_while(|(a, b)| a == b).count();
-    let mut steps = vec!["..".to_string(); from.len() - shared];
-    steps.extend(to[shared..].iter().cloned());
+    let mut steps = vec!["..".to_string(); from.len().saturating_sub(shared)];
+    steps.extend(to.iter().skip(shared).cloned());
     steps.join("/")
 }
 

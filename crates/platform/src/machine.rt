@@ -38,18 +38,22 @@ impl Machine for ThisMachine {
         &self.environment
     }
 
+    #[unconfined]
     fn run(&self, command: &Command) -> Outcome<Finished> {
         process::run(command)
     }
 
+    #[unconfined]
     fn request(&self, request: &Request) -> Result<Response, Unanswered> {
         http::through_curl(request, process::run)
     }
 
+    #[unconfined]
     fn now(&self) -> Moment {
         time::now()
     }
 
+    #[unconfined]
     fn pause(&self, duration: Duration) {
         thread::sleep(duration);
     }

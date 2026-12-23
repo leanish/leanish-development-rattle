@@ -1,6 +1,7 @@
 //! Doing several slow things at once, and none of them twice.
 
 use std::collections::BTreeMap;
+use std::marker::Unconditional;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -10,31 +11,41 @@ use data::failure::Outcome;
 /// Does `work` on each item, at most `limit` at a time, and gives the results in the items' order.
 /// After a failure no more items are started; those under way end first, and the failure of the
 /// earliest item is the answer.
-pub fn map_limited<T: Sync, R: Send, F: Fn(&T) -> Outcome<R> + Sync>(items: &[T], limit: usize, work: F) -> Outcome<Vec<R>> {
+#[unconfined]
+pub fn map_limited<T: Sync, R: Send + Drop, F: Fn(&T) -> Outcome<R> + Sync + Drop + Unconditional>(items: &[T], limit: usize, work: F) -> Outcome<Vec<R>> {
     let next = AtomicUsize::new(0);
     let has_failed = AtomicBool::new(false);
     let mut results: Vec<(usize, Outcome<R>)> = thread::scope(|scope| {
-        let worker = || {
-            let mut done = Vec::new();
-            while !has_failed.load(Ordering::SeqCst) {
-                let index = next.fetch_add(1, Ordering::SeqCst);
-                let Some(item) = items.get(index) else {
-                    break;
-                };
-                let result = work(item);
-                if result.is_err() {
-                    has_failed.store(true, Ordering::SeqCst);
+        let mut workers = Vec::new();
+        for _ in 0..limit.max(1).min(items.len()) {
+            workers.push(scope.spawn(|| {
+                let mut done = Vec::new();
+                while !has_failed.load(Ordering::SeqCst) {
+                    let index = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(item) = items.get(index) else {
+                        break;
+                    };
+                    let result = work(item);
+                    if result.is_err() {
+                        has_failed.store(true, Ordering::SeqCst);
+                    }
+                    done.push((index, result));
                 }
-                done.push((index, result));
-            }
-            done
-        };
-        let workers: Vec<_> = (0..limit.max(1).min(items.len())).map(|_| scope.spawn(worker)).collect();
-        // A thread that panics ends the whole program, so each one has an answer.
-        workers.into_iter().flat_map(|worker| worker.join().unwrap_or_default()).collect()
+                done
+            }));
+        }
+        let mut results = Vec::new();
+        for worker in workers {
+            results.extend(worker.join());
+        }
+        results
     });
     results.sort_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, result)| result).collect()
+    let mut answers = Vec::new();
+    for (_, result) in results {
+        answers.push(result?);
+    }
+    Ok(answers)
 }
 
 /// Answers that are looked up once each, failures included. Whoever asks for one that is being looked
@@ -44,15 +55,14 @@ pub struct Memo<T> {
     answers: Mutex<BTreeMap<String, Arc<OnceLock<Outcome<T>>>>>,
 }
 
-impl<T: Clone> Memo<T> {
+impl<T: Clone + Drop> Memo<T> {
     pub fn new() -> Memo<T> {
         Memo { answers: Mutex::new(BTreeMap::new()) }
     }
 
-    pub fn get<F: FnOnce() -> Outcome<T>>(&self, key: &str, look_up: F) -> Outcome<T> {
+    pub fn get<F: FnOnce() -> Outcome<T> + Drop + Unconditional>(&self, key: &str, look_up: F) -> Outcome<T> {
         let answer = {
-            // A thread that panics ends the whole program, so none leaves the lock broken.
-            let mut answers = self.answers.lock().unwrap();
+            let mut answers = self.answers.lock();
             answers.entry(key.to_string()).or_insert_with(|| Arc::new(OnceLock::new())).clone()
         };
         answer.get_or_init(look_up).clone()

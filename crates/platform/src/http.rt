@@ -1,6 +1,7 @@
 //! HTTPS through `curl`, since Rattle's library has no TLS. Requests behave as Node's `fetch` makes
 //! them: HTTP/1.1, no proxy from the environment, and no settings from the user's `.curlrc`.
 
+use std::marker::Unconditional;
 use std::time::Duration;
 
 use data::failure::{fail, Failure, Outcome};
@@ -104,30 +105,31 @@ pub struct Unanswered {
     pub is_transient: bool,
 }
 
-const RETRIES: u32 = 2;
-const FIRST_WAIT_MILLISECONDS: f64 = 500.0;
+/// Each wait is between half of this and one and a half times it, and the next one is twice as long.
+const FIRST_WAIT_MILLISECONDS: u32 = 500;
 
 /// Makes a request. Reads whose connection fails are repeated twice, after a growing and partly random
 /// wait. An HTTP error is an answer, and never repeated. A failure names the request and its cause.
+#[unconfined]
 pub fn fetch(machine: &dyn Machine, request: &Request) -> Outcome<Response> {
-    let mut attempt = 0;
+    // One for each time that it may be repeated.
+    let mut waits = [FIRST_WAIT_MILLISECONDS, FIRST_WAIT_MILLISECONDS * 2].into_iter();
     loop {
         match machine.request(request) {
             Ok(response) => return Ok(response),
             Err(unanswered) => {
-                if !request.is_read() || !unanswered.is_transient || attempt == RETRIES {
+                let wait = if request.is_read() && unanswered.is_transient { waits.next() } else { None };
+                let Some(wait) = wait else {
                     return fail(format!("{} {} failed: {}", request.method, request.url, unanswered.reason));
-                }
-                let wait = FIRST_WAIT_MILLISECONDS * (1 << attempt) as f64 * (0.5 + time::random());
-                machine.pause(Duration::from_millis(wait as u64));
-                attempt += 1;
+                };
+                machine.pause(Duration::from_millis((wait / 2) as u64 + time::random_below(wait) as u64));
             }
         }
     }
 }
 
 /// Makes one request with the `curl` that `run` starts.
-pub fn through_curl(request: &Request, run: fn(&Command) -> Outcome<Finished>) -> Result<Response, Unanswered> {
+pub fn through_curl<F: Fn(&Command) -> Outcome<Finished> + Drop + Unconditional>(request: &Request, run: F) -> Result<Response, Unanswered> {
     let for_good = |failure: Failure| Unanswered { reason: failure.message().to_string(), is_transient: false };
     // Everything goes in its input: other users can see a program's arguments, and a header may hold a token.
     let settings = settings(request).map_err(for_good)?;
@@ -316,7 +318,7 @@ mod tests {
         }
 
         fn request(&self, _: &Request) -> Result<Response, Unanswered> {
-            self.answers.lock().unwrap().remove(0)
+            self.answers.lock().remove(0)
         }
 
         fn now(&self) -> Moment {
@@ -324,7 +326,7 @@ mod tests {
         }
 
         fn pause(&self, duration: Duration) {
-            self.waits.lock().unwrap().push(duration);
+            self.waits.lock().push(duration);
         }
     }
 
@@ -340,7 +342,7 @@ mod tests {
     fn repeats_only_reads_that_may_pass() {
         let recovering = Scripted::new(vec![broken(true), broken(true), Ok(response(200, &[]))]);
         assert_eq!(fetch(&recovering, &Request::get("https://a.test")).map(|answer| answer.status), Ok(200));
-        let waits = recovering.waits.lock().unwrap().clone();
+        let waits = recovering.waits.lock().clone();
         assert!((250..750).contains(&waits[0].as_millis()) && (500..1500).contains(&waits[1].as_millis()));
 
         let failing = Scripted::new(vec![broken(true), broken(true), broken(true)]);
@@ -370,7 +372,7 @@ mod tests {
     #[test]
     fn asks_curl_without_naming_secrets_in_arguments() {
         fn run(command: &Command) -> Outcome<Finished> {
-            assert_eq!(command.arguments, ["--disable", "--config", "-"]);
+            assert_eq!(command.arguments.join(" "), "--disable --config -");
             let input = files::text_of(&command.input);
             assert!(input.contains("header = \"authorization: Bearer a\\\\b\\\"c\"\n"), "{}", input);
             let errors = "HTTP/1.1 302 Found\r\nLocation: /b\r\n\r\nHTTP/1.1 200 OK\r\nETag: \"x:y\"\r\n\r\n";

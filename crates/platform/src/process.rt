@@ -1,12 +1,13 @@
 //! Running other programs, without a shell.
 
 use std::collections::BTreeMap;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use data::failure::{fail, Outcome};
 
 use crate::direct;
+
+pub use crate::direct::Child;
 
 pub type Environment = BTreeMap<String, String>;
 
@@ -98,39 +99,16 @@ pub enum Event {
     Closed,
 }
 
-/// A running program.
-#[derive(Drop)]
-pub struct Child {
-    pub(crate) events: Receiver<Event>,
-    pub(crate) handle: direct::Handle,
-}
-
-impl Child {
-    /// The next event, or nothing when none comes before `deadline`.
-    pub fn next_event(&self, deadline: Option<Instant>) -> Option<Event> {
-        match deadline {
-            None => self.events.recv().ok(),
-            Some(deadline) => match self.events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(event) => Some(event),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => Some(Event::Closed),
-            },
-        }
-    }
-
-    pub fn kill(&self) {
-        self.handle.kill();
-    }
-}
-
 /// Starts `command`, whose time limit is up to the caller.
+#[unconfined]
 pub fn start(command: &Command) -> Outcome<Child> {
     direct::start(command)
 }
 
 /// Runs `command` to its end. An exit code is never a failure here; not starting is.
+#[unconfined]
 pub fn run(command: &Command) -> Outcome<Finished> {
-    let child = match start(command) {
+    let mut child = match start(command) {
         Ok(child) => child,
         Err(failure) => return fail(format!("couldn't run {}: {}", command.program, failure.message())),
     };
@@ -202,14 +180,24 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
+    fn refusal(command: &Command) -> String {
+        run(command).map_or_else(|failure| failure.message().to_string(), |_| "it ran".to_string())
+    }
+
     #[test]
     fn says_why_a_program_doesnt_start() {
-        let missing = run(&Command::new("no-such-program", &[]));
-        assert_eq!(missing.map_err(|failure| failure.message().to_string()), Err("couldn't run no-such-program: spawn no-such-program ENOENT".to_string()));
-        let elsewhere = run(&shell("true").within("/no-such-directory"));
-        assert_eq!(elsewhere.map_err(|failure| failure.message().to_string()), Err("couldn't run sh: spawn sh ENOENT".to_string()));
-        assert!(run(&Command::new("/etc/passwd", &[])).is_err());
-        assert!(run(&Command::new("printf", &["a\0b"])).is_err());
+        assert_eq!(refusal(&Command::new("no-such-program", &[])), "couldn't run no-such-program: spawn no-such-program ENOENT");
+        assert_eq!(refusal(&Command::new("/etc/passwd", &[])), "couldn't run /etc/passwd: spawn /etc/passwd EACCES");
+    }
+
+    #[test]
+    fn says_when_the_folder_is_missing() {
+        assert_eq!(refusal(&shell("true").within("/no-such-directory")), "couldn't run sh: spawn sh ENOENT");
+    }
+
+    #[test]
+    fn refuses_a_text_that_c_would_cut() {
+        assert_eq!(refusal(&Command::new("printf", &["a\0b"])), "couldn't run printf: \"a\\0b\" has a NUL");
     }
 
     #[test]

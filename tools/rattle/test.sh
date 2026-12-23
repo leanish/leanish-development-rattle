@@ -18,6 +18,13 @@ step test-list $1 list --tests $libfaces $(faces $1) /repo/crates/$1/src/lib.rt
 make harness /harness/plain.rt "" "--interface $o/$1.rti --codegen-interface $o/$1.rtc"
 objects=""; for c in $lib; do objects="$objects $b/library/$c/$c.rto"; done
 for c in $done_ harness; do objects="$objects $o/$c.rto"; done
-$b/rattle link --unproved --crate-name harness --output $o/harness $objects 2>&1 | { grep -v 'no theorem covers' || true; }
+image=""
+sources=$(for c in $done_; do ls /repo/crates/$c/c/*.c 2> /dev/null || true; done)
+if [ -n "$sources" ]; then
+  $b/rattle imports --crate-name harness --output $o/imports.o $objects
+  gcc -O2 -Wall -Wextra -Werror -o $o/image $o/imports.o $sources
+  image="--image $o/image"
+fi
+$b/rattle link --unproved --crate-name harness --output $o/harness $image $objects 2>&1 | { grep -v 'no theorem covers' || true; }
 set +e
 bash /run_tests.sh $o/harness $o/harness $o/$1.list

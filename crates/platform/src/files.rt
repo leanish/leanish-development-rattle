@@ -30,20 +30,24 @@ pub enum Kind {
     Other,
 }
 
+#[unconfined]
 pub fn read(path: &str) -> Outcome<Vec<u8>> {
     fs::read(path).map_err(|error| failure(&error, "open", path))
 }
 
 /// Nothing when there's no such file.
+#[unconfined]
 pub fn read_if_there(path: &str) -> Outcome<Option<Vec<u8>>> {
     unless_missing(fs::read(path), "open", path)
 }
 
 /// Bytes that aren't UTF-8 become replacement characters, as they do in Node.
+#[unconfined]
 pub fn read_text(path: &str) -> Outcome<String> {
     Ok(text_of(&read(path)?))
 }
 
+#[unconfined]
 pub fn read_text_if_there(path: &str) -> Outcome<Option<String>> {
     Ok(read_if_there(path)?.map(|bytes| text_of(&bytes)))
 }
@@ -52,21 +56,25 @@ pub fn text_of(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).to_string()
 }
 
+#[unconfined]
 pub fn write(path: &str, bytes: &[u8]) -> Outcome<()> {
     fs::write(path, bytes).map_err(|error| failure(&error, "open", path))
 }
 
+#[unconfined]
 pub fn append(path: &str, bytes: &[u8]) -> Outcome<()> {
     let file = fs::OpenOptions::new().append(true).create(true).open(path);
     file.and_then(|mut file| file.write_all(bytes)).map_err(|error| failure(&error, "open", path))
 }
 
 /// What is at `path`, past any links; nothing when there's nothing.
+#[unconfined]
 pub fn entry(path: &str) -> Outcome<Option<Entry>> {
     Ok(unless_missing(fs::metadata(path), "stat", path)?.map(|metadata| entry_of(&metadata)))
 }
 
 /// The same, but a link is itself the entry.
+#[unconfined]
 pub fn link_entry(path: &str) -> Outcome<Option<Entry>> {
     Ok(unless_missing(fs::symlink_metadata(path), "lstat", path)?.map(|metadata| entry_of(&metadata)))
 }
@@ -85,11 +93,13 @@ fn entry_of(metadata: &fs::Metadata) -> Entry {
 }
 
 /// The names in a folder, in no particular order.
+#[unconfined]
 pub fn names(folder: &str) -> Outcome<Vec<String>> {
     names_from(fs::read_dir(folder).map_err(|error| failure(&error, "scandir", folder))?, folder)
 }
 
 /// The same; nothing when there's no such folder.
+#[unconfined]
 pub fn names_if_there(folder: &str) -> Outcome<Option<Vec<String>>> {
     match unless_missing(fs::read_dir(folder), "scandir", folder)? {
         Some(entries) => Ok(Some(names_from(entries, folder)?)),
@@ -97,6 +107,7 @@ pub fn names_if_there(folder: &str) -> Outcome<Option<Vec<String>>> {
     }
 }
 
+#[unconfined]
 fn names_from(entries: fs::ReadDir, folder: &str) -> Outcome<Vec<String>> {
     let mut names = Vec::new();
     for entry in entries {
@@ -107,11 +118,13 @@ fn names_from(entries: fs::ReadDir, folder: &str) -> Outcome<Vec<String>> {
 }
 
 /// The path with every link followed.
+#[unconfined]
 pub fn real_path(path: &str) -> Outcome<String> {
     path_text(fs::canonicalize(path).map_err(|error| failure(&error, "realpath", path))?, path)
 }
 
 /// The same; nothing when there's nothing at its end, or a link on the way is broken.
+#[unconfined]
 pub fn real_path_if_there(path: &str) -> Outcome<Option<String>> {
     match unless_missing(fs::canonicalize(path), "realpath", path)? {
         Some(real) => Ok(Some(path_text(real, path)?)),
@@ -127,11 +140,13 @@ fn path_text(real: PathBuf, path: &str) -> Outcome<String> {
 }
 
 /// Makes the folder and those above it. It may be there already.
+#[unconfined]
 pub fn make_folders(path: &str) -> Outcome<()> {
     fs::create_dir_all(path).map_err(|error| failure(&error, "mkdir", path))
 }
 
 /// Removes a file, or a folder and all it holds, if it's there.
+#[unconfined]
 pub fn remove(path: &str) -> Outcome<()> {
     let removed = match link_entry(path)? {
         None => return Ok(()),
@@ -142,17 +157,18 @@ pub fn remove(path: &str) -> Outcome<()> {
 }
 
 /// The folder for temporary files, with links followed.
+#[unconfined]
 fn temporary_root() -> Outcome<String> {
     real_path(&std::env::var("TMPDIR").unwrap_or("/tmp".to_string()))
 }
 
 /// A new folder of its own, removed when this is dropped.
-#[derive(Drop)]
 pub struct TemporaryFolder {
     path: String,
 }
 
 impl TemporaryFolder {
+    #[unconfined]
     pub fn new(prefix: &str) -> Outcome<TemporaryFolder> {
         let path = paths::join(&[&temporary_root()?, &format!("{}{}", prefix, time::uuid()?)]);
         fs::create_dir(path.as_str()).map_err(|error| failure(&error, "mkdtemp", &path))?;
@@ -172,6 +188,7 @@ impl TemporaryFolder {
 }
 
 impl Drop for TemporaryFolder {
+    #[unconfined]
     fn drop(&mut self) {
         // What is left of it does no harm, and there's no one to tell.
         let _ = remove(&self.path);
