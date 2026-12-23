@@ -30,7 +30,7 @@ use crate::planning::Planning;
 use crate::report::{config_digest, escaped, Mode, Report};
 use crate::security_candidates;
 use crate::shape::parsed;
-use crate::tree::{Commit, Tree, WorkingTree};
+use crate::tree::{Commit, Tree, WorkingTree, WORKING_TREE};
 
 const USAGE: &str = "usage:
   supply-chain candidates --rule security|bump [--head <rev> | --head worktree] [--head-gradle <file>] [--repo <dir>] [--out <file>]
@@ -41,8 +41,6 @@ const USAGE: &str = "usage:
   supply-chain npm-signatures [--repo <dir>]";
 
 const OPTIONS: [&str; 10] = ["base", "head", "repo", "report", "out", "base-gradle", "head-gradle", "rule", "init-script", "define"];
-/// The tree that isn't a commit.
-const WORKTREE: &str = "worktree";
 
 const PASSES: i32 = 0;
 const FAILS: i32 = 1;
@@ -232,7 +230,7 @@ impl Call<'_> {
     #[unconfined]
     fn with_head<T: Drop, F: FnOnce(&dyn Tree) -> Outcome<T> + Drop + Unconditional>(&self, use_it: F) -> Outcome<T> {
         match self.option("head") {
-            Some(WORKTREE) => use_it(&WorkingTree::new(&self.root)),
+            Some(WORKING_TREE) => use_it(&WorkingTree::new(&self.root)),
             revision => {
                 let repository = Repository::find(self.machine, &self.root)?;
                 use_it(&Commit::new(&repository, revision.unwrap_or("HEAD"))?)
@@ -248,7 +246,7 @@ impl Call<'_> {
             Some(_) if builds.is_empty() => fail(format!("{} has no Gradle builds, but --{}-gradle was given", tree.id(), side)),
             None if builds.is_empty() => Ok(None),
             Some(file) => Ok(Some(GradleInventory::read(&parsed(&files::read_text(file)?, file)?, tree.id(), builds)?)),
-            None if tree.id() == WORKTREE => Ok(Some(gradle::run(self.machine, &self.root, builds, WORKTREE, &Additions::default())?)),
+            None if tree.id() == WORKING_TREE => Ok(Some(gradle::run(self.machine, &self.root, builds, WORKING_TREE, &Additions::default())?)),
             None => fail(format!("{} has Gradle builds: make its inventory with `gradle-inventory` on a checkout and pass it with --{}-gradle", tree.id(), side)),
         }
     }
@@ -334,7 +332,7 @@ impl Call<'_> {
     fn gradle_inventory(&self) -> Outcome<i32> {
         let additions = self.additions()?;
         match self.option("head") {
-            Some(WORKTREE) => self.write_inventory(&WorkingTree::new(&self.root), &additions),
+            Some(WORKING_TREE) => self.write_inventory(&WorkingTree::new(&self.root), &additions),
             Some(other) => fail(format!("gradle-inventory inventories HEAD or, with --head worktree, the working tree; got --head {}", other)),
             None => {
                 let repository = Repository::find(self.machine, &self.root)?;

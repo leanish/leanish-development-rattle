@@ -1,0 +1,7 @@
+#![targets("x86_64-linux")]
+//! What a tool needs to have an agent change a repository: GitHub, the working copy and the agent's own program.
+
+pub mod github;
+
+#[cfg(test)]
+mod fake;

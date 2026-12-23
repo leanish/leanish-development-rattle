@@ -1,0 +1,91 @@
+//! A machine for tests: it gives answers in the order they're scripted, and keeps what it was asked.
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use data::failure::{fail, Outcome};
+use data::json::Json;
+use data::moment::Moment;
+use platform::http::{Request, Response, Unanswered};
+use platform::machine::Machine;
+use platform::process::{Command, Environment, Finished};
+
+/// What `outcome` holds; the test fails with the message otherwise.
+pub fn done<T: Drop>(outcome: Outcome<T>) -> T {
+    match outcome {
+        Ok(value) => value,
+        Err(failure) => {
+            // The test runner doesn't show a panic's own formatted text.
+            eprintln!("{}", failure.message());
+            panic!("it failed")
+        }
+    }
+}
+
+/// What a list of texts is compared with.
+pub fn texts(texts: &[&str]) -> Vec<String> {
+    texts.iter().map(|text| text.to_string()).collect()
+}
+
+pub type Reply = Result<Response, Unanswered>;
+
+pub fn answer(status: u16, body: &str) -> Reply {
+    Ok(Response { status, headers: Vec::new(), body: body.as_bytes().to_vec() })
+}
+
+pub fn limited(header: &str, value: &str) -> Reply {
+    Ok(Response { status: 403, headers: vec![(header.to_string(), value.to_string())], body: b"{}".to_vec() })
+}
+
+pub fn unanswered(reason: &str) -> Reply {
+    Err(Unanswered { reason: reason.to_string(), is_transient: true })
+}
+
+#[derive(Drop)]
+pub struct FakeMachine {
+    environment: Environment,
+    replies: Mutex<Vec<Reply>>,
+    asked: Mutex<Vec<Request>>,
+}
+
+impl FakeMachine {
+    pub fn answering(mut replies: Vec<Reply>) -> FakeMachine {
+        replies.reverse();
+        FakeMachine { environment: Environment::new(), replies: Mutex::new(replies), asked: Mutex::new(Vec::new()) }
+    }
+
+    pub fn asked(&self) -> Vec<Request> {
+        self.asked.lock().clone()
+    }
+
+    /// Each request's method and address, without what's before `from`.
+    pub fn addresses(&self, from: &str) -> Vec<String> {
+        self.asked().iter().map(|request| format!("{} {}", request.method, request.url.replace(from, ""))).collect()
+    }
+
+    /// The JSON that a request sent.
+    pub fn sent(&self, at: usize) -> Json {
+        Json::parse(self.asked()[at].body.as_deref().unwrap_or("")).unwrap()
+    }
+}
+
+impl Machine for FakeMachine {
+    fn environment(&self) -> &Environment {
+        &self.environment
+    }
+
+    fn run(&self, command: &Command) -> Outcome<Finished> {
+        fail(format!("{} isn't scripted", command.program))
+    }
+
+    fn request(&self, request: &Request) -> Result<Response, Unanswered> {
+        self.asked.lock().push(request.clone());
+        self.replies.lock().pop().unwrap_or_else(|| unanswered("nothing more is scripted"))
+    }
+
+    fn now(&self) -> Moment {
+        Moment::read("2026-01-31T00:00:00Z").unwrap()
+    }
+
+    fn pause(&self, _duration: Duration) {}
+}

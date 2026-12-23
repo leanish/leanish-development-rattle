@@ -77,6 +77,17 @@ impl Json {
         }
     }
 
+    /// Whether both hold the same, whatever the order of their keys.
+    pub fn is_same(&self, other: &Json) -> bool {
+        match (self, other) {
+            (Json::List(own), Json::List(others)) => own.len() == others.len() && own.iter().zip(others).all(|(own, other)| own.is_same(other)),
+            (Json::Object(own), Json::Object(others)) => {
+                own.len() == others.len() && own.entries().iter().all(|(key, value)| others.get(key).is_some_and(|other| value.is_same(other)))
+            }
+            _ => self == other,
+        }
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, Json::Null)
     }
@@ -691,6 +702,13 @@ mod tests {
         ] {
             assert!(refused(text), "{} was read", text);
         }
+    }
+
+    #[test]
+    fn compares_without_the_keys_order() {
+        let same = |left: &str, right: &str| Json::parse(left).unwrap().is_same(&Json::parse(right).unwrap());
+        assert!(same(r#"{"a":[1,{"b":2,"c":3}],"d":null}"#, r#"{"d":null,"a":[1,{"c":3,"b":2}]}"#));
+        assert!(!same("[1,2]", "[2,1]") && !same(r#"{"a":1}"#, r#"{"b":1}"#) && !same(r#"{"a":1}"#, r#"{"a":1,"b":1}"#) && !same("1", "\"1\""));
     }
 
     #[test]

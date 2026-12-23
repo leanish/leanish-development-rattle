@@ -1,0 +1,79 @@
+//! A machine for tests, with the programs it's given and nothing else.
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use data::failure::{fail, Outcome};
+use data::moment::Moment;
+use platform::http::{Request, Response, Unanswered};
+use platform::machine::Machine;
+use platform::process::{Command, Environment, Finished};
+
+/// What `outcome` holds; the test fails with the message otherwise.
+pub fn done<T: Drop>(outcome: Outcome<T>) -> T {
+    match outcome {
+        Ok(value) => value,
+        Err(failure) => {
+            // The test runner doesn't show a panic's own formatted text.
+            eprintln!("{}", failure.message());
+            panic!("it failed")
+        }
+    }
+}
+
+/// What a list of texts is compared with.
+pub fn texts(texts: &[&str]) -> Vec<String> {
+    texts.iter().map(|text| text.to_string()).collect()
+}
+
+/// A program's exit code and output.
+type Program = fn(&Command) -> (i32, Vec<u8>);
+
+#[derive(Drop)]
+pub struct FakeMachine {
+    environment: Environment,
+    programs: Vec<(&'static str, Program)>,
+    ran: Mutex<Vec<Command>>,
+}
+
+impl FakeMachine {
+    pub fn new() -> FakeMachine {
+        FakeMachine { environment: Environment::new(), programs: Vec::new(), ran: Mutex::new(Vec::new()) }
+    }
+
+    pub fn with_program(mut self, name: &'static str, program: Program) -> FakeMachine {
+        self.programs.push((name, program));
+        self
+    }
+
+    pub fn ran(&self) -> Vec<Command> {
+        self.ran.lock().clone()
+    }
+}
+
+impl Machine for FakeMachine {
+    fn environment(&self) -> &Environment {
+        &self.environment
+    }
+
+    fn run(&self, command: &Command) -> Outcome<Finished> {
+        self.ran.lock().push(command.clone());
+        match self.programs.iter().find(|(name, _)| *name == command.program) {
+            Some((_, program)) => {
+                let (code, output) = program(command);
+                Ok(Finished { code, output, errors: Vec::new() })
+            }
+            None => fail(format!("{} isn't here", command.program)),
+        }
+    }
+
+    fn request(&self, request: &Request) -> Result<Response, Unanswered> {
+        Err(Unanswered { reason: format!("{} isn't here", request.url), is_transient: false })
+    }
+
+    fn now(&self) -> Moment {
+        Moment::read("2026-01-31T00:00:00Z").unwrap()
+    }
+
+    fn pause(&self, _duration: Duration) {}
+}

@@ -1,0 +1,306 @@
+//! A tool's plan within its pull request: what people read, and then the plan itself in a hidden comment, so that a later
+//! run reads back exactly what was planned. It's JSON in base64, compressed first when it wouldn't fit.
+
+use codec::base64;
+use data::failure::{fail, Failure, Outcome};
+use data::json::Json;
+use data::text::units;
+use pattern::{pattern, trim, trim_end, trim_start, Parts};
+use platform::files::text_of;
+use platform::machine::Machine;
+use platform::process::{without_credentials, Command};
+
+const PLAN: &str = "<!-- leanish:plan";
+const STATE: &str = "<!-- leanish:state";
+const MARKER: &str = "<!-- leanish:";
+pattern!(BLOCK, r"<!-- leanish:plan(:br)? ([A-Za-z0-9+\/=]+) -->", "");
+
+/// The most that a plan's section takes. The rest is for the agent's description.
+pub const SECTION_LIMIT: usize = 43_000;
+/// GitHub's limit for a pull request's body.
+pub const BODY_LIMIT: usize = 65_536;
+/// The most that a plan takes as JSON, which also bounds what decompressing one gives.
+const PLAN_LIMIT: usize = 1_048_576;
+/// Far deeper than any plan. Signing one goes into it recursively.
+const DEPTH_LIMIT: usize = 64;
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum PlanFailure {
+    /// What was asked for passes a limit of size.
+    TooLarge(String),
+    Other(String),
+}
+
+impl From<PlanFailure> for Failure {
+    fn from(failure: PlanFailure) -> Failure {
+        match failure {
+            PlanFailure::TooLarge(message) | PlanFailure::Other(message) => Failure::new(message),
+        }
+    }
+}
+
+impl From<Failure> for PlanFailure {
+    fn from(failure: Failure) -> PlanFailure {
+        PlanFailure::Other(failure.message().to_string())
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct PlanSection {
+    pub heading: String,
+    /// Lines of Markdown. When they don't all fit, the first ones do, and one more says how many aren't there.
+    pub people: String,
+    /// What comes after them in every case.
+    pub footer: Option<String>,
+    pub plan: Json,
+    /// What a failure calls it, as in `bump-it's plan`.
+    pub name: String,
+}
+
+impl PlanSection {
+    /// The section's text. Its plan is compressed only when it wouldn't fit otherwise.
+    #[unconfined]
+    pub fn text(&self, machine: &dyn Machine) -> Result<String, PlanFailure> {
+        let json = self.plan.compact();
+        if json.len() > PLAN_LIMIT {
+            return Err(PlanFailure::TooLarge(format!("{} is too large for a PR body: {} bytes of JSON, over {}", self.name, json.len(), PLAN_LIMIT)));
+        }
+        // These can quote names and errors from elsewhere, and a block in them would be read first.
+        let people = defused(&self.people);
+        let plain = self.with(&people, &format!("{} {} -->", PLAN, base64::encode(json.as_bytes())));
+        if units(&plain) <= SECTION_LIMIT {
+            return Ok(plain);
+        }
+        let block = format!("{}:br {} -->", PLAN, base64::encode(&compressed(json.as_bytes(), machine)?));
+        let whole = self.with(&people, &block);
+        if units(&whole) <= SECTION_LIMIT {
+            return Ok(whole);
+        }
+        let none = self.with(&not_shown(&people), &block);
+        if units(&none) > SECTION_LIMIT {
+            return Err(PlanFailure::TooLarge(format!(
+                "{} is too large for a PR body: without its table it still takes {} characters of the section's {}, {} of them its compressed block",
+                self.name, units(&none), SECTION_LIMIT, block.len()
+            )));
+        }
+        // Each more line makes it no shorter, so the first that doesn't fit ends it.
+        let mut fitting = none;
+        let mut end = 0usize;
+        for line in people.split_inclusive('\n') {
+            end = end.saturating_add(line.len());
+            let (shown, hidden) = people.split_at_checked(end).unwrap_or((&people, ""));
+            let cut = self.with(trim_start(&format!("{}\n\n{}", trim_end(shown), not_shown(hidden))), &block);
+            if hidden.is_empty() || units(&cut) > SECTION_LIMIT {
+                break;
+            }
+            fitting = cut;
+        }
+        Ok(fitting)
+    }
+
+    fn with(&self, people: &str, block: &str) -> String {
+        let footer = self.footer.as_ref().map_or(String::new(), |footer| format!("{}\n\n", defused(footer)));
+        format!("{}\n\n{}\n\n{}{}", self.heading, people, footer, block)
+    }
+}
+
+fn not_shown(hidden: &str) -> String {
+    let count = hidden.split('\n').filter(|line| !trim(line).is_empty()).count();
+    let (lines, verb) = if count == 1 { ("line", "isn't") } else { ("lines", "aren't") };
+    format!("_{} more {} of this plan {} shown here; the hidden plan below has all of it._", count, lines, verb)
+}
+
+/// The comment that holds `plan`.
+pub fn plan_block(plan: &Json) -> String {
+    format!("{} {} -->", PLAN, base64::encode(plan.compact().as_bytes()))
+}
+
+/// Text with the opening of every marker of the tools changed, so that it reads the same and nothing takes it for one.
+pub fn defused(text: &str) -> String {
+    text.replace(MARKER, "&lt;!-- leanish:")
+}
+
+/// Refuses an agent's description with a plan, which would be read instead of the tool's, or with a state.
+pub fn check_no_marker(body: &str) -> Outcome<()> {
+    for (marker, name) in [(PLAN, "plan"), (STATE, "state")] {
+        if body.contains(marker) {
+            return fail(format!("the agent returned a reserved {} marker in its PR description", name));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Drop)]
+struct Block<'b> {
+    start: usize,
+    end: usize,
+    is_compressed: bool,
+    data: &'b str,
+}
+
+/// The body's first block.
+fn first_block(body: &str) -> Option<Block<'_>> {
+    let found = BLOCK.exec(body)?;
+    let data = found.group(2).filter(|data| data.len() <= BODY_LIMIT)?;
+    Some(Block { start: found.start(), end: found.end(), is_compressed: found.group(1).is_some(), data })
+}
+
+/// The plan in the body's first block. Nothing without one, or when it can't be read: a later one never stands for it.
+/// It fails only when Node can't be run to decompress it, since then there's no telling.
+#[unconfined]
+pub fn plan_in(body: &str, machine: &dyn Machine) -> Outcome<Option<Json>> {
+    let Some(block) = first_block(body) else {
+        return Ok(None);
+    };
+    let packed = base64::decode(block.data);
+    let json = if block.is_compressed { decompressed(&packed, machine)? } else { Some(packed) };
+    let Some(json) = json.filter(|json| json.len() <= PLAN_LIMIT) else {
+        return Ok(None);
+    };
+    let text = text_of(&json);
+    if depth(&text) > DEPTH_LIMIT {
+        return Ok(None);
+    }
+    Ok(Json::parse(&text).ok())
+}
+
+/// How deep its lists and objects go. Brackets within texts don't count.
+fn depth(json: &str) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0usize);
+    let (mut is_text, mut is_escaped) = (false, false);
+    for byte in json.bytes() {
+        match byte {
+            _ if is_escaped => is_escaped = false,
+            b'\\' if is_text => is_escaped = true,
+            b'"' => is_text = !is_text,
+            b'[' | b'{' if !is_text => {
+                depth = depth.saturating_add(1);
+                deepest = deepest.max(depth);
+            }
+            b']' | b'}' if !is_text => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// `body` with its section, from `heading` to the end of the block, replaced by `section`, or with it at its end. It
+/// fails on a body with a block that it wouldn't replace, since readers take the first one.
+pub fn with_plan_section(body: &str, heading: &str, section: &str) -> Result<String, PlanFailure> {
+    if !section.starts_with(heading) || first_block(section).is_none() {
+        return Err(PlanFailure::Other(format!("a plan section starts with '{}' and carries its block", heading)));
+    }
+    let start = body.find(heading);
+    let result = match (first_block(body), start) {
+        (None, _) if !BLOCK.test(body) => format!("{}\n\n{}", trim_end(body), section),
+        (Some(block), Some(start)) if start <= block.start => format!("{}{}{}", body.part(0, start), section, body.rest(block.end)),
+        _ => return Err(PlanFailure::Other(format!("the PR's body has a plan block outside its '{}' section; a person needs to remove it or restore the section", heading))),
+    };
+    check_fits(&result)?;
+    Ok(result)
+}
+
+pub fn check_fits(body: &str) -> Result<(), PlanFailure> {
+    if units(body) > BODY_LIMIT {
+        return Err(PlanFailure::TooLarge(format!("the PR body would be {} characters, over GitHub's {}", units(body), BODY_LIMIT)));
+    }
+    Ok(())
+}
+
+// ---- Brotli, which Node has ----
+
+const COMPRESS: &str = r#"process.stdout.write(require("node:zlib").brotliCompressSync(require("node:fs").readFileSync(0)))"#;
+/// It ends with 3 for data that isn't Brotli's, or that gives more than the limit in its argument.
+const DECOMPRESS: &str = r#"let out; try { out = require("node:zlib").brotliDecompressSync(require("node:fs").readFileSync(0), { maxOutputLength: Number(process.argv[1]) }); } catch { process.exit(3); } process.stdout.write(out)"#;
+const NOT_READABLE: i32 = 3;
+
+#[unconfined]
+fn compressed(bytes: &[u8], machine: &dyn Machine) -> Outcome<Vec<u8>> {
+    let command = Command::new("node", &["-e", COMPRESS]).with_environment(without_credentials(machine.environment())).with_input(bytes);
+    let finished = machine.run(&command)?;
+    if finished.code != 0 {
+        return fail(format!("node couldn't compress a plan: {}", finished.errors_text()));
+    }
+    Ok(finished.output)
+}
+
+#[unconfined]
+fn decompressed(packed: &[u8], machine: &dyn Machine) -> Outcome<Option<Vec<u8>>> {
+    let command = Command::new("node", &["-e", DECOMPRESS, &PLAN_LIMIT.to_string()]).with_environment(without_credentials(machine.environment())).with_input(packed);
+    let finished = machine.run(&command)?;
+    match finished.code {
+        0 => Ok(Some(finished.output)),
+        NOT_READABLE => Ok(None),
+        _ => fail(format!("node couldn't decompress a plan: {}", finished.errors_text())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, FakeMachine};
+
+    fn section(people: &str, plan: &str) -> PlanSection {
+        PlanSection { heading: "## Plan".to_string(), people: people.to_string(), footer: Some("end".to_string()), plan: Json::text(plan), name: "bump-it's plan".to_string() }
+    }
+
+    #[test]
+    fn writes_a_plan_and_reads_it_back() {
+        let machine = FakeMachine::new();
+        let text = section("a <!-- leanish:plan e30= -->", "p").text(&machine).unwrap();
+        assert_eq!(text, "## Plan\n\na &lt;!-- leanish:plan e30= -->\n\nend\n\n<!-- leanish:plan InAi -->");
+        assert_eq!(done(plan_in(&text, &machine)), Some(Json::text("p")));
+        assert!(machine.ran().is_empty());
+    }
+
+    #[test]
+    fn compresses_what_wouldnt_fit() {
+        // What stands in for Node gives back its input's end, and takes it for the whole when decompressing.
+        let machine = FakeMachine::new().with_program("node", |command| (0, if command.arguments[1] == COMPRESS { b"xy".to_vec() } else { b"\"whole\"".to_vec() }));
+        let text = section("row", &"p".repeat(40_000)).text(&machine).unwrap();
+        assert_eq!(text, "## Plan\n\nrow\n\nend\n\n<!-- leanish:plan:br eHk= -->");
+        assert_eq!(done(plan_in(&text, &machine)), Some(Json::text("whole")));
+        // The table loses its last lines.
+        let row = "r".repeat(1_000);
+        let cut = section(&vec![row.as_str(); 60].join("\n"), "p").text(&machine).unwrap();
+        assert!(units(&cut) <= SECTION_LIMIT && units(&cut) > SECTION_LIMIT - 1_100);
+        assert!(cut.contains("\n\n_18 more lines of this plan aren't shown here; the hidden plan below has all of it._\n\nend"), "{}", cut.rest(41_000));
+        let long = section(&"r".repeat(50_000), "p").text(&machine).unwrap();
+        assert!(long.starts_with("## Plan\n\n_1 more line of this plan isn't shown here;"));
+        let full = PlanSection { footer: Some("f".repeat(43_000)), ..section("", "p") }.text(&machine);
+        assert!(matches!(full, Err(PlanFailure::TooLarge(_))));
+        assert!(matches!(section("", &"p".repeat(1_048_576)).text(&machine), Err(PlanFailure::TooLarge(_))));
+    }
+
+    #[test]
+    fn a_plan_that_cant_be_read_is_none() {
+        let machine = FakeMachine::new().with_program("node", |_| (3, Vec::new()));
+        let nested = |levels: usize| plan_block(&Json::parse(&format!("{}{}", "[".repeat(levels), "]".repeat(levels))).unwrap());
+        for body in ["none", "<!-- leanish:plan !! -->", "<!-- leanish:plan e30 --> <!-- leanish:plan bm8= -->".replace("e30", "bm8=").as_str(), "<!-- leanish:plan:br eHk= -->", &nested(65)] {
+            assert_eq!(done(plan_in(body, &machine)), None);
+        }
+        assert!(done(plan_in(&nested(64), &machine)).is_some());
+        assert_eq!((depth(r#"["[[","\"["]"#), depth("[[],[[]]]")), (1, 3));
+        let broken = FakeMachine::new().with_program("node", |_| (1, Vec::new()));
+        assert!(plan_in("<!-- leanish:plan:br eHk= -->", &broken).is_err());
+    }
+
+    #[test]
+    fn replaces_only_its_own_section() {
+        let new = "## Plan\n\nnew\n\n<!-- leanish:plan bmV3 -->";
+        let replaced = |body: &str| with_plan_section(body, "## Plan", new);
+        assert_eq!(replaced("intro\n").unwrap(), format!("intro\n\n{}", new));
+        assert_eq!(replaced("intro\n\n## Plan\nold\n<!-- leanish:plan b2xk -->\nafter").unwrap(), format!("intro\n\n{}\nafter", new));
+        for body in ["<!-- leanish:plan b2xk --> ## Plan", "x <!-- leanish:plan b2xk -->"] {
+            assert_eq!(replaced(body), Err(PlanFailure::Other("the PR's body has a plan block outside its '## Plan' section; a person needs to remove it or restore the section".to_string())));
+        }
+        assert!(matches!(replaced(&"x".repeat(65_500)), Err(PlanFailure::TooLarge(_))));
+        assert!(with_plan_section("", "## Plan", "## Plan").is_err());
+    }
+
+    #[test]
+    fn an_agent_cant_write_markers() {
+        assert!(check_no_marker("fine <!-- leanish:x -->").is_ok());
+        assert!(check_no_marker("<!-- leanish:plan:br x -->").is_err() && check_no_marker("<!-- leanish:state -->").is_err());
+    }
+}

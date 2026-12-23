@@ -1,0 +1,219 @@
+//! An npm lockfile as a graph: every installed copy, and the copy that Node finds for each dependency, in the nearest
+//! `node_modules` above. The root and the workspaces declare; installed packages only depend.
+
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::ordered::Ordered;
+use pattern::{pattern, trim};
+use versions::npm;
+
+const MODULES: &str = "node_modules/";
+
+/// An installed copy of a registry's package.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Copy {
+    /// Its key in the lockfile.
+    pub path: String,
+    /// The package's own name, even under an alias.
+    pub name: String,
+    /// What its folder is called: its name, or an alias.
+    pub installed_as: String,
+    pub version: String,
+    /// It comes within its parent's archive, and only moves with it.
+    pub is_bundled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EdgeKind {
+    Dependency,
+    Optional,
+    Dev,
+    Peer,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Edge {
+    /// The dependent's key: the root's is empty, and a workspace's its folder.
+    pub from: String,
+    pub key: String,
+    pub spec: String,
+    pub kind: EdgeKind,
+    /// The root or a workspace declares it.
+    pub is_declared: bool,
+    /// The copy's path; nothing when none is installed.
+    pub to: Option<String>,
+}
+
+#[derive(Clone, Drop)]
+pub struct NpmGraph {
+    pub packages: Object,
+    edges: Vec<Edge>,
+}
+
+impl NpmGraph {
+    pub fn new(lock: &Json) -> Outcome<NpmGraph> {
+        let Some(Json::Object(packages)) = lock.get("packages") else {
+            return fail("the lockfile has no `packages` map".to_string());
+        };
+        let mut edges = Vec::new();
+        for (from, entry) in packages.entries() {
+            if !is_link(entry) {
+                edges.extend(edges_from(packages, from, entry));
+            }
+        }
+        Ok(NpmGraph { packages: packages.clone(), edges })
+    }
+
+    /// Every copy from a registry: not the root, a workspace or a link.
+    pub fn copies(&self) -> Vec<Copy> {
+        self.packages.entries().iter().filter_map(|(path, entry)| copy_at(path, entry)).collect()
+    }
+
+    pub fn edges_to(&self, path: &str) -> Vec<&Edge> {
+        self.edges.iter().filter(|edge| edge.to.as_deref() == Some(path)).collect()
+    }
+
+    pub fn declared_edges(&self) -> Vec<&Edge> {
+        self.edges.iter().filter(|edge| edge.is_declared).collect()
+    }
+
+    /// The name of the package at `path`, whatever it is.
+    pub fn name_at<'a>(&'a self, path: &'a str) -> Option<&'a str> {
+        let entry = self.packages.get(path)?;
+        entry.get("name").and_then(|name| name.as_text()).or_else(|| path.rsplit_once(MODULES).map(|(_, name)| name))
+    }
+}
+
+fn is_link(entry: &Json) -> bool {
+    entry.get("link") == Some(&Json::Bool(true))
+}
+
+fn copy_at(path: &str, entry: &Json) -> Option<Copy> {
+    let (_, installed_as) = path.rsplit_once(MODULES)?;
+    if is_link(entry) {
+        return None;
+    }
+    Some(Copy {
+        path: path.to_string(),
+        name: entry.get("name").and_then(|name| name.as_text()).unwrap_or(installed_as).to_string(),
+        installed_as: installed_as.to_string(),
+        version: entry.get("version")?.as_text()?.to_string(),
+        is_bundled: entry.get("inBundle") == Some(&Json::Bool(true)),
+    })
+}
+
+/// An installed package's development dependencies aren't installed, so they aren't here.
+fn edges_from(packages: &Object, from: &str, entry: &Json) -> Vec<Edge> {
+    let is_declared = !from.contains(MODULES);
+    // Where two fields name the same package, the last one here says which.
+    let fields = [
+        ("peerDependencies", EdgeKind::Peer),
+        ("optionalDependencies", EdgeKind::Optional),
+        ("devDependencies", EdgeKind::Dev),
+        ("dependencies", EdgeKind::Dependency),
+    ];
+    let mut specs: Ordered<(EdgeKind, String)> = Ordered::new();
+    for (field, kind) in fields {
+        if kind == EdgeKind::Dev && !is_declared {
+            continue;
+        }
+        if let Some(Json::Object(declared)) = entry.get(field) {
+            for (key, spec) in declared.entries() {
+                specs.set(key, (kind, spec.as_text().unwrap_or("").to_string()));
+            }
+        }
+    }
+    let edge = |(key, (kind, spec)): (String, (EdgeKind, String))| {
+        let to = nearest_copy(packages, from, &key);
+        Edge { from: from.to_string(), key, spec, kind, is_declared, to }
+    };
+    specs.into_entries().into_iter().map(edge).collect()
+}
+
+/// The key of the copy of `key` that Node finds from `from`, going up its folders.
+pub fn nearest_copy(packages: &Object, from: &str, key: &str) -> Option<String> {
+    let mut folder = from;
+    loop {
+        let candidate = if folder.is_empty() { format!("{}{}", MODULES, key) } else { format!("{}/{}{}", folder, MODULES, key) };
+        if packages.has(&candidate) {
+            return Some(candidate);
+        }
+        if folder.is_empty() {
+            return None;
+        }
+        folder = match folder.rsplit_once("/node_modules/") {
+            Some((above, _)) => above,
+            None if folder.starts_with(MODULES) => "",
+            None => folder.rsplit_once('/').map_or("", |(above, _)| above),
+        };
+    }
+}
+
+pattern!(ALIAS, r"^(npm:(?:@[^\/@]+\/)?[^@]+)(?:@(.+))?$", "");
+pattern!(SIMPLE, r"^(\^|~|>=|=)?v?\d+(?:\.\d+(?:\.\d+(?:-[0-9A-Za-z.-]+)?)?)?$", "");
+
+/// The range that a spec asks for, as `^1` in `npm:lib@^1`. Nothing for a tag, an address, a path or git.
+pub fn range_of(spec: &str) -> Option<String> {
+    let spec = trim(spec);
+    let range = match ALIAS.exec(spec) {
+        Some(alias) => alias.group(2).unwrap_or("*"),
+        None => spec,
+    };
+    if npm::is_range(range) { Some(range.to_string()) } else { None }
+}
+
+/// `spec` moved to `to` in its own style: `~1.2` gives `~1.4.0`, and an alias keeps its target. A range of another shape
+/// stays when it already allows `to`; otherwise there's no telling how to write it.
+pub fn moved_spec(spec: &str, to: &str) -> Option<String> {
+    let trimmed = trim(spec);
+    let (prefix, range) = match ALIAS.exec(trimmed) {
+        Some(alias) => (format!("{}@", alias.group_or_empty(1)), alias.group(2)?),
+        None => (String::new(), trimmed),
+    };
+    if let Some(simple) = SIMPLE.exec(range) {
+        return Some(format!("{}{}{}", prefix, simple.group_or_empty(1), to));
+    }
+    if npm::is_range(range) && npm::satisfies(to, range) { Some(spec.to_string()) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graph(packages: &str) -> NpmGraph {
+        NpmGraph::new(&Json::parse(&format!(r#"{{"packages":{{{}}}}}"#, packages)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn resolves_as_node_does() {
+        let graph = graph(
+            r#""":{"dependencies":{"a":"^1","w":"*"},"devDependencies":{"d":"1"}},"apps/w":{"name":"w","dependencies":{"a":"^2"}},"node_modules/w":{"resolved":"apps/w","link":true},
+            "apps/w/node_modules/a":{"version":"2.0.0"},"node_modules/a":{"version":"1.0.0","dependencies":{"b":"^1"},"devDependencies":{"x":"1"},"peerDependencies":{"p":"1"}},
+            "node_modules/a/node_modules/b":{"version":"1.0.0","inBundle":true,"dependencies":{"d":"1"}},"node_modules/d":{"name":"real","version":"1.0.0"}"#,
+        );
+        let edges: Vec<String> = graph.edges.iter().map(|edge| format!("{} {} {:?} {} {}", edge.from, edge.key, edge.kind, edge.is_declared, edge.to.as_deref().unwrap_or("-"))).collect();
+        assert_eq!(edges.join("\n"), " d Dev true node_modules/d\n a Dependency true node_modules/a\n w Dependency true node_modules/w\napps/w a Dependency true apps/w/node_modules/a\nnode_modules/a p Peer false -\nnode_modules/a b Dependency false node_modules/a/node_modules/b\nnode_modules/a/node_modules/b d Dependency false node_modules/d");
+        let copies: Vec<String> = graph.copies().iter().map(|copy| format!("{} {} {} {}", copy.path, copy.name, copy.installed_as, copy.is_bundled)).collect();
+        assert_eq!(copies.join("\n"), "apps/w/node_modules/a a a false\nnode_modules/a a a false\nnode_modules/a/node_modules/b b b true\nnode_modules/d real d false");
+        assert_eq!((graph.name_at("apps/w"), graph.name_at("node_modules/a"), graph.name_at("")), (Some("w"), Some("a"), None));
+        assert!(NpmGraph::new(&Json::parse(r#"{"packages":[]}"#).unwrap()).is_err());
+    }
+
+    #[test]
+    fn moves_specs_in_their_style() {
+        for (spec, moved) in [
+            ("^1.2.0", Some("^1.4.0")),
+            ("~1.2", Some("~1.4.0")),
+            ("1.2.0", Some("1.4.0")),
+            (">=1.2.0", Some(">=1.4.0")),
+            ("npm:@s/lib@^1", Some("npm:@s/lib@^1.4.0")),
+            ("npm:lib", None),
+            ("1.x || 2", Some("1.x || 2")),
+            ("<1.3", None),
+            ("latest", None),
+        ] {
+            assert_eq!(moved_spec(spec, "1.4.0").as_deref(), moved, "{}", spec);
+        }
+        assert_eq!((range_of("npm:lib@^1").as_deref(), range_of("npm:lib").as_deref(), range_of("github:a/b")), (Some("^1"), Some("*"), None));
+    }
+}

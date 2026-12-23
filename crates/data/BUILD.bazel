@@ -11,6 +11,7 @@ tested_library(
         "moment-tests",
         "order-tests",
         "ordered-tests",
+        "text-tests",
         "toml-tests",
         "url-tests",
         "xml-tests",

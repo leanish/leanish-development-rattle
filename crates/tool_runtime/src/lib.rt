@@ -1,0 +1,15 @@
+#![targets("x86_64-linux")]
+//! What bump-it and secure-it share: their configuration, the plans and records in their pull requests, and how they
+//! change npm's files.
+
+pub mod manifests;
+pub mod npm_graph;
+pub mod npm_overrides;
+pub mod npm_pins;
+pub mod plan_blocks;
+pub mod pr_text;
+pub mod record_signature;
+pub mod undecided_moves;
+
+#[cfg(test)]
+mod fake;

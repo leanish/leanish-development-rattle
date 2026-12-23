@@ -1,0 +1,57 @@
+//! Keeping an open pull request whose plan moves a package that this run can't decide on. The new plan lacks the move
+//! only because a check failed, so using the pull request for it would say that the move is no longer needed.
+
+use data::failure::{fail, Outcome};
+use data::ordered::{distinct, Ordered};
+
+/// A package that a plan moves, by its ecosystem's name. `Gradle Wrapper` is one too.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct RecordedMove {
+    pub ecosystem: String,
+    pub name: String,
+}
+
+impl RecordedMove {
+    pub fn key(&self) -> String {
+        format!("{}|{}", self.ecosystem, self.name)
+    }
+}
+
+/// What can't be decided about each package, by its key.
+pub type Undecided = Ordered<Vec<String>>;
+
+/// Each cause once, in the order in which they come.
+pub fn by_package(causes: Vec<(String, String)>) -> Undecided {
+    let mut all: Undecided = Ordered::new();
+    for (key, cause) in causes {
+        let known = all.get_or_add(&key, || Vec::new());
+        if !known.contains(&cause) {
+            known.push(cause);
+        }
+    }
+    all
+}
+
+/// Fails when the plan that an open pull request records moves an undecided package.
+pub fn check_none_undecided(recorded: &[RecordedMove], undecided: &Undecided) -> Outcome<()> {
+    let clause = |own: &RecordedMove| {
+        undecided.get(&own.key()).map(|causes| format!("{} {}'s {} can't be decided; keeping the PR", own.ecosystem, own.name, causes.join(" and ")))
+    };
+    let clauses = distinct(recorded.iter().filter_map(clause).collect());
+    if clauses.is_empty() { Ok(()) } else { fail(clauses.join("; ")) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_what_it_cant_decide() {
+        let own = |name: &str| RecordedMove { ecosystem: "npm".to_string(), name: name.to_string() };
+        let cause = |name: &str, cause: &str| (own(name).key(), cause.to_string());
+        let undecided = by_package(vec![cause("b", "publisher"), cause("a", "carrier"), cause("b", "peers"), cause("b", "publisher")]);
+        let failure = check_none_undecided(&[own("a"), own("c"), own("b"), own("a")], &undecided).unwrap_err();
+        assert_eq!(failure.message(), "npm a's carrier can't be decided; keeping the PR; npm b's publisher and peers can't be decided; keeping the PR");
+        assert!(check_none_undecided(&[own("c")], &undecided).is_ok());
+    }
+}

@@ -1,0 +1,28 @@
+//! Text measured as JavaScript and GitHub do: in UTF-16 units.
+
+pub fn units(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// The longest start of `text` with at most `limit` units.
+pub fn first_units(text: &str, limit: usize) -> String {
+    let mut left = limit;
+    let mut start = String::new();
+    for c in text.chars() {
+        let Some(rest) = left.checked_sub(c.len_utf16()) else { break };
+        left = rest;
+        start.push(c);
+    }
+    start
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_and_cuts_units() {
+        assert_eq!((units("aé"), units("a😀")), (2, 3));
+        assert_eq!((first_units("a😀b", 2).as_str(), first_units("a😀b", 3).as_str(), first_units("a", 9).as_str()), ("a", "a😀", "a"));
+    }
+}

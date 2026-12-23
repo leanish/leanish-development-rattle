@@ -1,0 +1,16 @@
+load("//crates:defs.bzl", "tested_library")
+
+tested_library(
+    name = "agent",
+    const_eval = True,
+    deps = [
+        "//crates/data",
+        "//crates/pattern",
+        "//crates/platform",
+        "@rattle//library/std",
+    ],
+    test_modules = [
+        "fake",
+        "github-tests",
+    ],
+)

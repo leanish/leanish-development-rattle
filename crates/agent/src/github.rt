@@ -1,0 +1,859 @@
+//! What the tools do on GitHub, with a token that agents never see.
+
+use std::time::Duration;
+
+use data::failure::{Failure, Outcome};
+use data::json::{Json, Object};
+use data::ordered::Ordered;
+use data::text::units;
+use data::url;
+use pattern::pattern;
+use platform::http::{Redirects, Request, Response};
+use platform::machine::Machine;
+
+const API: &str = "https://api.github.com";
+const PAGE_SIZE: usize = 100;
+/// Far more than what a pull request's head has.
+const MOST_PAGES: u32 = 10;
+const TIME_LIMIT: Duration = Duration::from_secs(15);
+/// What a pull request's body can have, in UTF-16 units.
+pub const BODY_LIMIT: usize = 65_536;
+pub const TITLE_LIMIT: usize = 256;
+
+pattern!(REPOSITORY, r"^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$", "");
+pattern!(COMMIT, r"^[0-9a-f]{40}$", "");
+// A branch that goes in an address: never `..`, nor an option.
+pattern!(BRANCH, r"^[A-Za-z0-9._][A-Za-z0-9._\/-]*$", "");
+
+/// It names the operation and the status, and never the token, the headers or the answer.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct GitHubFailure {
+    pub operation: &'static str,
+    pub reason: String,
+    pub status: Option<u16>,
+}
+
+impl GitHubFailure {
+    fn new(operation: &'static str, reason: &str) -> GitHubFailure {
+        GitHubFailure { operation, reason: reason.to_string(), status: None }
+    }
+
+    pub fn message(&self) -> String {
+        let status = self.status.map_or(String::new(), |status| format!(" (HTTP {})", status));
+        format!("GitHub {} failed: {}{}", self.operation, self.reason, status)
+    }
+}
+
+impl From<GitHubFailure> for Failure {
+    fn from(failure: GitHubFailure) -> Failure {
+        Failure::new(failure.message())
+    }
+}
+
+pub type Answer<T> = Result<T, GitHubFailure>;
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct PullRequest {
+    pub number: u64,
+    pub node_id: String,
+    pub url: String,
+    pub title: String,
+    pub body: String,
+    pub is_open: bool,
+    pub is_merged: bool,
+    pub is_draft: bool,
+    /// Nothing when the account was deleted.
+    pub author: Option<String>,
+    pub labels: Vec<String>,
+    pub base_ref: String,
+    pub head_sha: String,
+    pub head_ref: String,
+    /// `owner/name`, or nothing when it was deleted.
+    pub head_repo: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct NewPullRequest {
+    pub head: String,
+    pub base: String,
+    pub title: String,
+    pub body: String,
+    pub is_draft: bool,
+}
+
+/// A check that a ruleset requires, from that app or from any.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct RequiredCheck {
+    pub context: String,
+    pub integration: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum RequiredChecks {
+    Known(Vec<RequiredCheck>),
+    /// GitHub refused to say, which isn't that it requires none.
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct HeadChecks {
+    /// The runs are the jobs of Actions. Those of other apps are seen only in the statuses.
+    pub are_jobs: bool,
+    pub runs: Vec<CheckRun>,
+    pub statuses: Vec<CommitStatus>,
+}
+
+/// A check's run, or a job of Actions.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct CheckRun {
+    pub name: String,
+    pub status: String,
+    /// Known once it's completed.
+    pub conclusion: Option<String>,
+    /// A job's, in order, when GitHub lists them.
+    pub steps: Option<Vec<CheckStep>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct CheckStep {
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct CommitStatus {
+    pub context: String,
+    /// `success`, `pending`, `failure` or `error`.
+    pub state: String,
+}
+
+pub trait GitHubClient {
+    /// All that come from the repository's own `branch`, open or not.
+    fn pull_requests_from(&self, repo: &str, branch: &str) -> Answer<Vec<PullRequest>>;
+    fn open_pull_requests(&self, repo: &str) -> Answer<Vec<PullRequest>>;
+    fn pull_request(&self, repo: &str, number: u64) -> Answer<PullRequest>;
+    fn head_checks(&self, repo: &str, sha: &str) -> Answer<HeadChecks>;
+    /// Those of the branch's rulesets. Classic protection isn't read, since that takes administration access.
+    fn required_checks(&self, repo: &str, branch: &str) -> Answer<RequiredChecks>;
+    fn set_draft(&self, node_id: &str, is_draft: bool) -> Answer<()>;
+    fn create_pull_request(&self, repo: &str, new: &NewPullRequest) -> Answer<PullRequest>;
+    fn update_pull_request(&self, repo: &str, number: u64, title: &str, body: &str) -> Answer<PullRequest>;
+    fn close_pull_request(&self, repo: &str, number: u64) -> Answer<PullRequest>;
+    fn add_labels(&self, repo: &str, number: u64, labels: &[&str]) -> Answer<()>;
+    fn comment(&self, repo: &str, number: u64, body: &str) -> Answer<()>;
+    fn delete_branch(&self, repo: &str, branch: &str) -> Answer<()>;
+}
+
+/// Where a head's checks are read, which depends on what the token can read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ChecksFrom {
+    /// Every app's, or the jobs of Actions when the token may not read them.
+    ChecksOrJobs,
+    /// For a token that can never read checks, as a fine-grained one can't.
+    Jobs,
+}
+
+#[derive(Clone, Drop)]
+pub struct GitHubApi<'a> {
+    pub machine: &'a dyn Machine,
+    pub token: String,
+    pub checks_from: ChecksFrom,
+}
+
+/// A method and a body, for what isn't a read.
+#[derive(Drop)]
+struct Change {
+    method: &'static str,
+    body: Option<Json>,
+}
+
+impl GitHubApi<'_> {
+    #[unconfined]
+    fn read(&self, operation: &'static str, path: &str) -> Answer<Json> {
+        self.ask(operation, path, Change { method: "GET", body: None })
+    }
+
+    #[unconfined]
+    fn send(&self, operation: &'static str, path: &str, method: &'static str, fields: Vec<(&str, Json)>) -> Answer<Json> {
+        self.ask(operation, path, Change { method, body: Some(Json::Object(Object::of(fields))) })
+    }
+
+    /// Asks once: repeating a change could make it twice.
+    #[unconfined]
+    fn ask(&self, operation: &'static str, path: &str, change: Change) -> Answer<Json> {
+        if self.token.is_empty() {
+            return Err(GitHubFailure::new(operation, "GITHUB_TOKEN is not set"));
+        }
+        let mut request = Request::get(&format!("{}{}", API, path))
+            .with_header("accept", "application/vnd.github+json")
+            .with_header("authorization", &format!("Bearer {}", self.token))
+            .with_header("x-github-api-version", "2022-11-28");
+        request.method = change.method.to_string();
+        if let Some(body) = &change.body {
+            request = request.with_header("content-type", "application/json");
+            request.body = Some(body.compact());
+        }
+        // The token never goes where a redirect points.
+        request.redirects = Redirects::Refuse;
+        request.time_limit = Some(TIME_LIMIT);
+        let response = self.machine.request(&request).map_err(|unanswered| GitHubFailure::new(operation, &unanswered.reason))?;
+        let refused = |reason: &str| GitHubFailure { operation, reason: reason.to_string(), status: Some(response.status) };
+        if !response.is_ok() {
+            return Err(refused(refusal(&response)));
+        }
+        if response.status == 204 {
+            return Ok(Json::Null);
+        }
+        response.json().map_err(|_| refused("response is not JSON"))
+    }
+
+    /// Every page of a list, and what holds each: the list itself, or `field` of an object that says the total.
+    #[unconfined]
+    fn pages(&self, operation: &'static str, path: &str, field: Option<&str>) -> Answer<Vec<Json>> {
+        let joint = if path.contains('?') { "&" } else { "?" };
+        let mut items = Vec::new();
+        for page in 1..=MOST_PAGES {
+            let body = self.read(operation, &format!("{}{}per_page={}&page={}", path, joint, PAGE_SIZE, page))?;
+            let (listed, total) = match field {
+                None => (body.as_list(), None),
+                Some(field) => {
+                    record(operation, &body)?;
+                    let total = body.get("total_count").and_then(|total| total.as_whole());
+                    (body.get(field).and_then(|listed| listed.as_list()).filter(|_| total.is_some()), total)
+                }
+            };
+            let Some(listed) = listed else {
+                return Err(GitHubFailure::new(operation, &field.map_or("malformed response".to_string(), |field| format!("malformed {} response", field))));
+            };
+            items.extend(listed.iter().cloned());
+            if listed.len() < PAGE_SIZE || total.is_some_and(|total| u64::try_from(items.len()).is_ok_and(|read| read >= total)) {
+                return Ok(items);
+            }
+        }
+        Err(GitHubFailure::new(operation, &format!("more than {} pages", MOST_PAGES)))
+    }
+
+    /// The head's jobs, as if they were checks: the newest for each workflow, event and name, since a new attempt makes
+    /// new jobs. It's the jobs, since one that may fail can do it within a run that succeeds. A run counts by itself
+    /// only while it isn't completed, when more jobs may come, or when it's its workflow's newest and has no jobs, as
+    /// one that couldn't start. So one whose jobs were all skipped isn't a success.
+    #[unconfined]
+    fn latest_jobs(&self, repo: &str, sha: &str) -> Answer<Vec<CheckRun>> {
+        let operation = "headChecks";
+        let listed = self.pages(operation, &format!("/repos/{}/actions/runs?head_sha={}", repo, sha), Some("workflow_runs"))?;
+        let runs = listed.iter().map(|run| workflow_run(operation, run)).collect::<Answer<Vec<WorkflowRun>>>()?;
+        let mut newest: Ordered<Numbered> = Ordered::new();
+        for run in &runs {
+            let path = format!("/repos/{}/actions/runs/{}/jobs?filter=latest", repo, run.id);
+            let jobs = self.pages(operation, &path, Some("jobs"))?.iter().map(|job| numbered(operation, job, "malformed workflow job")).collect::<Answer<Vec<Numbered>>>()?;
+            let is_newest = !runs.iter().any(|other| other.group == run.group && other.id > run.id);
+            if run.check.status != "completed" {
+                keep(&mut newest, format!("active run {}", run.id), Numbered { id: run.id, check: run.check.clone() });
+            } else if jobs.is_empty() && is_newest {
+                keep(&mut newest, format!("jobless run {}", run.group), Numbered { id: run.id, check: run.check.clone() });
+            }
+            for job in jobs {
+                keep(&mut newest, format!("job {}/{}", run.group, job.check.name), job);
+            }
+        }
+        Ok(newest.into_values().into_iter().map(|own| own.check).collect())
+    }
+
+    #[unconfined]
+    fn latest_checks(&self, repo: &str, sha: &str) -> Answer<Vec<CheckRun>> {
+        let operation = "headChecks";
+        // The latest run of each name.
+        let listed = self.pages(operation, &format!("/repos/{}/commits/{}/check-runs?filter=latest", repo, sha), Some("check_runs"))?;
+        listed.iter().map(|run| check_run(operation, run, "malformed check run")).collect()
+    }
+}
+
+impl GitHubClient for GitHubApi<'_> {
+    #[unconfined]
+    fn pull_requests_from(&self, repo: &str, branch: &str) -> Answer<Vec<PullRequest>> {
+        let operation = "findPullRequests";
+        check_repo(operation, repo)?;
+        if branch.is_empty() {
+            return Err(GitHubFailure::new(operation, "empty branch"));
+        }
+        let owner = repo.split_once('/').map_or(repo, |(owner, _)| owner);
+        let path = format!("/repos/{}/pulls?head={}&state=all", repo, url::encoded(&format!("{}:{}", owner, branch)));
+        self.pages(operation, &path, None)?.iter().map(|own| pull_request(operation, own)).collect()
+    }
+
+    #[unconfined]
+    fn open_pull_requests(&self, repo: &str) -> Answer<Vec<PullRequest>> {
+        let operation = "listOpenPullRequests";
+        check_repo(operation, repo)?;
+        self.pages(operation, &format!("/repos/{}/pulls?state=open", repo), None)?.iter().map(|own| pull_request(operation, own)).collect()
+    }
+
+    #[unconfined]
+    fn pull_request(&self, repo: &str, number: u64) -> Answer<PullRequest> {
+        let operation = "getPullRequest";
+        check_numbered(operation, repo, number)?;
+        pull_request(operation, &self.read(operation, &format!("/repos/{}/pulls/{}", repo, number))?)
+    }
+
+    #[unconfined]
+    fn head_checks(&self, repo: &str, sha: &str) -> Answer<HeadChecks> {
+        let operation = "headChecks";
+        check_repo(operation, repo)?;
+        if !COMMIT.test(sha) {
+            return Err(GitHubFailure::new(operation, "invalid commit sha"));
+        }
+        let checks = match self.checks_from {
+            ChecksFrom::Jobs => None,
+            ChecksFrom::ChecksOrJobs => match self.latest_checks(repo, sha) {
+                Ok(runs) => Some(runs),
+                // At a rate limit, which is a 403 too, the jobs would silently leave out the other apps' checks.
+                Err(failure) if failure.status == Some(403) && failure.reason == FORBIDDEN => None,
+                Err(failure) => return Err(failure),
+            },
+        };
+        let are_jobs = checks.is_none();
+        let runs = match checks {
+            Some(runs) => runs,
+            None => self.latest_jobs(repo, sha)?,
+        };
+        // It has only the latest for each context.
+        let statuses = self.pages(operation, &format!("/repos/{}/commits/{}/status", repo, sha), Some("statuses"))?;
+        let statuses = statuses.iter().map(|status| {
+            let malformed = || GitHubFailure::new(operation, "malformed commit status");
+            Ok(CommitStatus { context: text(status, "context").ok_or_else(malformed)?, state: text(status, "state").ok_or_else(malformed)? })
+        });
+        Ok(HeadChecks { are_jobs, runs, statuses: statuses.collect::<Answer<Vec<CommitStatus>>>()? })
+    }
+
+    #[unconfined]
+    fn required_checks(&self, repo: &str, branch: &str) -> Answer<RequiredChecks> {
+        let operation = "requiredChecks";
+        check_repo(operation, repo)?;
+        if branch.is_empty() {
+            return Err(GitHubFailure::new(operation, "empty branch"));
+        }
+        let rules = match self.pages(operation, &format!("/repos/{}/rules/branches/{}", repo, url::encoded(branch)), None) {
+            Ok(rules) => rules,
+            Err(GitHubFailure { status: Some(status), .. }) if status == 403 || status == 404 => {
+                return Ok(RequiredChecks::Unknown(format!("rules unreadable (HTTP {})", status)));
+            }
+            Err(failure) => return Err(failure),
+        };
+        let mut checks: Vec<RequiredCheck> = Vec::new();
+        for rule in &rules {
+            record(operation, rule)?;
+            if rule.get("type").and_then(|kind| kind.as_text()) != Some("required_status_checks") {
+                continue;
+            }
+            let Some(listed) = rule.dig(&["parameters", "required_status_checks"]).and_then(|listed| listed.as_list()) else {
+                return Err(GitHubFailure::new(operation, "malformed required_status_checks"));
+            };
+            for item in listed {
+                let check = required_check(item).ok_or_else(|| GitHubFailure::new(operation, "malformed required status check"))?;
+                if !checks.contains(&check) {
+                    checks.push(check);
+                }
+            }
+        }
+        Ok(RequiredChecks::Known(checks))
+    }
+
+    /// GraphQL's alone. It's checked against the state that GitHub answers with.
+    #[unconfined]
+    fn set_draft(&self, node_id: &str, is_draft: bool) -> Answer<()> {
+        let (operation, mutation) = if is_draft { ("convertToDraft", "convertPullRequestToDraft") } else { ("markReadyForReview", "markPullRequestReadyForReview") };
+        if node_id.is_empty() {
+            return Err(GitHubFailure::new(operation, "empty node id"));
+        }
+        let query = format!("mutation($id: ID!) {{ {}(input: {{ pullRequestId: $id }}) {{ pullRequest {{ isDraft }} }} }}", mutation);
+        let variables = Json::Object(Object::of(vec![("id", Json::text(node_id))]));
+        let answer = self.send(operation, "/graphql", "POST", vec![("query", Json::text(&query)), ("variables", variables)])?;
+        record(operation, &answer)?;
+        // Its failures come with a 200.
+        if answer.get("errors").is_some() {
+            return Err(GitHubFailure::new(operation, "GraphQL errors"));
+        }
+        if answer.dig(&["data", mutation, "pullRequest", "isDraft"]).and_then(|own| own.as_bool()) != Some(is_draft) {
+            return Err(GitHubFailure::new(operation, if is_draft { "PR not draft after the mutation" } else { "PR still draft after the mutation" }));
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn create_pull_request(&self, repo: &str, new: &NewPullRequest) -> Answer<PullRequest> {
+        let operation = "createPullRequest";
+        check_repo(operation, repo)?;
+        check_branch(operation, &new.head)?;
+        check_branch(operation, &new.base)?;
+        check_texts(operation, &new.title, &new.body)?;
+        let fields = vec![
+            ("head", Json::text(&new.head)),
+            ("base", Json::text(&new.base)),
+            ("title", Json::text(&new.title)),
+            ("body", Json::text(&new.body)),
+            ("draft", Json::Bool(new.is_draft)),
+        ];
+        pull_request(operation, &self.send(operation, &format!("/repos/{}/pulls", repo), "POST", fields)?)
+    }
+
+    #[unconfined]
+    fn update_pull_request(&self, repo: &str, number: u64, title: &str, body: &str) -> Answer<PullRequest> {
+        let operation = "updatePullRequest";
+        check_numbered(operation, repo, number)?;
+        check_texts(operation, title, body)?;
+        let fields = vec![("title", Json::text(title)), ("body", Json::text(body))];
+        pull_request(operation, &self.send(operation, &format!("/repos/{}/pulls/{}", repo, number), "PATCH", fields)?)
+    }
+
+    #[unconfined]
+    fn close_pull_request(&self, repo: &str, number: u64) -> Answer<PullRequest> {
+        let operation = "closePullRequest";
+        check_numbered(operation, repo, number)?;
+        pull_request(operation, &self.send(operation, &format!("/repos/{}/pulls/{}", repo, number), "PATCH", vec![("state", Json::text("closed"))])?)
+    }
+
+    #[unconfined]
+    fn add_labels(&self, repo: &str, number: u64, labels: &[&str]) -> Answer<()> {
+        let operation = "addLabels";
+        check_numbered(operation, repo, number)?;
+        if labels.is_empty() || labels.contains(&"") {
+            return Err(GitHubFailure::new(operation, "empty label"));
+        }
+        let labels = Json::List(labels.iter().map(|label| Json::text(label)).collect());
+        self.send(operation, &format!("/repos/{}/issues/{}/labels", repo, number), "POST", vec![("labels", labels)]).map(|_| ())
+    }
+
+    #[unconfined]
+    fn comment(&self, repo: &str, number: u64, body: &str) -> Answer<()> {
+        let operation = "createComment";
+        check_numbered(operation, repo, number)?;
+        if pattern::trim(body).is_empty() || units(body) > BODY_LIMIT {
+            return Err(GitHubFailure::new(operation, "invalid comment body"));
+        }
+        self.send(operation, &format!("/repos/{}/issues/{}/comments", repo, number), "POST", vec![("body", Json::text(body))]).map(|_| ())
+    }
+
+    #[unconfined]
+    fn delete_branch(&self, repo: &str, branch: &str) -> Answer<()> {
+        let operation = "deleteBranch";
+        check_repo(operation, repo)?;
+        check_branch(operation, branch)?;
+        self.ask(operation, &format!("/repos/{}/git/refs/heads/{}", repo, branch), Change { method: "DELETE", body: None }).map(|_| ())
+    }
+}
+
+const FORBIDDEN: &str = "forbidden";
+
+/// A limit whose headers don't say so can't be told from a refusal, and counts as one.
+fn refusal(response: &Response) -> &'static str {
+    let is_limited = response.header("x-ratelimit-remaining").as_deref() == Some("0") || response.header("retry-after").is_some();
+    match response.status {
+        403 | 429 if is_limited => "rate limited",
+        403 => FORBIDDEN,
+        _ => "unexpected response",
+    }
+}
+
+fn check_repo(operation: &'static str, repo: &str) -> Answer<()> {
+    if REPOSITORY.test(repo) { Ok(()) } else { Err(GitHubFailure::new(operation, "invalid repo")) }
+}
+
+fn check_numbered(operation: &'static str, repo: &str, number: u64) -> Answer<()> {
+    check_repo(operation, repo)?;
+    if number > 0 { Ok(()) } else { Err(GitHubFailure::new(operation, "invalid PR number")) }
+}
+
+fn check_branch(operation: &'static str, branch: &str) -> Answer<()> {
+    if !BRANCH.test(branch) || branch.contains("..") || branch.ends_with('/') {
+        return Err(GitHubFailure::new(operation, "invalid branch"));
+    }
+    Ok(())
+}
+
+fn check_texts(operation: &'static str, title: &str, body: &str) -> Answer<()> {
+    if pattern::trim(title).is_empty() || units(title) > TITLE_LIMIT {
+        return Err(GitHubFailure::new(operation, "invalid title"));
+    }
+    if units(body) > BODY_LIMIT {
+        return Err(GitHubFailure::new(operation, "body too long"));
+    }
+    Ok(())
+}
+
+fn record(operation: &'static str, value: &Json) -> Answer<()> {
+    if value.as_object().is_some() { Ok(()) } else { Err(GitHubFailure::new(operation, "malformed response")) }
+}
+
+fn text(value: &Json, field: &str) -> Option<String> {
+    value.get(field).and_then(|text| text.as_text()).map(|text| text.to_string())
+}
+
+/// A text that GitHub gives as null when there's none. Nothing when it's anything else.
+fn text_or_null(value: Option<&Json>) -> Option<Option<String>> {
+    match value {
+        Some(Json::Null) => Some(None),
+        Some(Json::Text(text)) => Some(Some(text.clone())),
+        _ => None,
+    }
+}
+
+fn pull_request(operation: &'static str, value: &Json) -> Answer<PullRequest> {
+    for part in [Some(value), value.get("head"), value.get("base")] {
+        record(operation, part.unwrap_or(&Json::Null))?;
+    }
+    let read = || -> Option<PullRequest> {
+        // Of an object that can be null.
+        let within = |owner: Option<&Json>, field: &str| match owner {
+            Some(Json::Null) => Some(None),
+            owner => text(owner?, field).map(Some),
+        };
+        let state = text(value, "state")?;
+        if state != "open" && state != "closed" {
+            return None;
+        }
+        Some(PullRequest {
+            number: value.get("number")?.as_whole()?,
+            node_id: text(value, "node_id")?,
+            url: text(value, "html_url")?,
+            title: text(value, "title")?,
+            body: text_or_null(Some(value.get("body").unwrap_or(&Json::Null)))?.unwrap_or_default(),
+            is_open: state == "open",
+            is_merged: text(value, "merged_at").is_some(),
+            is_draft: value.get("draft")?.as_bool()?,
+            author: within(value.get("user"), "login")?,
+            labels: value.get("labels")?.as_list()?.iter().map(|label| text(label, "name")).collect::<Option<Vec<String>>>()?,
+            base_ref: value.dig(&["base", "ref"])?.as_text()?.to_string(),
+            head_sha: value.dig(&["head", "sha"])?.as_text()?.to_string(),
+            head_ref: value.dig(&["head", "ref"])?.as_text()?.to_string(),
+            head_repo: within(value.dig(&["head", "repo"]), "full_name")?,
+        })
+    };
+    read().ok_or_else(|| GitHubFailure::new(operation, "malformed pull request"))
+}
+
+fn required_check(item: &Json) -> Option<RequiredCheck> {
+    let integration = match item.get("integration_id") {
+        None | Some(Json::Null) => None,
+        Some(id) => Some(id.as_whole()?),
+    };
+    let context = text(item, "context").filter(|context| !context.is_empty())?;
+    Some(RequiredCheck { context, integration })
+}
+
+/// A run or a job. A higher number is a newer one.
+#[derive(Drop)]
+struct Numbered {
+    id: u64,
+    check: CheckRun,
+}
+
+#[derive(Drop)]
+struct WorkflowRun {
+    id: u64,
+    /// Its workflow and event.
+    group: String,
+    check: CheckRun,
+}
+
+fn keep(newest: &mut Ordered<Numbered>, key: String, own: Numbered) {
+    if newest.get(&key).is_none_or(|known| own.id > known.id) {
+        newest.set(&key, own);
+    }
+}
+
+fn check_run(operation: &'static str, value: &Json, malformed: &str) -> Answer<CheckRun> {
+    record(operation, value)?;
+    let read = || Some(CheckRun { name: text(value, "name")?, status: text(value, "status")?, conclusion: text_or_null(value.get("conclusion"))?, steps: None });
+    read().ok_or_else(|| GitHubFailure::new(operation, malformed))
+}
+
+fn numbered(operation: &'static str, value: &Json, malformed: &str) -> Answer<Numbered> {
+    let mut check = check_run(operation, value, malformed)?;
+    let Some(id) = value.get("id").and_then(|id| id.as_whole()) else {
+        return Err(GitHubFailure::new(operation, malformed));
+    };
+    check.steps = match value.get("steps") {
+        None | Some(Json::Null) => None,
+        Some(steps) => {
+            let Some(steps) = steps.as_list() else {
+                return Err(GitHubFailure::new(operation, "malformed workflow job steps"));
+            };
+            let read = |step: &Json| check_run(operation, step, "malformed workflow job step").map(|step| CheckStep { name: step.name.clone(), status: step.status.clone(), conclusion: step.conclusion.clone() });
+            Some(steps.iter().map(read).collect::<Answer<Vec<CheckStep>>>()?)
+        }
+    };
+    Ok(Numbered { id, check })
+}
+
+fn workflow_run(operation: &'static str, value: &Json) -> Answer<WorkflowRun> {
+    let own = numbered(operation, value, "malformed workflow run")?;
+    match (value.get("workflow_id").and_then(|id| id.as_whole()), value.get("event").and_then(|event| event.as_text())) {
+        (Some(workflow), Some(event)) => Ok(WorkflowRun { id: own.id, group: format!("{}:{}", workflow, event), check: own.check.clone() }),
+        _ => Err(GitHubFailure::new(operation, "malformed workflow run")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{answer, limited, texts, unanswered, FakeMachine, Reply};
+
+    const TOKEN: &str = "synthetic-token-value";
+    const REPO: &str = "acme/widget";
+    const BRANCH_NAME: &str = "bump-it/2026-10-05-refresh";
+
+    fn sha() -> String {
+        "c".repeat(40)
+    }
+
+    fn api(machine: &FakeMachine) -> GitHubApi<'_> {
+        GitHubApi { machine, token: TOKEN.to_string(), checks_from: ChecksFrom::Jobs }
+    }
+
+    /// An open draft, with more fields that replace its own.
+    fn own(more: &str) -> String {
+        let mut own = Json::parse(&format!(
+            r#"{{"number":7,"node_id":"PR_7","html_url":"https://github.com/acme/widget/pull/7","title":"refreshing","body":"body","state":"open","draft":true,"merged_at":null,"user":{{"login":"acme"}},"labels":[{{"name":"leanish:bump-it"}}],"base":{{"ref":"main"}},"head":{{"sha":"{}","ref":"{}","repo":{{"full_name":"acme/widget"}}}}}}"#,
+            sha(), BRANCH_NAME
+        )).unwrap().as_object().unwrap().clone();
+        for (field, value) in Json::parse(&format!("{{{}}}", more)).unwrap().as_object().unwrap().entries() {
+            own.set(field, value.clone());
+        }
+        Json::Object(own).compact()
+    }
+
+    fn many(item: &str, count: usize) -> String {
+        vec![item; count].join(",")
+    }
+
+    fn list(items: &str) -> Reply {
+        answer(200, &format!("[{}]", items))
+    }
+
+    fn page(field: &str, total: usize, items: &str) -> Reply {
+        answer(200, &format!(r#"{{"total_count":{},"{}":[{}]}}"#, total, field, items))
+    }
+
+    fn failed<T: Drop>(answer: Answer<T>) -> GitHubFailure {
+        match answer {
+            Ok(_) => panic!("it didn't fail"),
+            Err(failure) => failure,
+        }
+    }
+
+    #[test]
+    fn finds_a_branchs_pull_requests() {
+        let closed = own(&format!(r#""number":3,"state":"closed","draft":false,"merged_at":"2026-10-01T00:00:00Z","body":null,"user":null,"labels":[],"head":{{"sha":"{}","ref":"x","repo":null}}"#, sha()));
+        let machine = FakeMachine::answering(vec![list(&format!("{},{}", own(""), closed))]);
+        let found = api(&machine).pull_requests_from(REPO, BRANCH_NAME).unwrap();
+        let first = PullRequest {
+            number: 7,
+            node_id: "PR_7".to_string(),
+            url: "https://github.com/acme/widget/pull/7".to_string(),
+            title: "refreshing".to_string(),
+            body: "body".to_string(),
+            is_open: true,
+            is_merged: false,
+            is_draft: true,
+            author: Some("acme".to_string()),
+            labels: texts(&["leanish:bump-it"]),
+            base_ref: "main".to_string(),
+            head_sha: sha(),
+            head_ref: BRANCH_NAME.to_string(),
+            head_repo: Some(REPO.to_string()),
+        };
+        let second = PullRequest { number: 3, body: String::new(), is_open: false, is_merged: true, is_draft: false, author: None, labels: Vec::new(), head_ref: "x".to_string(), head_repo: None, ..first.clone() };
+        assert_eq!(found, vec![first, second]);
+        let asked = &machine.asked()[0];
+        assert_eq!(asked.url, "https://api.github.com/repos/acme/widget/pulls?head=acme%3Abump-it%2F2026-10-05-refresh&state=all&per_page=100&page=1");
+        assert!(asked.headers.contains(&("authorization".to_string(), format!("Bearer {}", TOKEN))));
+        assert_eq!((asked.redirects, asked.time_limit), (Redirects::Refuse, Some(TIME_LIMIT)));
+    }
+
+    #[test]
+    fn reads_every_page_up_to_a_limit() {
+        let machine = FakeMachine::answering(vec![list(&many(&own(""), 100)), list(&own("")), answer(200, &own(r#""number":4"#))]);
+        assert_eq!(api(&machine).open_pull_requests(REPO).unwrap().len(), 101);
+        assert_eq!(api(&machine).pull_request(REPO, 4).unwrap().number, 4);
+        assert_eq!(machine.addresses("https://api.github.com/repos/acme/widget"), texts(&["GET /pulls?state=open&per_page=100&page=1", "GET /pulls?state=open&per_page=100&page=2", "GET /pulls/4"]));
+        let endless = FakeMachine::answering((0..11).map(|_| list(&many(&own(""), 100))).collect());
+        assert_eq!(failed(api(&endless).pull_requests_from(REPO, "b")).message(), "GitHub findPullRequests failed: more than 10 pages");
+        assert_eq!(endless.asked().len(), 10);
+    }
+
+    fn workflow(id: u64, status: &str, conclusion: &str, group: (u64, &str)) -> String {
+        format!(r#"{{"id":{},"name":"CI","status":"{}","conclusion":{},"workflow_id":{},"event":"{}"}}"#, id, status, conclusion, group.0, group.1)
+    }
+
+    fn completed(id: u64, conclusion: &str) -> String {
+        workflow(id, "completed", &format!("\"{}\"", conclusion), (1, "pull_request"))
+    }
+
+    fn job(id: u64, name: &str, conclusion: &str) -> String {
+        format!(r#"{{"id":{},"name":"{}","status":"completed","conclusion":"{}"}}"#, id, name, conclusion)
+    }
+
+    /// The checks that runs and their jobs give, as `name status conclusion`.
+    fn checks_of(runs: &[String], jobs: &[&str]) -> Vec<String> {
+        let mut replies = vec![page("workflow_runs", runs.len(), &runs.join(","))];
+        replies.extend(jobs.iter().map(|jobs| page("jobs", 1, jobs)));
+        replies.push(page("statuses", 0, ""));
+        let machine = FakeMachine::answering(replies);
+        let checks = api(&machine).head_checks(REPO, &sha()).unwrap();
+        assert!(checks.are_jobs && !machine.addresses("").iter().any(|address| address.contains("check-runs")));
+        checks.runs.iter().map(|run| format!("{} {} {}", run.name, run.status, run.conclusion.as_deref().unwrap_or("-"))).collect()
+    }
+
+    #[test]
+    fn reads_the_latest_jobs() {
+        let other = workflow(6, "completed", "\"success\"", (2, "pull_request"));
+        assert_eq!(checks_of(&[completed(5, "success"), other], &[&job(50, "build", "success"), &job(60, "lint", "skipped")]), texts(&["build completed success", "lint completed skipped"]));
+        // A new attempt's jobs win, even those of a run with a lower number.
+        assert_eq!(checks_of(&[completed(5, "failure"), completed(6, "success")], &[&job(70, "e2e", "failure"), &job(60, "e2e", "success")]), texts(&["e2e completed failure"]));
+        let push = workflow(5, "completed", "\"failure\"", (1, "push"));
+        let second = workflow(7, "completed", "\"success\"", (2, "pull_request"));
+        let apart = checks_of(&[push, completed(6, "success"), second], &[&job(50, "build", "failure"), &job(60, "build", "success"), &job(70, "build", "success")]);
+        assert_eq!(apart, texts(&["build completed failure", "build completed success", "build completed success"]));
+        assert_eq!(checks_of(&[completed(5, "success")], &[&job(50, "build", "skipped")]), texts(&["build completed skipped"]));
+        assert_eq!(checks_of(&[completed(5, "startup_failure")], &[""]), texts(&["CI completed startup_failure"]));
+        assert_eq!(checks_of(&[completed(5, "startup_failure"), completed(6, "success")], &["", &job(60, "build", "success")]), texts(&["build completed success"]));
+        assert_eq!(checks_of(&[workflow(5, "in_progress", "null", (1, "push"))], &[&job(50, "build", "success")]), texts(&["CI in_progress -", "build completed success"]));
+    }
+
+    #[test]
+    fn keeps_a_jobs_steps() {
+        let with_steps = |steps: &str| job(50, "gate", "failure").replace("}", &format!(r#","steps":[{}]}}"#, steps));
+        let read = |steps: &str| {
+            let machine = FakeMachine::answering(vec![page("workflow_runs", 1, &completed(5, "failure")), page("jobs", 1, &with_steps(steps)), page("statuses", 1, r#"{"context":"ci/old","state":"success"}"#)]);
+            api(&machine).head_checks(REPO, &sha())
+        };
+        let checks = read(r#"{"name":"Hold","status":"completed","conclusion":"failure","number":2}"#).unwrap();
+        assert_eq!(checks.runs[0].steps, Some(vec![CheckStep { name: "Hold".to_string(), status: "completed".to_string(), conclusion: Some("failure".to_string()) }]));
+        assert_eq!(checks.statuses, vec![CommitStatus { context: "ci/old".to_string(), state: "success".to_string() }]);
+        assert_eq!(failed(read(r#"{"name":1}"#)).reason, "malformed workflow job step");
+    }
+
+    fn head_checks(replies: Vec<Reply>) -> (Answer<HeadChecks>, Vec<String>) {
+        let machine = FakeMachine::answering(replies);
+        let client = GitHubApi { checks_from: ChecksFrom::ChecksOrJobs, ..api(&machine) };
+        let checks = client.head_checks(REPO, &sha());
+        (checks, machine.addresses("https://api.github.com/repos/acme/widget"))
+    }
+
+    #[test]
+    fn reads_checks_or_else_jobs() {
+        let check = r#"{"name":"c","status":"completed","conclusion":"success"}"#;
+        let last = r#"{"name":"last","status":"in_progress","conclusion":null}"#;
+        let (checks, asked) = head_checks(vec![page("check_runs", 101, &many(check, 100)), page("check_runs", 101, last), page("statuses", 0, "")]);
+        let checks = checks.unwrap();
+        assert_eq!((checks.are_jobs, checks.runs.len(), checks.runs[100].conclusion.clone()), (false, 101, None));
+        assert_eq!(asked, [
+            format!("GET /commits/{}/check-runs?filter=latest&per_page=100&page=1", sha()),
+            format!("GET /commits/{}/check-runs?filter=latest&per_page=100&page=2", sha()),
+            format!("GET /commits/{}/status?per_page=100&page=1", sha()),
+        ]);
+        let (jobs, asked) = head_checks(vec![answer(403, "{}"), page("workflow_runs", 1, &completed(6, "failure")), page("jobs", 1, &job(60, "gate", "failure")), page("statuses", 0, "")]);
+        assert!(jobs.unwrap().are_jobs && asked.len() == 4);
+        for (reply, status, reason) in [
+            (limited("retry-after", "60"), Some(403), "rate limited"),
+            (limited("x-ratelimit-remaining", "0"), Some(403), "rate limited"),
+            (answer(404, "{}"), Some(404), "unexpected response"),
+            (unanswered("no connection"), None, "no connection"),
+            (page("check_runs", 1, r#"{"name":"c","status":1,"conclusion":null}"#), None, "malformed check run"),
+        ] {
+            let (checks, asked) = head_checks(vec![reply]);
+            let failure = failed(checks);
+            assert_eq!((failure.status, failure.reason.as_str(), asked.len()), (status, reason, 1));
+        }
+        assert_eq!(failed(head_checks(vec![answer(403, "{}"), answer(403, "{}")]).0).status, Some(403));
+        assert_eq!(failed(head_checks(vec![page("check_runs", 150, &many(check, 100)), answer(502, "{}")]).0).status, Some(502));
+    }
+
+    #[test]
+    fn reads_what_a_branch_requires() {
+        let rules = |checks: &str| list(&format!(r#"{{"type":"deletion"}},{{"type":"required_status_checks","parameters":{{"required_status_checks":[{}]}}}}"#, checks));
+        let required = |replies: Vec<Reply>| {
+            let machine = FakeMachine::answering(replies);
+            let checks = api(&machine).required_checks(REPO, "release/1.x");
+            assert_eq!(machine.asked()[0].url, "https://api.github.com/repos/acme/widget/rules/branches/release%2F1.x?per_page=100&page=1");
+            checks
+        };
+        let named = |context: &str, integration: Option<u64>| RequiredCheck { context: context.to_string(), integration };
+        let gate = r#"{"context":"gate","integration_id":15368}"#;
+        assert_eq!(required(vec![rules(&format!(r#"{},{{"context":"old"}},{}"#, gate, gate))]).unwrap(), RequiredChecks::Known(vec![named("gate", Some(15368)), named("old", None)]));
+        for status in [403, 404] {
+            assert_eq!(required(vec![answer(status, "{}")]).unwrap(), RequiredChecks::Unknown(format!("rules unreadable (HTTP {})", status)));
+        }
+        for reply in [answer(502, "{}"), unanswered("none"), answer(200, r#"{"rules":[]}"#), rules(r#"{"context":7}"#)] {
+            assert_eq!(failed(required(vec![reply])).operation, "requiredChecks");
+        }
+    }
+
+    #[test]
+    fn changes_the_draft_state() {
+        let state = |mutation: &str, is_draft: bool| answer(200, &format!(r#"{{"data":{{"{}":{{"pullRequest":{{"isDraft":{}}}}}}}}}"#, mutation, is_draft));
+        let machine = FakeMachine::answering(vec![state("markPullRequestReadyForReview", false), state("convertPullRequestToDraft", true)]);
+        api(&machine).set_draft("PR_7", false).unwrap();
+        api(&machine).set_draft("PR_7", true).unwrap();
+        assert_eq!(machine.addresses(""), texts(&["POST https://api.github.com/graphql", "POST https://api.github.com/graphql"]));
+        assert_eq!(machine.sent(0).dig(&["variables", "id"]), Some(&Json::text("PR_7")));
+        for reply in [answer(200, r#"{"errors":[{}]}"#), answer(200, r#"{"data":{}}"#), state("markPullRequestReadyForReview", true)] {
+            failed(api(&FakeMachine::answering(vec![reply])).set_draft("PR_7", false));
+        }
+    }
+
+    #[test]
+    fn writes_pull_requests() {
+        let machine = FakeMachine::answering(vec![answer(201, &own("")), answer(200, &own("")), answer(200, &own(r#""state":"closed""#)), list(""), answer(201, "{}"), answer(204, "")]);
+        let github = api(&machine);
+        let new = NewPullRequest { head: BRANCH_NAME.to_string(), base: "main".to_string(), title: "t".to_string(), body: "b".to_string(), is_draft: true };
+        assert_eq!(github.create_pull_request(REPO, &new).unwrap().number, 7);
+        github.update_pull_request(REPO, 7, "new", "b2").unwrap();
+        assert!(!github.close_pull_request(REPO, 7).unwrap().is_open);
+        github.add_labels(REPO, 7, &["leanish:bump-it"]).unwrap();
+        github.comment(REPO, 7, "closing").unwrap();
+        github.delete_branch(REPO, BRANCH_NAME).unwrap();
+        assert_eq!(machine.addresses("https://api.github.com/repos/acme/widget"), texts(&["POST /pulls", "PATCH /pulls/7", "PATCH /pulls/7", "POST /issues/7/labels", "POST /issues/7/comments", "DELETE /git/refs/heads/bump-it/2026-10-05-refresh"]));
+        assert_eq!(machine.sent(0).compact(), format!(r#"{{"head":"{}","base":"main","title":"t","body":"b","draft":true}}"#, BRANCH_NAME));
+        assert_eq!(machine.sent(1).compact(), r#"{"title":"new","body":"b2"}"#);
+        assert_eq!((machine.sent(2).compact().as_str(), machine.sent(3).compact().as_str()), (r#"{"state":"closed"}"#, r#"{"labels":["leanish:bump-it"]}"#));
+        assert_eq!(machine.asked()[5].body, None);
+    }
+
+    #[test]
+    fn a_failure_never_shows_the_token_or_the_answer() {
+        for (reply, message) in [
+            (answer(403, r#"{"message":"hidden"}"#), "forbidden (HTTP 403)"),
+            (unanswered("no connection"), "no connection"),
+            (answer(200, "<html>"), "response is not JSON (HTTP 200)"),
+            (list(r#"{"number":"7","head":{},"base":{}}"#), "malformed pull request"),
+        ] {
+            let failure = failed(api(&FakeMachine::answering(vec![reply])).pull_requests_from(REPO, "b"));
+            assert_eq!(failure.message(), format!("GitHub findPullRequests failed: {}", message));
+        }
+    }
+
+    #[test]
+    fn refuses_what_it_cant_ask_for() {
+        let machine = FakeMachine::answering(Vec::new());
+        let github = api(&machine);
+        let new = NewPullRequest { head: "-x".to_string(), base: "main".to_string(), title: "t".to_string(), body: String::new(), is_draft: true };
+        let failures = [
+            failed(github.update_pull_request(REPO, 7, " ", "")),
+            failed(github.update_pull_request(REPO, 7, "t", &"x".repeat(65_537))),
+            failed(github.delete_branch(REPO, "../main")),
+            failed(github.create_pull_request(REPO, &new)),
+            failed(github.close_pull_request(REPO, 0)),
+            failed(github.comment(REPO, 7, "  ")),
+            failed(github.add_labels(REPO, 7, &[])),
+            failed(github.pull_requests_from("acme/widget/../x", "b")),
+            failed(github.pull_requests_from(REPO, "")),
+            failed(github.head_checks(REPO, "main")),
+            failed(GitHubApi { token: String::new(), ..github.clone() }.pull_requests_from(REPO, "b")),
+        ];
+        let reasons: Vec<String> = failures.iter().map(|failure| failure.reason.clone()).collect();
+        assert_eq!(reasons, texts(&["invalid title", "body too long", "invalid branch", "invalid branch", "invalid PR number", "invalid comment body", "empty label", "invalid repo", "empty branch", "invalid commit sha", "GITHUB_TOKEN is not set"]));
+        assert!(machine.asked().is_empty());
+    }
+}
