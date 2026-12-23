@@ -1,0 +1,419 @@
+//! Where bump-it moves what the repository declares directly: to the highest version of its own line, and to that of
+//! the highest newer line that has an acceptable one. Acceptable is one that has waited, unless it's trusted, adds no
+//! advisory and no malware, and on npm keeps its publisher's identity. Each round of lines is judged on one snapshot.
+//!
+//! Direct are the npm dependencies that the root or a workspace of a lockfile declares, aliases too; the Gradle ones
+//! declared with a version, floors and strict pins aside; and every action pinned to a release. Node's types stay
+//! within the lowest runtime major that the repository declares.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use data::failure::Outcome;
+use data::json::Json;
+use data::order::{by_code_units, sorted};
+use data::ordered::{distinct, Ordered};
+use versions::scheme::Ecosystem;
+
+use crate::actions_changes;
+use crate::age::has_aged;
+use crate::changes::VersionCatalog;
+use crate::config::Config;
+use crate::floors::Selector;
+use crate::gate::inventory_problems;
+use crate::gradle::{self, configurations, strict_pin_note, StrictPins};
+use crate::gradle_sources::GradleSources;
+use crate::node_runtime::{node_runtime, node_type_problem, node_type_versions, Declaration};
+use crate::npm_lock::{direct_dependencies, packages_of};
+use crate::package::{distinct_versions, PackageVersion};
+use crate::planning::{prepared_peers, PeerPlan, Planning};
+use crate::shape::{list_of, object};
+use crate::snapshot::{Scanner, Snapshot};
+use crate::young_fixes::{fixes, moves_from, Direction};
+
+/// How many of a line's newest versions are weighed. Past them, it's reported.
+const DEPTH: usize = 10;
+const NODE_TYPES: &str = "@types/node";
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct BumpMove {
+    pub version: String,
+    pub line: String,
+}
+
+/// Where an npm dependency is declared, for editing it.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct NpmDeclaration {
+    pub lockfile: String,
+    /// `.` for the root.
+    pub workspace: String,
+    /// Its name, or an alias.
+    pub declared_as: String,
+    /// The range as it's written.
+    pub spec: String,
+}
+
+/// A direct dependency at a version, and where it can go.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Bump {
+    pub from: PackageVersion,
+    /// `lockfile#workspace` for npm, configurations for Gradle, workflow files for actions.
+    pub locations: Vec<String>,
+    pub declarations: Vec<NpmDeclaration>,
+    /// In its own line.
+    pub minor: Option<BumpMove>,
+    pub major: Option<BumpMove>,
+    /// What kept versions out.
+    pub problems: Vec<String>,
+    /// Why its publisher couldn't be judged, also among the problems. Nothing moves then, and it's a failed check.
+    pub undecided: Option<String>,
+}
+
+impl Bump {
+    fn to_json(&self) -> Json {
+        let declared = |declaration: &NpmDeclaration| {
+            object(vec![
+                ("lockfile", Some(Json::text(&declaration.lockfile))),
+                ("workspace", Some(Json::text(&declaration.workspace))),
+                ("declaredAs", Some(Json::text(&declaration.declared_as))),
+                ("spec", Some(Json::text(&declaration.spec))),
+            ])
+        };
+        let movement = |to: &BumpMove| object(vec![("version", Some(Json::text(&to.version))), ("line", Some(Json::text(&to.line)))]);
+        object(vec![
+            ("ecosystem", Some(Json::text(self.from.ecosystem().name()))),
+            ("name", Some(Json::text(self.from.name()))),
+            ("from", Some(Json::text(&self.from.version))),
+            ("locations", Some(list_of(&self.locations))),
+            ("declarations", Some(Json::List(self.declarations.iter().map(declared).collect()))),
+            ("minor", self.minor.as_ref().map(movement)),
+            ("major", self.major.as_ref().map(movement)),
+            ("problems", Some(list_of(&self.problems))),
+            ("undecided", self.undecided.as_ref().map(|problem| Json::text(problem))),
+        ])
+    }
+}
+
+#[derive(Drop)]
+pub struct BumpCandidates {
+    pub bumps: Vec<Bump>,
+    /// The npm companions. None when no move has any.
+    pub peers: Option<PeerPlan>,
+    /// What makes the inventory, and so the list, incomplete.
+    pub incomplete: Vec<String>,
+    pub gaps: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+impl BumpCandidates {
+    pub fn to_json(&self, planning: &Planning) -> Json {
+        object(vec![
+            ("tree", Some(Json::text(planning.head.id()))),
+            ("bumps", Some(Json::List(self.bumps.iter().map(|bump| bump.to_json()).collect()))),
+            ("incomplete", Some(list_of(&self.incomplete))),
+            ("gaps", Some(list_of(&self.gaps))),
+            ("osvScannerVersion", Some(Json::text(&planning.state.scanner_version))),
+            ("notes", Some(list_of(&self.notes))),
+        ])
+    }
+}
+
+/// A dependency while its lines are judged.
+#[derive(Drop)]
+struct Search {
+    bump: Bump,
+    own_line: String,
+    /// Ascending.
+    newer: Vec<String>,
+    /// The newer lines not tried yet, from the highest.
+    higher: VecDeque<String>,
+    /// The lines to judge in this round.
+    pending: Vec<Pending>,
+}
+
+/// A line's versions to weigh, from the newest.
+#[derive(Clone, Drop)]
+struct Pending {
+    line: String,
+    versions: Vec<String>,
+}
+
+#[unconfined]
+pub fn candidates(planning: &Planning) -> Outcome<BumpCandidates> {
+    let state = planning.state;
+    let direct = direct_of(planning)?;
+    let mut searches = Vec::new();
+    for bump in direct.bumps {
+        searches.push(Search::start(bump, planning)?);
+    }
+    let mut gaps = state.snapshot.gaps.clone();
+    let mut notes = direct.notes;
+    notes.extend(state.snapshot.notes.iter().cloned());
+    while searches.iter().any(|search| !search.pending.is_empty()) {
+        let waiting = || searches.iter().filter(|search| !search.pending.is_empty());
+        let bases: Vec<PackageVersion> = waiting().map(|search| search.bump.from.clone()).collect();
+        let weighed: Vec<PackageVersion> = waiting()
+            .flat_map(|search| search.pending.iter().flat_map(move |pending| pending.versions.iter().map(move |version| search.bump.from.package.at(version))))
+            .collect();
+        let snapshot = planning.scan(&bases, &weighed)?;
+        for search in searches.iter_mut() {
+            search.judge(&snapshot, planning)?;
+        }
+        gaps.extend(snapshot.gaps.iter().cloned());
+        notes.extend(snapshot.notes.iter().cloned());
+    }
+    let bumps: Vec<Bump> = searches.into_iter().map(|search| search.bump).collect();
+    let selected: Vec<PackageVersion> = bumps.iter().flat_map(|bump| bump.minor.iter().chain(&bump.major).map(move |to| bump.from.package.at(&to.version))).collect();
+    let prepared = prepared_peers(planning, &selected, false)?;
+    let peers = if prepared.bases.is_empty() {
+        None
+    } else {
+        let snapshot = planning.scan(&prepared.bases, &prepared.candidates)?;
+        gaps.extend(snapshot.gaps.iter().cloned());
+        notes.extend(snapshot.notes.iter().cloned());
+        Some(PeerPlan { prepared, snapshot, is_for_security: false })
+    };
+    gaps.extend(actions_changes::gaps(&state.inventory.actions, &state.resolutions));
+    Ok(BumpCandidates { bumps, peers, incomplete: inventory_problems(&state.inventory, planning.config()), gaps, notes: distinct(notes) })
+}
+
+impl Search {
+    #[unconfined]
+    fn start(bump: Bump, planning: &Planning) -> Outcome<Search> {
+        let from = bump.from.clone();
+        let own_line = planning.line(&from.package, &from.version)?;
+        let mut search = Search { bump, own_line, newer: Vec::new(), higher: VecDeque::new(), pending: Vec::new() };
+        let Some(mut listed) = planning.versions(&from.package)? else {
+            search.bump.problems.push(format!("the registry doesn't list {}'s versions completely", from.name()));
+            return Ok(search);
+        };
+        if from.ecosystem() == Ecosystem::Npm && from.name() == NODE_TYPES {
+            listed = search.within_runtime(&listed, planning)?;
+        }
+        search.newer = moves_from(&from.package, &from.version, &listed, Direction::Above)?;
+        search.bump.problems.extend(undated_releases(&from, &search.newer, planning, planning.config())?);
+        let mut lines = Vec::new();
+        for version in &search.newer {
+            lines.push(planning.line(&from.package, version)?);
+        }
+        search.higher = distinct(lines).into_iter().filter(|line| *line != search.own_line).rev().collect();
+        let own = search.waited_in(&search.own_line, planning)?;
+        search.pending.extend(own);
+        search.try_higher(planning)?;
+        Ok(search)
+    }
+
+    fn within_runtime(&mut self, listed: &[String], planning: &Planning) -> Outcome<Vec<String>> {
+        let declarations = self.bump.declarations.iter().map(|declared| Declaration { lockfile: declared.lockfile.clone(), workspace: declared.workspace.clone() });
+        let runtime = node_runtime(planning.head, &declarations.collect::<Vec<_>>())?;
+        let allowed = node_type_versions(&self.bump.from.version, listed, &runtime);
+        if runtime.major.is_none() || allowed.len() != listed.len() {
+            self.bump.problems.push(node_type_problem(&runtime));
+        }
+        Ok(allowed)
+    }
+
+    /// The next newer line down that has versions to weigh.
+    #[unconfined]
+    fn try_higher(&mut self, planning: &Planning) -> Outcome<()> {
+        while let Some(line) = self.higher.pop_front() {
+            if let Some(pending) = self.waited_in(&line, planning)? {
+                self.pending.push(pending);
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// The line's newest versions that have waited, or of any age for a trusted package.
+    #[unconfined]
+    fn waited_in(&self, line: &str, planning: &Planning) -> Outcome<Option<Pending>> {
+        let (package, config) = (&self.bump.from.package, planning.config());
+        let mut versions = Vec::new();
+        for version in self.newer.iter().rev() {
+            if versions.len() == DEPTH {
+                break;
+            }
+            if planning.line(package, version)? != line {
+                continue;
+            }
+            let has_waited = config.trusts(package)
+                || planning.published(&package.at(version))?.is_some_and(|published| has_aged(published, config.release_age_days, planning.now));
+            if has_waited {
+                versions.push(version.clone());
+            }
+        }
+        Ok(if versions.is_empty() { None } else { Some(Pending { line: line.to_string(), versions }) })
+    }
+
+    /// Takes what's acceptable of the pending lines, and leaves pending the next line to try, if any.
+    #[unconfined]
+    fn judge(&mut self, snapshot: &Snapshot, planning: &Planning) -> Outcome<()> {
+        for Pending { line, versions } in std::mem::take(&mut self.pending) {
+            let accepted = self.accepted(&versions, snapshot, planning)?;
+            if self.bump.undecided.is_some() {
+                // Not in any line, and a read that failed never counts as acceptable.
+                self.bump.minor = None;
+                self.bump.major = None;
+                self.pending.clear();
+                return Ok(());
+            }
+            let is_own = line == self.own_line;
+            let Some(version) = accepted else {
+                self.bump.problems.push(format!("each of the {} newest versions of line {} old enough adds an advisory, is malicious or breaks identity", versions.len(), line));
+                if !is_own {
+                    self.try_higher(planning)?;
+                }
+                continue;
+            };
+            let to = Some(BumpMove { version, line });
+            if is_own { self.bump.minor = to } else { self.bump.major = to }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn accepted(&mut self, versions: &[String], snapshot: &Snapshot, planning: &Planning) -> Outcome<Option<String>> {
+        let from = self.bump.from.clone();
+        for version in versions {
+            if !fixes(snapshot, &from.package, &from.version, &[], version, &[])? {
+                continue;
+            }
+            match planning.identity_problems(&from, version, None) {
+                Ok(breaks) if breaks.is_empty() => return Ok(Some(version.clone())),
+                Ok(breaks) => self.bump.problems.extend(breaks),
+                Err(failure) => {
+                    let label = from.package.at(version).label();
+                    let problem = format!("{}'s publisher identity can't be decided, so no move is proposed: {}", label, failure.message());
+                    self.bump.problems.push(problem.clone());
+                    self.bump.undecided = Some(problem);
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Names an action's newer releases without an age that counts, which would otherwise be passed over in silence.
+#[unconfined]
+fn undated_releases(from: &PackageVersion, newer: &[String], catalog: &dyn VersionCatalog, config: &Config) -> Outcome<Option<String>> {
+    if from.ecosystem() != Ecosystem::Actions || config.trusts(&from.package) {
+        return Ok(None);
+    }
+    let mut undated = Vec::new();
+    for version in newer {
+        if catalog.published(&from.package.at(version))?.is_none() {
+            undated.push(version.clone());
+        }
+    }
+    if undated.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "{} {}: no immutable GitHub release, so the age can't be trusted and the tools don't pick it; update it by hand, or wait for immutable releases",
+        from.name(),
+        undated.join(", ")
+    )))
+}
+
+// ---- Direct dependencies ----
+
+#[derive(Drop)]
+struct Direct {
+    /// One for each version, sorted, with nowhere to go yet.
+    bumps: Vec<Bump>,
+    /// The Gradle dependencies that are left alone, and why.
+    notes: Vec<String>,
+}
+
+fn direct_of(planning: &Planning) -> Outcome<Direct> {
+    let state = planning.state;
+    let mut found: Ordered<Bump> = Ordered::new();
+    let mut add = |version: &PackageVersion, location: &str, declaration: Option<NpmDeclaration>| {
+        let bump = found.get_or_add(&version.key(), || Bump {
+            from: version.clone(),
+            locations: Vec::new(),
+            declarations: Vec::new(),
+            minor: None,
+            major: None,
+            problems: Vec::new(),
+            undecided: None,
+        });
+        bump.locations.push(location.to_string());
+        bump.declarations.extend(declaration);
+    };
+    for (lockfile, lock) in &planning.locks {
+        for dependency in direct_dependencies(packages_of(lock)?)? {
+            let workspace = if dependency.workspace.is_empty() { ".".to_string() } else { dependency.workspace.clone() };
+            let version = PackageVersion::new(Ecosystem::Npm, &dependency.name, &dependency.version);
+            let location = format!("{}#{}", lockfile, workspace);
+            add(&version, &location, Some(NpmDeclaration { lockfile: lockfile.clone(), workspace, declared_as: dependency.declared_as.clone(), spec: dependency.spec.clone() }));
+        }
+    }
+    let gradle = direct_gradle(planning)?;
+    for (version, location) in &gradle.declared {
+        add(version, location, None);
+    }
+    for located in state.packages.iter().filter(|located| located.version.ecosystem() == Ecosystem::Actions) {
+        for location in &located.locations {
+            add(&located.version, location, None);
+        }
+    }
+    let mut entries = found.into_entries();
+    entries.sort_by(|(left, _), (right, _)| by_code_units(left, right));
+    let bumps = entries.into_iter().map(|(_, bump)| Bump { locations: sorted(distinct(bump.locations.clone())), ..bump });
+    Ok(Direct { bumps: bumps.collect(), notes: gradle.notes })
+}
+
+#[derive(Default, Drop)]
+struct DirectGradle {
+    declared: Vec<(PackageVersion, String)>,
+    notes: Vec<String>,
+}
+
+/// Only what the repository's own build files name counts, since plugins add dependencies too, and a bump needs a
+/// declaration to edit. A strict pin wherever it's declared keeps it everywhere: it's the owner's.
+fn direct_gradle(planning: &Planning) -> Outcome<DirectGradle> {
+    let state = planning.state;
+    let Some(inventory) = &state.inventory.gradle else {
+        return Ok(DirectGradle::default());
+    };
+    let floors = state.settings.floors.iter().filter(|floor| matches!(floor.selector, Selector::Configurations(_)));
+    let floored: BTreeSet<String> = floors.map(|floor| format!("{}@{}", floor.package, floor.version)).collect();
+    let sources = GradleSources::read(planning.head)?;
+    let mut declared_in: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (build, configuration) in configurations(inventory) {
+        for declared in &configuration.declared {
+            declared_in.entry(declared.constraint.coordinates()).or_default().push(gradle::location(build, &configuration.id));
+        }
+    }
+    let strict = StrictPins::of(Some(inventory));
+    let pins: BTreeMap<&String, Vec<String>> = declared_in.iter().map(|(name, locations)| (name, strict.among(name, locations))).filter(|(_, pinned)| !pinned.is_empty()).collect();
+    let mut found = DirectGradle::default();
+    let mut unnamed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (build, configuration) in configurations(inventory) {
+        for declared in &configuration.declared {
+            let (constraint, name) = (&declared.constraint, declared.constraint.coordinates());
+            let Some(version) = &constraint.version else { continue };
+            let label = format!("{}@{}", name, version);
+            if floored.contains(&label) || pins.contains_key(&name) {
+                continue;
+            }
+            let location = gradle::location(build, &configuration.id);
+            if sources.names(&constraint.group, &constraint.name) {
+                found.declared.push((PackageVersion::new(Ecosystem::Maven, &name, version), location));
+            } else {
+                unnamed.entry(label).or_default().insert(location);
+            }
+        }
+    }
+    for (label, locations) in unnamed {
+        let locations = locations.into_iter().collect::<Vec<_>>().join(", ");
+        found.notes.push(format!(
+            "{}: not named in the repository's Gradle sources ({}), so it isn't moved automatically; a plugin may add it, or it uses notation bump-it doesn't read",
+            label, locations
+        ));
+    }
+    found.notes.extend(pins.iter().map(|(name, locations)| strict_pin_note(name, locations)));
+    Ok(found)
+}

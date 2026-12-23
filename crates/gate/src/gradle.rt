@@ -21,7 +21,7 @@ use versions::scheme::Ecosystem;
 
 use crate::findings::Located;
 use crate::package::PackageVersion;
-use crate::shape::{list_of, texts};
+use crate::shape::{list_of, object, texts};
 
 const SCHEMA_VERSION: f64 = 3.0;
 const INIT_SCRIPT: &str = include_str!("inventory.init.gradle");
@@ -307,11 +307,6 @@ fn read_build(raw: &Json) -> Outcome<Build> {
 }
 
 // ---- Writing ----
-
-/// An object with the fields that are there.
-fn object(entries: Vec<(&str, Option<Json>)>) -> Json {
-    Json::Object(Object::of(entries.into_iter().filter_map(|(name, value)| value.map(|value| (name, value))).collect()))
-}
 
 fn text_of(text: &Option<String>) -> Option<Json> {
     text.as_ref().map(|text| Json::text(text))

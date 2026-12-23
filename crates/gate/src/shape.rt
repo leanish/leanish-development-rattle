@@ -29,6 +29,11 @@ pub fn texts(value: &Json) -> Option<Vec<String>> {
     value.as_list()?.iter().map(|item| item.as_text().map(|text| text.to_string())).collect()
 }
 
+/// An object with the fields that are there.
+pub fn object(entries: Vec<(&str, Option<Json>)>) -> Json {
+    Json::Object(Object::of(entries.into_iter().filter_map(|(name, value)| value.map(|value| (name, value))).collect()))
+}
+
 /// The text under each key in turn.
 pub fn dug_text<'j>(value: &'j Json, keys: &[&str]) -> Option<&'j str> {
     value.dig(keys)?.as_text()

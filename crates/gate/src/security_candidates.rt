@@ -1,0 +1,602 @@
+//! Where secure-it moves versions, chosen with the same rule that the gate checks a young fix against, so that picking
+//! and checking can't disagree.
+//!
+//! Every version with malware or a reviewed advisory gets a fix, an excepted one too: an exception lets the gate pass
+//! a version, and doesn't take the advisory out of what a fix should repair. Its candidates are every newer version, in
+//! any line, scanned in a second snapshot together with the version itself, so targets and fixes come from the same
+//! data. A target that no version fixes is reported and left. The choice is, in the first line that fixes all the
+//! others without adding any advisory, the lowest version that has waited, or else the lowest one. A trusted package
+//! never waits. Away from malware, everything waits, and the order is newer in the line, older in it, newer lines.
+
+use std::cmp::Ordering;
+use std::sync::Mutex;
+
+use data::failure::Outcome;
+use data::json::Json;
+use data::order::sorted;
+use data::ordered::{distinct, Ordered};
+use versions::scheme::Ecosystem;
+
+use crate::actions_changes;
+use crate::age::has_aged;
+use crate::carrier_candidates::{decide_carrier, split_bundled, Carried, CarriedPackage, CarrierContext, CarrierGroup, CarrierOutcome};
+use crate::changes::VersionCatalog;
+use crate::findings::{findings_of, Finding, Located};
+use crate::gate::inventory_problems;
+use crate::package::{Package, PackageVersion};
+use crate::planning::{prepared_peers, PeerPlan, Planning};
+use crate::shape::{list_of, object};
+use crate::snapshot::{Scanner, Snapshot};
+use crate::young_fixes::{choose, fixes, moves_from, nearest_vetoes, reviewed_groups, targets_of, veto_note, vetoes_of, Choice, Direction, RecordedVetoes};
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct SecurityMove {
+    pub version: String,
+    /// The compatible line it's in.
+    pub line: String,
+    /// Whether the gate wouldn't hold it.
+    pub has_waited: bool,
+    /// The code may need adapting.
+    pub leaves_line: bool,
+    /// What `compare` would still reject about its publisher. Each needs a reviewed exception.
+    pub blockers: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum FixOutcome {
+    Move(SecurityMove),
+    /// The rule has no move.
+    Refused(String),
+    /// A check failed, so there's no telling. It's a failure to report, and never a refusal.
+    Undecided(String),
+    /// Only the project's own repository publishes its advisories, and they don't call for a move.
+    UnreviewedOnly(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct SecurityFix {
+    pub from: PackageVersion,
+    pub locations: Vec<String>,
+    /// The advisory groups to fix, malware aside, as the second snapshot has them.
+    pub targets: Vec<String>,
+    /// The targets that no version fixes.
+    pub unfixable: Vec<String>,
+    pub is_malicious: bool,
+    /// The highest that its advisories state.
+    pub severity: Option<String>,
+    pub outcome: FixOutcome,
+    /// The bundled packages that a move of their carrier replaces. None for an ordinary fix.
+    pub carries: Option<Vec<CarriedPackage>>,
+    /// What only unreviewed advisories ruled out, for people.
+    pub vetoes: RecordedVetoes,
+    /// What the fix leaves alone, for people.
+    pub notes: Vec<String>,
+}
+
+impl SecurityFix {
+    pub fn movement(&self) -> Option<&SecurityMove> {
+        match &self.outcome {
+            FixOutcome::Move(movement) => Some(movement),
+            _ => None,
+        }
+    }
+
+    pub fn problem(&self) -> Option<&str> {
+        match &self.outcome {
+            FixOutcome::Move(_) => None,
+            FixOutcome::Refused(problem) | FixOutcome::Undecided(problem) | FixOutcome::UnreviewedOnly(problem) => Some(problem),
+        }
+    }
+
+    /// Whether it moves the package, or replaces a bundled copy of it.
+    fn moves(&self, package: &Package) -> bool {
+        let is_carried = |carried: &CarriedPackage| package.ecosystem == Ecosystem::Npm && carried.name == package.name;
+        self.movement().is_some() && (self.from.package == *package || self.carries.iter().flatten().any(is_carried))
+    }
+
+    fn to_json(&self) -> Json {
+        let movement = self.movement().map(|to| {
+            object(vec![
+                ("version", Some(Json::text(&to.version))),
+                ("line", Some(Json::text(&to.line))),
+                ("aged", Some(Json::Bool(to.has_waited))),
+                ("major", Some(Json::Bool(to.leaves_line))),
+                ("blockers", Some(list_of(&to.blockers))),
+            ])
+        });
+        let carried = |carried: &CarriedPackage| {
+            object(vec![
+                ("name", Some(Json::text(&carried.name))),
+                ("from", Some(list_of(&carried.from))),
+                ("locations", Some(list_of(&carried.locations))),
+                ("advisories", Some(list_of(&carried.advisories))),
+                ("to", Some(list_of(&carried.to))),
+            ])
+        };
+        let vetoed = self.vetoes.vetoed.iter().map(|veto| object(vec![("version", Some(Json::text(&veto.version))), ("advisories", Some(list_of(&veto.advisories)))]));
+        let set = |is_set: bool| if is_set { Some(Json::Bool(true)) } else { None };
+        object(vec![
+            ("ecosystem", Some(Json::text(self.from.ecosystem().name()))),
+            ("name", Some(Json::text(self.from.name()))),
+            ("from", Some(Json::text(&self.from.version))),
+            ("locations", Some(list_of(&self.locations))),
+            ("targets", Some(list_of(&self.targets))),
+            ("malicious", Some(Json::Bool(self.is_malicious))),
+            ("severity", self.severity.as_ref().map(|severity| Json::text(severity))),
+            ("unfixable", Some(list_of(&self.unfixable))),
+            ("to", movement),
+            ("problem", self.problem().map(|problem| Json::text(problem))),
+            ("undecided", set(matches!(self.outcome, FixOutcome::Undecided(_)))),
+            ("carries", self.carries.as_ref().map(|all| Json::List(all.iter().map(carried).collect()))),
+            ("vetoed", Some(Json::List(vetoed.collect())).filter(|_| !self.vetoes.vetoed.is_empty())),
+            ("vetoesLeftOut", Some(Json::count(self.vetoes.left_out)).filter(|_| self.vetoes.left_out > 0)),
+            ("notes", Some(list_of(&self.notes)).filter(|_| !self.notes.is_empty())),
+            ("unreviewedOnly", set(matches!(self.outcome, FixOutcome::UnreviewedOnly(_)))),
+        ])
+    }
+}
+
+#[derive(Drop)]
+pub struct SecurityCandidates {
+    pub fixes: Vec<SecurityFix>,
+    /// The npm companions, on the same snapshot as the fixes.
+    pub peers: PeerPlan,
+    /// What makes the inventory, and so the list, incomplete.
+    pub incomplete: Vec<String>,
+    pub gaps: Vec<String>,
+    pub notes: Vec<String>,
+    bases: Vec<PackageVersion>,
+    candidates: Vec<PackageVersion>,
+}
+
+impl SecurityCandidates {
+    /// The companions with more npm versions to move, the parents that a fix's range needs, on a snapshot of all.
+    #[unconfined]
+    pub fn peers_with(&self, extra: &[PackageVersion], planning: &Planning) -> Outcome<PeerPlan> {
+        let seeds: Vec<PackageVersion> = self.candidates.iter().chain(extra).cloned().collect();
+        security_peers(planning, &self.bases, &seeds)
+    }
+
+    pub fn to_json(&self, planning: &Planning) -> Json {
+        object(vec![
+            ("tree", Some(Json::text(planning.head.id()))),
+            ("fixes", Some(Json::List(self.fixes.iter().map(|fix| fix.to_json()).collect()))),
+            ("incomplete", Some(list_of(&self.incomplete))),
+            ("gaps", Some(list_of(&self.gaps))),
+            ("notes", Some(list_of(&self.notes))),
+            ("osvScannerVersion", Some(Json::text(&planning.state.scanner_version))),
+        ])
+    }
+}
+
+#[unconfined]
+fn security_peers(planning: &Planning, bases: &[PackageVersion], seeds: &[PackageVersion]) -> Outcome<PeerPlan> {
+    let prepared = prepared_peers(planning, seeds, true)?;
+    let bases: Vec<PackageVersion> = bases.iter().chain(&prepared.bases).cloned().collect();
+    let candidates: Vec<PackageVersion> = seeds.iter().chain(&prepared.candidates).cloned().collect();
+    let snapshot = planning.scan(&bases, &candidates)?;
+    Ok(PeerPlan { prepared, snapshot, is_for_security: true })
+}
+
+/// How severe it is, from 4 for critical to 0 for what isn't known.
+pub fn severity_rank(severity: Option<&str>) -> u8 {
+    match severity.map(|severity| severity.to_uppercase()).as_deref() {
+        Some("CRITICAL") => 4,
+        Some("HIGH") => 3,
+        Some("MODERATE" | "MEDIUM") => 2,
+        Some("LOW") => 1,
+        _ => 0,
+    }
+}
+
+fn highest_severity(severities: &[Option<String>]) -> Option<String> {
+    let mut highest: Option<&String> = None;
+    for severity in severities.iter().flatten() {
+        if severity_rank(Some(severity)) > severity_rank(highest.map(|own| own.as_str())) {
+            highest = Some(severity);
+        }
+    }
+    highest.cloned()
+}
+
+/// A version with malware or reviewed advisories.
+#[derive(Clone, Drop)]
+struct Failing {
+    package: Located,
+    is_malicious: bool,
+    advisories: Vec<String>,
+    severities: Vec<Option<String>>,
+}
+
+fn failing_versions(findings: &[Finding]) -> Ordered<Failing> {
+    let mut failing: Ordered<Failing> = Ordered::new();
+    for finding in findings {
+        let entry = failing.get_or_add(&finding.version.key(), || Failing {
+            package: Located { version: finding.version.clone(), locations: finding.locations.clone() },
+            is_malicious: false,
+            advisories: Vec::new(),
+            severities: Vec::new(),
+        });
+        entry.is_malicious |= finding.is_malicious;
+        entry.advisories.push(finding.advisory.clone());
+        entry.severities.push(finding.severity.clone());
+    }
+    failing
+}
+
+fn is_same(left: &Finding, right: &Finding) -> bool {
+    left.version == right.version && left.advisory == right.advisory
+}
+
+/// The fix that the rule picks for every version of the tree that needs one.
+#[unconfined]
+pub fn candidates(planning: &Planning) -> Outcome<SecurityCandidates> {
+    let state = planning.state;
+    let findings = findings_of(&state.packages, &state.snapshot)?;
+    let (mut triggers, mut others) = (Vec::new(), Vec::new());
+    for finding in &findings {
+        let is_trigger = finding.is_malicious || reviewed_groups(&state.snapshot, &finding.version)?.contains(&finding.advisory);
+        if is_trigger { triggers.push(finding.clone()) } else { others.push(finding.clone()) }
+    }
+    // A carrier whose bundle has only unreviewed findings is still one, so its own fix checks what it bundles.
+    let split = split_bundled(&findings, &state.inventory.npm)?;
+    let rest: Vec<Finding> = split.rest.into_iter().filter(|finding| triggers.iter().any(|trigger| is_same(trigger, finding))).collect();
+    let mut failing = failing_versions(&rest).into_entries();
+
+    // Carriers go first, on snapshots of their own: what they choose joins the companions and their snapshot.
+    let scanner = NotingScanner { planning, notes: Mutex::new(Vec::new()) };
+    let mut carried = Vec::new();
+    for group in split.carriers {
+        let group = triggered_only(group, &triggers);
+        let key = group.carrier.at(&group.version).key();
+        // One that fails by itself too is one move for both.
+        let own = failing.iter().position(|(own, _)| *own == key).map(|at| failing.remove(at).1);
+        if group.carried.is_empty() && own.is_none() {
+            continue;
+        }
+        carried.push(carrier_fix(&group, own.as_ref(), planning, &scanner));
+    }
+    let mut seeds: Vec<PackageVersion> = carried.iter().filter_map(|fix| fix.movement().map(|to| fix.from.package.at(&to.version))).collect();
+    let mut listed = Vec::new();
+    for (_, version) in failing {
+        let package = &version.package.version.package;
+        let direction = if version.is_malicious { Direction::Any } else { Direction::Above };
+        let moves = match planning.versions(package)? {
+            Some(all) => Some(moves_from(package, &version.package.version.version, &all, direction)?),
+            None => None,
+        };
+        seeds.extend(moves.iter().flatten().map(|to| package.at(to)));
+        listed.push((version.package, moves));
+    }
+    let bases: Vec<PackageVersion> = listed.iter().map(|(located, _)| located.version.clone()).chain(carried.iter().map(|fix| fix.from.clone())).collect();
+    let peers = security_peers(planning, &bases, &seeds)?;
+
+    let mut fixes = Vec::new();
+    for (located, moves) in &listed {
+        fixes.push(chosen_fix(located, moves.as_deref(), &peers.snapshot, planning)?);
+    }
+    fixes.extend(carried);
+    judge_identities(&mut fixes, planning);
+    add_unreviewed(&mut fixes, &others, &triggers);
+    let mut gaps = state.snapshot.gaps.clone();
+    gaps.extend(peers.snapshot.gaps.iter().cloned());
+    gaps.extend(actions_changes::gaps(&state.inventory.actions, &state.resolutions));
+    let mut notes = state.snapshot.notes.clone();
+    notes.extend(scanner.notes.lock().iter().cloned());
+    notes.extend(peers.snapshot.notes.iter().cloned());
+    Ok(SecurityCandidates { fixes, peers, incomplete: inventory_problems(&state.inventory, planning.config()), gaps, notes: distinct(notes), bases, candidates: seeds })
+}
+
+// ---- Carriers ----
+
+/// Keeps the notes of the snapshots that carriers are chosen on.
+struct NotingScanner<'p, 'a> {
+    planning: &'p Planning<'a>,
+    notes: Mutex<Vec<String>>,
+}
+
+impl Scanner for NotingScanner<'_, '_> {
+    #[unconfined]
+    fn scan(&self, versions: &[PackageVersion], candidates: &[PackageVersion]) -> Outcome<Snapshot> {
+        let snapshot = self.planning.scan(versions, candidates)?;
+        self.notes.lock().extend(snapshot.notes.iter().cloned());
+        Ok(snapshot)
+    }
+}
+
+/// The group with only the advisories that call for a fix, and no package left without one.
+fn triggered_only<'a>(group: CarrierGroup<'a>, triggers: &[Finding]) -> CarrierGroup<'a> {
+    let calls = |name: &str, carried: &Carried, advisory: &str| {
+        triggers.iter().any(|trigger| trigger.version.name() == name && trigger.advisory == advisory && carried.versions.contains(&trigger.version.version))
+    };
+    let mut kept: Ordered<Carried> = Ordered::new();
+    for (name, carried) in group.carried.entries() {
+        let advisories: Vec<String> = carried.advisories.iter().filter(|advisory| calls(name, carried, advisory)).cloned().collect();
+        if !advisories.is_empty() {
+            kept.set(name, Carried { advisories, ..carried.clone() });
+        }
+    }
+    CarrierGroup { carried: kept, ..group }
+}
+
+/// A decision that couldn't be made is that fix's problem, and not the run's.
+#[unconfined]
+fn carrier_fix(group: &CarrierGroup, own: Option<&Failing>, planning: &Planning, scanner: &NotingScanner) -> SecurityFix {
+    let is_malicious = group.is_malicious || own.is_some_and(|own| own.is_malicious);
+    let advisories = own.map_or(Vec::new(), |own| own.advisories.clone());
+    let from = group.carrier.at(&group.version);
+    let severities: Vec<Option<String>> = group.severities.iter().chain(own.iter().flat_map(|own| &own.severities)).cloned().collect();
+    let mut fix = SecurityFix {
+        from: from.clone(),
+        locations: own.map_or(Vec::new(), |own| own.package.locations.clone()),
+        targets: distinct(advisories.clone()),
+        unfixable: Vec::new(),
+        is_malicious,
+        severity: highest_severity(&severities),
+        outcome: FixOutcome::Refused(String::new()),
+        carries: Some(Vec::new()),
+        vetoes: RecordedVetoes::default(),
+        notes: Vec::new(),
+    };
+    let context = CarrierContext { reader: planning.environment.bundles, registry: &planning.registry, catalog: planning, config: planning.config(), now: planning.now, scanner };
+    match decide_carrier(group, &advisories, is_malicious, &context) {
+        Err(failure) => fix.outcome = FixOutcome::Undecided(format!("{}'s carrier move can't be decided: {}", from.label(), failure.message())),
+        Ok(decision) => {
+            fix.locations.extend(decision.locations);
+            fix.unfixable = decision.unfixable;
+            fix.carries = Some(decision.carries);
+            fix.outcome = match decision.outcome {
+                CarrierOutcome::Refused(problem) => FixOutcome::Refused(problem),
+                CarrierOutcome::Undecided(problem) => FixOutcome::Undecided(problem),
+                CarrierOutcome::Move(to) => {
+                    fix.vetoes = to.vetoes;
+                    FixOutcome::Move(SecurityMove { version: to.version, line: to.line, has_waited: to.has_waited, leaves_line: to.leaves_line, blockers: Vec::new() })
+                }
+            };
+        }
+    }
+    fix.locations = sorted(distinct(fix.locations.clone()));
+    fix
+}
+
+// ---- Choosing ----
+
+/// The fix of a version, whose advisories are grouped anew: a candidate can join two of them.
+#[unconfined]
+fn chosen_fix(located: &Located, moves: Option<&[String]>, snapshot: &Snapshot, planning: &Planning) -> Outcome<SecurityFix> {
+    let version = &located.version;
+    let current = findings_of(&[located.clone()], snapshot)?;
+    let is_malicious = current.iter().any(|finding| finding.is_malicious);
+    let reviewed = reviewed_groups(snapshot, version)?;
+    let targets: Vec<String> = targets_of(snapshot, version)?.into_iter().filter(|target| reviewed.contains(target)).collect();
+    let severities: Vec<Option<String>> = current.iter().map(|finding| finding.severity.clone()).collect();
+    let chosen = match moves {
+        None => Chosen::refused(format!("the registry doesn't list {}'s versions completely, so the rule can't be applied", version.name())),
+        Some(_) if !is_malicious && targets.is_empty() => {
+            Chosen::refused(format!("no failing advisory affects {} in the second snapshot (withdrawn or reclassified since the scan)", version.label()))
+        }
+        Some(moves) => Search { from: version, targets: &targets, moves, snapshot, planning }.choose(is_malicious)?,
+    };
+    Ok(SecurityFix {
+        from: version.clone(),
+        locations: located.locations.clone(),
+        targets,
+        unfixable: chosen.unfixable,
+        is_malicious,
+        severity: highest_severity(&severities),
+        outcome: chosen.outcome,
+        carries: None,
+        vetoes: chosen.vetoes,
+        notes: Vec::new(),
+    })
+}
+
+#[derive(Drop)]
+struct Chosen {
+    outcome: FixOutcome,
+    unfixable: Vec<String>,
+    vetoes: RecordedVetoes,
+}
+
+impl Chosen {
+    fn refused(problem: String) -> Chosen {
+        Chosen { outcome: FixOutcome::Refused(problem), unfixable: Vec::new(), vetoes: RecordedVetoes::default() }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Search<'s, 'a> {
+    from: &'s PackageVersion,
+    targets: &'s [String],
+    /// Ascending.
+    moves: &'s [String],
+    snapshot: &'s Snapshot,
+    planning: &'s Planning<'a>,
+}
+
+impl Search<'_, '_> {
+    /// Those of the moves that fix all of `targets`.
+    fn fixing(&self, targets: &[String]) -> Outcome<Vec<String>> {
+        let mut fixing = Vec::new();
+        for version in self.moves {
+            if fixes(self.snapshot, &self.from.package, &self.from.version, targets, version, &[])? {
+                fixing.push(version.clone());
+            }
+        }
+        Ok(fixing)
+    }
+
+    #[unconfined]
+    fn choose(&self, is_malicious: bool) -> Outcome<Chosen> {
+        let (mut fixable, mut unfixable) = (Vec::new(), Vec::new());
+        for target in self.targets {
+            let is_fixable = !self.fixing(&[target.clone()])?.is_empty();
+            if is_fixable { fixable.push(target.clone()) } else { unfixable.push(target.clone()) }
+        }
+        let fixing = self.fixing(&fixable)?;
+        let mut chosen = if is_malicious { self.clean(&fixable, &fixing)? } else { self.fix(&fixable, &fixing)? };
+        chosen.unfixable = unfixable;
+        Ok(chosen)
+    }
+
+    /// Records the vetoes nearest to it in `order`, the one the choice ranks candidates in.
+    fn moved(&self, version: &str, has_waited: bool, fixable: &[String], order: &[String]) -> Outcome<Chosen> {
+        let package = &self.from.package;
+        let line = self.planning.line(package, version)?;
+        let leaves_line = line != self.planning.line(package, &self.from.version)?;
+        let vetoes = vetoes_of(self.snapshot, package, &self.from.version, fixable, self.moves)?;
+        Ok(Chosen {
+            outcome: FixOutcome::Move(SecurityMove { version: version.to_string(), line, has_waited, leaves_line, blockers: Vec::new() }),
+            unfixable: Vec::new(),
+            vetoes: nearest_vetoes(&vetoes, order, version)?,
+        })
+    }
+
+    /// A refusal names what only unreviewed advisories ruled out, judged against the targets it names.
+    fn refused(&self, problem: String, named: &[String]) -> Outcome<Chosen> {
+        let vetoes = vetoes_of(self.snapshot, &self.from.package, &self.from.version, named, self.moves)?;
+        Ok(Chosen::refused(format!("{}{}", problem, veto_note(&vetoes))))
+    }
+
+    #[unconfined]
+    fn fix(&self, fixable: &[String], fixing: &[String]) -> Outcome<Chosen> {
+        let (package, from, config) = (&self.from.package, &self.from.version, self.planning.config());
+        if fixable.is_empty() {
+            return self.refused(format!("no version above {} fixes {}", from, self.targets.join(", ")), self.targets);
+        }
+        let Some(lowest) = fixing.first() else {
+            return self.refused(format!("no single version above {} fixes all of {}, though each has a fix", from, fixable.join(", ")), fixable);
+        };
+        if config.trusts(package) {
+            return self.moved(lowest, true, fixable, self.moves);
+        }
+        match choose(package, fixing, self.planning, config, self.planning.now, None)? {
+            Choice::Undated { line, versions } => {
+                Ok(Chosen::refused(format!("the publish time of {} (fixing, line {}) is unknown, so the rule can't tell which fix is old enough", versions.join(", "), line)))
+            }
+            Choice::Version { version, has_waited, .. } => self.moved(&version, has_waited, fixable, self.moves),
+        }
+    }
+
+    /// Away from malware. A package that shipped it can't vouch for its next release, so a trusted one waits too.
+    #[unconfined]
+    fn clean(&self, fixable: &[String], fixing: &[String]) -> Outcome<Chosen> {
+        let (package, days) = (&self.from.package, self.planning.config().release_age_days);
+        let mut has_undated = false;
+        for version in self.preferred(fixing)? {
+            match self.planning.published(&package.at(&version))? {
+                None => has_undated = true,
+                Some(published) if has_aged(published, days, self.planning.now) => return self.moved(&version, true, fixable, &self.preferred(self.moves)?),
+                Some(_) => {}
+            }
+        }
+        // Waiting doesn't help a version without a date that counts.
+        let why = if has_undated { ", and a clean version without a publish date the gate can trust (an action without an immutable release, say) can't prove it" } else { "" };
+        Ok(Chosen::refused(format!("no clean version of {} at least {} days old to leave the malicious {} for{}", package.name, days, self.from.version, why)))
+    }
+
+    /// Newer in its line, then older in it, the nearest first, then newer lines.
+    fn preferred(&self, versions: &[String]) -> Outcome<Vec<String>> {
+        let package = &self.from.package;
+        let own = self.planning.line(package, &self.from.version)?;
+        let (mut newer, mut older, mut elsewhere) = (Vec::new(), Vec::new(), Vec::new());
+        for version in versions {
+            let is_in_line = self.planning.line(package, version)? == own;
+            match package.ecosystem.compare(version, &self.from.version)? {
+                Ordering::Greater if is_in_line => newer.push(version.clone()),
+                Ordering::Greater => elsewhere.push(version.clone()),
+                Ordering::Less if is_in_line => older.push(version.clone()),
+                _ => {}
+            }
+        }
+        newer.extend(older.into_iter().rev());
+        newer.extend(elsewhere);
+        Ok(newer)
+    }
+}
+
+// ---- Publishers ----
+
+/// Judges each npm move against every copy that its unit replaces with it: those of the package's other moves of its
+/// kind, since malware leaves on its own. When one can't be judged, none of its unit moves.
+#[unconfined]
+fn judge_identities(fixes: &mut Vec<SecurityFix>, planning: &Planning) {
+    let mut units: Ordered<Vec<String>> = Ordered::new();
+    for fix in fixes.iter().filter(|fix| is_npm_move(fix)) {
+        units.get_or_add(&unit_of(fix), || Vec::new()).extend(fix.locations.iter().cloned());
+    }
+    let mut failed: Ordered<String> = Ordered::new();
+    for fix in fixes.iter_mut().filter(|fix| is_npm_move(fix)) {
+        let unit = unit_of(fix);
+        if failed.has(&unit) {
+            continue;
+        }
+        let FixOutcome::Move(movement) = &mut fix.outcome else { continue };
+        match planning.identity_problems(&fix.from, &movement.version, units.get(&unit).map(|locations| locations.as_slice())) {
+            Ok(blockers) => movement.blockers = blockers,
+            Err(failure) => failed.set(&unit, failure.message().to_string()),
+        }
+    }
+    for fix in fixes.iter_mut().filter(|fix| is_npm_move(fix)) {
+        if let Some(problem) = failed.get(&unit_of(fix)) {
+            let what = if fix.carries.is_some() { "carrier move" } else { "publisher identity" };
+            fix.outcome = FixOutcome::Undecided(format!("{}'s {} can't be decided: {}", fix.from.label(), what, problem));
+        }
+    }
+}
+
+fn is_npm_move(fix: &SecurityFix) -> bool {
+    fix.from.ecosystem() == Ecosystem::Npm && fix.movement().is_some()
+}
+
+fn unit_of(fix: &SecurityFix) -> String {
+    format!("{}|{}", fix.from.name(), fix.is_malicious)
+}
+
+// ---- Unreviewed advisories ----
+
+/// Reports the versions that only unreviewed advisories affect. When a fix moves the package anyway, they're notes on
+/// it instead, since a report would hold back all of the package.
+fn add_unreviewed(fixes: &mut Vec<SecurityFix>, findings: &[Finding], triggers: &[Finding]) {
+    let mut by_version: Ordered<Vec<&Finding>> = Ordered::new();
+    for finding in findings {
+        by_version.get_or_add(&finding.version.key(), || Vec::new()).push(finding);
+    }
+    let (mut reports, mut noted) = (Vec::new(), Ordered::<Vec<(String, SecurityFix)>>::new());
+    for group in by_version.into_values() {
+        let Some(first) = group.first() else { continue };
+        let ids = sorted(distinct(group.iter().flat_map(|finding| finding.ids.iter().cloned()).collect()));
+        let found = format!(
+            "{} is affected by {}, only in the project's repository advisories (not corroborated by the sources this decision used)",
+            first.version.label(),
+            ids.join(", ")
+        );
+        let severities: Vec<Option<String>> = group.iter().map(|finding| finding.severity.clone()).collect();
+        let report = SecurityFix {
+            from: first.version.clone(),
+            locations: sorted(distinct(group.iter().flat_map(|finding| finding.locations.iter().cloned()).collect())),
+            targets: Vec::new(),
+            unfixable: Vec::new(),
+            is_malicious: false,
+            severity: highest_severity(&severities),
+            outcome: FixOutcome::UnreviewedOnly(format!("{}: no fix is proposed until a reviewed source lists it", found)),
+            carries: None,
+            vetoes: RecordedVetoes::default(),
+            notes: Vec::new(),
+        };
+        if triggers.iter().any(|trigger| trigger.version.package == first.version.package) {
+            let note = format!("{}: these advisories alone don't trigger an update", found);
+            noted.get_or_add(&first.version.package.key(), || Vec::new()).push((note, report));
+        } else {
+            reports.push(report);
+        }
+    }
+    fixes.extend(reports);
+    for held in noted.into_values() {
+        let Some(package) = held.first().map(|(_, report)| report.from.package.clone()) else { continue };
+        match fixes.iter_mut().find(|fix| fix.moves(&package)) {
+            Some(fix) => fix.notes.extend(held.into_iter().map(|(note, _)| note)),
+            None => fixes.extend(held.into_iter().map(|(_, report)| report)),
+        }
+    }
+}

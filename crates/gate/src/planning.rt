@@ -1,0 +1,273 @@
+//! What choosing where to move versions reads: one tree's scan, and the registries, each document asked for once. It
+//! also says which npm companions have to move with a version, and what the gate would say of a new publisher.
+
+use std::sync::Arc;
+
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::moment::Moment;
+use data::ordered::distinct;
+use platform::paths;
+use versions::scheme::Ecosystem;
+
+use crate::actions_changes::ActionsCatalog;
+use crate::catalogs::{MavenCatalog, NpmCatalog};
+use crate::changes::VersionCatalog;
+use crate::config::Config;
+use crate::exceptions::Exceptions;
+use crate::gate::{GateEnvironment, ScanState};
+use crate::github::GitHub;
+use crate::inventory::{npm_location, NpmLockfile};
+use crate::maven_changes::MavenDates;
+use crate::npm_lock::{packages_of, LockedPackage};
+use crate::npm_peers::{prepare, PeerCandidates, PeerMove, PeerSources, Resolution};
+use crate::npm_registry::{identity_baseline, Baseline, NpmRegistry, Packument};
+use crate::npm_required::{Fixes, RequiredNode};
+use crate::npm_required_peers::{peer_targets, LIMITS};
+use crate::package::{Package, PackageVersion};
+use crate::shape::{dug_text, parsed};
+use crate::snapshot::{Scanner, Snapshot};
+use crate::tree::Tree;
+use crate::young_fixes::compatible_line;
+
+#[derive(Drop)]
+pub struct Planning<'a> {
+    pub head: &'a dyn Tree,
+    pub environment: GateEnvironment<'a>,
+    pub state: &'a ScanState<'a>,
+    pub registry: NpmRegistry<'a>,
+    pub now: Moment,
+    dates: MavenDates<'a>,
+    github: GitHub<'a>,
+    /// Each npm lockfile, by its path.
+    pub locks: Vec<(String, Json)>,
+}
+
+impl<'a> Planning<'a> {
+    #[unconfined]
+    pub fn new(head: &'a dyn Tree, environment: GateEnvironment<'a>, state: &'a ScanState<'a>) -> Outcome<Planning<'a>> {
+        let machine = environment.machine;
+        let mut locks = Vec::new();
+        for lockfile in &state.inventory.npm {
+            let Some(text) = head.read(&lockfile.path)? else {
+                return fail(format!("{} disappeared while reading it", lockfile.path));
+            };
+            locks.push((lockfile.path.clone(), parsed(&text, &lockfile.path)?));
+        }
+        Ok(Planning {
+            head,
+            environment,
+            state,
+            registry: NpmRegistry::new(machine),
+            now: machine.now(),
+            dates: MavenDates::new(machine, &state.settings.config.maven_repositories),
+            github: environment.github(),
+            locks,
+        })
+    }
+
+    pub fn config(&self) -> &'a Config {
+        &self.state.settings.config
+    }
+
+    pub fn line(&self, package: &Package, version: &str) -> Outcome<String> {
+        compatible_line(self.config(), package, version)
+    }
+
+    /// What `compare` would say of the publisher of `to`, in place of the copies of `from`, or of those at `replaced`.
+    #[unconfined]
+    pub fn identity_problems(&self, from: &PackageVersion, to: &str, replaced: Option<&[String]>) -> Outcome<Vec<String>> {
+        let check = IdentityCheck { registry: &self.registry, lockfiles: &self.state.inventory.npm, exceptions: &self.state.settings.exceptions, today: &self.now.day() };
+        check.problems(from, to, replaced)
+    }
+}
+
+impl VersionCatalog for Planning<'_> {
+    #[unconfined]
+    fn versions(&self, package: &Package) -> Outcome<Option<Vec<String>>> {
+        match package.ecosystem {
+            Ecosystem::Npm => NpmCatalog { registry: &self.registry }.versions(package),
+            Ecosystem::Maven => MavenCatalog { machine: self.environment.machine, repositories: &self.config().maven_repositories, dates: &self.dates }.versions(package),
+            Ecosystem::Actions => ActionsCatalog { github: &self.state.actions }.versions(package),
+        }
+    }
+
+    #[unconfined]
+    fn published(&self, version: &PackageVersion) -> Outcome<Option<Moment>> {
+        match version.ecosystem() {
+            Ecosystem::Npm => NpmCatalog { registry: &self.registry }.published(version),
+            Ecosystem::Maven => self.dates.published(version),
+            Ecosystem::Actions => ActionsCatalog { github: &self.state.actions }.published(version),
+        }
+    }
+}
+
+impl Scanner for Planning<'_> {
+    #[unconfined]
+    fn scan(&self, versions: &[PackageVersion], candidates: &[PackageVersion]) -> Outcome<Snapshot> {
+        self.environment.advisory_sources(self.config(), &self.github, &self.state.actions).scan(versions, candidates)
+    }
+}
+
+/// The check of the npm publisher that `compare` makes, before the change exists: in each lockfile that ships the
+/// replaced version from the registry, against the copies there that go. No lockfile lends another its copies.
+struct IdentityCheck<'a> {
+    registry: &'a NpmRegistry<'a>,
+    lockfiles: &'a [NpmLockfile],
+    exceptions: &'a Exceptions,
+    today: &'a str,
+}
+
+impl IdentityCheck<'_> {
+    #[unconfined]
+    fn problems(&self, from: &PackageVersion, to: &str, replaced: Option<&[String]>) -> Outcome<Vec<String>> {
+        if from.ecosystem() != Ecosystem::Npm {
+            return Ok(Vec::new());
+        }
+        let mut baselines: Vec<Baseline> = self.lockfiles.iter().map(|lockfile| identity_baseline(&replaced_in(lockfile, from, replaced))).collect();
+        baselines.retain(|baseline| baseline.has(&from.version));
+        if baselines.is_empty() {
+            // Nothing to compare it with, but a malformed statement of its own still fails.
+            baselines.push(Baseline::new());
+        }
+        let candidate = published_copy(&*self.registry.packument(from.name())?, from.name(), to);
+        let mut problems = Vec::new();
+        for baseline in &baselines {
+            problems.extend(self.registry.identity_problems(&candidate, baseline, self.exceptions, self.today)?);
+        }
+        Ok(distinct(problems))
+    }
+}
+
+fn replaced_in(lockfile: &NpmLockfile, from: &PackageVersion, replaced: Option<&[String]>) -> Vec<LockedPackage> {
+    let goes = |copy: &LockedPackage| match replaced {
+        Some(locations) => locations.contains(&npm_location(&lockfile.path, &copy.path)),
+        None => copy.version == from.version,
+    };
+    lockfile.packages.iter().filter(|copy| copy.name == from.name() && goes(copy)).cloned().collect()
+}
+
+/// The copy that npm would lock.
+fn published_copy(packument: &Packument, name: &str, version: &str) -> LockedPackage {
+    let manifest = packument.versions.get(version);
+    let artifact = |field: &str| manifest.and_then(|manifest| dug_text(manifest, &["dist", field])).map(|text| text.to_string());
+    LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        path: format!("node_modules/{}", name),
+        resolved: artifact("tarball"),
+        integrity: artifact("integrity"),
+        is_bundled: false,
+    }
+}
+
+/// The companions of a set of versions, with the snapshot that covers them.
+#[derive(Drop)]
+pub struct PeerPlan {
+    pub prepared: PeerCandidates,
+    pub snapshot: Snapshot,
+    /// For security fixes, whose moves are judged together and may force a young companion.
+    pub is_for_security: bool,
+}
+
+impl PeerPlan {
+    #[unconfined]
+    pub fn resolve(&self, moves: &[PeerMove], planning: &Planning) -> Outcome<Resolution> {
+        self.prepared.resolve(moves, &self.snapshot, &PlannedPeers { planning, is_for_security: self.is_for_security })
+    }
+}
+
+/// What the lockfiles would need moved along with `seeds`.
+#[unconfined]
+pub fn prepared_peers(planning: &Planning, seeds: &[PackageVersion], is_for_security: bool) -> Outcome<PeerCandidates> {
+    prepare(&planning.locks, seeds, &PlannedPeers { planning, is_for_security })
+}
+
+struct PlannedPeers<'p, 'a> {
+    planning: &'p Planning<'a>,
+    is_for_security: bool,
+}
+
+fn npm(name: &str) -> Package {
+    Package::new(Ecosystem::Npm, name)
+}
+
+impl PeerSources for PlannedPeers<'_, '_> {
+    #[unconfined]
+    fn versions(&self, name: &str) -> Outcome<Option<Vec<String>>> {
+        self.planning.versions(&npm(name))
+    }
+
+    #[unconfined]
+    fn manifest(&self, name: &str, version: &str) -> Outcome<Option<Json>> {
+        let packument: Arc<Packument> = self.planning.registry.packument(name)?;
+        Ok(packument.versions.get(version).cloned())
+    }
+
+    #[unconfined]
+    fn published(&self, name: &str, version: &str) -> Outcome<Option<Moment>> {
+        self.planning.published(&npm(name).at(version))
+    }
+
+    #[unconfined]
+    fn identity(&self, name: &str, from: &str, to: &str, replaced: Option<&[String]>) -> Outcome<Vec<String>> {
+        // A bump's moves are judged one by one.
+        self.planning.identity_problems(&npm(name).at(from), to, replaced.filter(|_| self.is_for_security))
+    }
+
+    fn line(&self, name: &str, version: &str) -> Outcome<String> {
+        self.planning.line(&npm(name), version)
+    }
+
+    fn is_trusted(&self, name: &str) -> bool {
+        self.planning.config().trusts(&npm(name))
+    }
+
+    #[unconfined]
+    fn required_young(&self, _name: &str, _from: &str, lockfile: &str, path: &str, anchors: &[&PeerMove]) -> Outcome<Option<String>> {
+        if self.is_for_security { forced_version(self.planning, lockfile, path, anchors) } else { Ok(None) }
+    }
+
+    fn now(&self) -> Moment {
+        self.planning.now
+    }
+
+    fn release_age_days(&self) -> u64 {
+        self.planning.config().release_age_days
+    }
+}
+
+/// The version that the fixes among `anchors` need at `path`.
+#[unconfined]
+fn forced_version(planning: &Planning, lockfile: &str, path: &str, anchors: &[&PeerMove]) -> Outcome<Option<String>> {
+    let Some((_, lock)) = planning.locks.iter().find(|(own, _)| own == lockfile) else {
+        return fail(format!("{} isn't a lockfile that was read", lockfile));
+    };
+    let original = packages_of(lock)?;
+    let mut chosen: Object = original.clone();
+    let mut roots = Vec::new();
+    for anchor in anchors {
+        for location in &anchor.locations {
+            let Some(key) = key_in(lockfile, location) else { continue };
+            let Some(Json::Object(entry)) = chosen.get_mut(&key) else { continue };
+            entry.set("version", Json::text(&anchor.to));
+            roots.push(RequiredNode { name: anchor.name.clone(), version: anchor.to.clone(), path: key });
+        }
+    }
+    let fixes: Fixes = roots.iter().map(|root| (root.path.clone(), (root.name.clone(), root.version.clone()))).collect();
+    for root in &roots {
+        let required = peer_targets(root, original, &chosen, &planning.registry, planning.config(), planning.now, &fixes, LIMITS)?;
+        if let Some(target) = required.iter().find(|target| target.node.path == path) {
+            return Ok(Some(target.node.version.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// The lockfile's own key of a location, if it's in that lockfile's folder.
+fn key_in(lockfile: &str, location: &str) -> Option<String> {
+    match paths::parent(lockfile).as_str() {
+        "." => Some(location.to_string()),
+        folder => location.strip_prefix(&format!("{}/", folder)).map(|key| key.to_string()),
+    }
+}
