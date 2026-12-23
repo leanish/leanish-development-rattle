@@ -1,0 +1,197 @@
+//! A repository and the registries around it, for tests of what the tools choose.
+
+use codec::{base64, sha2};
+use data::json::{Json, Object};
+use data::ordered::Ordered;
+
+use crate::archives::release_of;
+use crate::fake::{done, FakeMachine, FakeTree, Reply};
+use crate::gate::{scan_state, GateEnvironment};
+use crate::gradle::GradleInventory;
+use crate::npm_bundles::{tarball_url, BundleReader, BUNDLE_LIMITS};
+use crate::npm_registry::sha512_hex;
+use crate::planning::Planning;
+use crate::source_repos::npm_package_url;
+
+const OLD: &str = "2025-12-01T00:00:00Z";
+const YESTERDAY: &str = "2026-01-30T00:00:00Z";
+const ATTESTATIONS: &str = "https://registry.npmjs.org/-/npm/v1/attestations/";
+/// Attestations at an address that isn't the registry's.
+pub const MALFORMED: &str = r#""dist":{"attestations":{"url":"https://example.com/x","provenance":{"predicateType":"https://slsa.dev/provenance/v1"}}}"#;
+
+#[derive(Drop)]
+struct Version {
+    published: String,
+    manifest: Object,
+}
+
+#[derive(Drop)]
+pub struct World {
+    files: Vec<(String, String)>,
+    packages: Ordered<Ordered<Version>>,
+    affecting: Vec<(&'static str, &'static str)>,
+    /// These come before what the packages say.
+    replies: Vec<(String, Reply)>,
+}
+
+fn fields(text: &str) -> Object {
+    Json::parse(&format!("{{{}}}", text)).unwrap().as_object().unwrap().clone()
+}
+
+/// The root of a lockfile, and its entries: `lib@1.0.0`, or a path as in `x/node_modules/lib@1.0.0`.
+pub fn lock(root: &str, labels: &str, more: &str) -> String {
+    let mut entries = vec![format!(r#""":{}"#, root)];
+    for label in labels.split(' ').filter(|label| !label.is_empty()) {
+        let (path, version) = label.rsplit_once('@').unwrap();
+        let name = path.rsplit_once("node_modules/").map_or(path, |(_, name)| name);
+        entries.push(format!(r#""node_modules/{}":{{"version":"{}","resolved":"{}","integrity":"sha512-AAAA"}}"#, path, version, tarball_url(name, version).unwrap()));
+    }
+    if !more.is_empty() {
+        entries.push(more.to_string());
+    }
+    format!(r#"{{"lockfileVersion":3,"packages":{{{}}}}}"#, entries.join(","))
+}
+
+/// An integrity that a statement can be about.
+pub fn integrity(of: &str) -> String {
+    format!("sha512-{}", base64::encode(&sha2::sha512(of.as_bytes())))
+}
+
+impl World {
+    pub fn new(lock: &str) -> World {
+        World { files: vec![("package-lock.json".to_string(), lock.to_string())], packages: Ordered::new(), affecting: Vec::new(), replies: Vec::new() }
+    }
+
+    /// One whose root needs nothing.
+    pub fn with(labels: &str) -> World {
+        World::new(&lock(r#"{"name":"app"}"#, labels, ""))
+    }
+
+    pub fn without_lock() -> World {
+        World { files: Vec::new(), ..World::with("") }
+    }
+
+    pub fn file(mut self, path: &str, text: &str) -> World {
+        self.files.push((path.to_string(), text.to_string()));
+        self
+    }
+
+    /// With this one's files, and all else of another.
+    pub fn over(self, other: World) -> World {
+        World { files: self.files, ..other }
+    }
+
+    /// `1.0.0 1.0.1~ 1.0.2:2025-12-15`: the second was published yesterday, and the third that day.
+    pub fn publishes(mut self, name: &str, versions: &str) -> World {
+        let known = self.packages.get_or_add(name, || Ordered::new());
+        for version in versions.split(' ') {
+            let (version, published) = match version.split_once(':') {
+                Some((version, day)) => (version, format!("{}T00:00:00Z", day)),
+                None if version.ends_with('~') => (version.trim_end_matches('~'), YESTERDAY.to_string()),
+                None => (version, OLD.to_string()),
+            };
+            known.set(version, Version { published, manifest: fields(r#""_npmUser":{"name":"maintainer"},"dist":{}"#) });
+        }
+        self
+    }
+
+    /// Sets fields of a published version's manifest.
+    pub fn manifest(mut self, label: &str, text: &str) -> World {
+        let (name, version) = label.rsplit_once('@').unwrap();
+        let known = self.packages.get_or_add(name, || panic!("nothing published")).get_or_add(version, || panic!("not published"));
+        for (field, value) in fields(text).entries() {
+            known.manifest.set(field, value.clone());
+        }
+        self
+    }
+
+    /// Published by them.
+    pub fn publisher(self, publisher: &str, labels: &str) -> World {
+        labels.split(' ').fold(self, |world, label| world.manifest(label, &format!(r#""_npmUser":{{"name":"{}"}}"#, publisher)))
+    }
+
+    /// With a statement of provenance for that integrity, unless the registry can't serve it.
+    pub fn attested(self, label: &str, integrity: &str, is_served: bool) -> World {
+        let url = format!("{}{}", ATTESTATIONS, label);
+        let slsa = "https://slsa.dev/provenance/v1";
+        let workflow = r#"{"buildDefinition":{"externalParameters":{"workflow":{"repository":"https://github.com/acme/lib","path":".github/workflows/release.yml"}}}}"#;
+        let statement = format!(r#"{{"subject":[{{"name":"pkg:npm/{}","digest":{{"sha512":"{}"}}}}],"predicateType":"{}","predicate":{}}}"#, label, sha512_hex(integrity).unwrap(), slsa, workflow);
+        let payload = base64::encode(statement.as_bytes());
+        let body = format!(r#"{{"attestations":[{{"predicateType":"{}","bundle":{{"dsseEnvelope":{{"payload":"{}"}}}}}}]}}"#, slsa, payload);
+        let reply = if is_served { Reply::json(&body) } else { Reply::status(503) };
+        self.manifest(label, &format!(r#""dist":{{"integrity":"{}","attestations":{{"url":"{}","provenance":{{"predicateType":"{}"}}}}}}"#, integrity, url, slsa)).reply(&url, reply)
+    }
+
+    /// Packs a published version with what it bundles.
+    pub fn packs(self, name: &str, version: &str, bundles: &str) -> World {
+        let (archive, integrity) = release_of(name, version, bundles);
+        self.manifest(&format!("{}@{}", name, version), &format!(r#""dist":{{"integrity":"{}"}}"#, integrity)).reply(&tarball_url(name, version).unwrap(), Reply::bytes(archive))
+    }
+
+    pub fn affected(mut self, label: &'static str, advisories: &'static str) -> World {
+        self.affecting.extend(advisories.split(' ').map(|advisory| (label, advisory)));
+        self
+    }
+
+    /// The advisories that only the project's own repository publishes, each with its range.
+    pub fn repository(mut self, name: &str, advisories: &[(&str, &str)]) -> World {
+        let records: Vec<String> = advisories.iter().map(|(id, range)| {
+            format!(r#"{{"ghsa_id":"{}","state":"published","vulnerabilities":[{{"package":{{"ecosystem":"npm","name":"{}"}},"vulnerable_version_range":"{}"}}]}}"#, id, name, range)
+        }).collect();
+        let own = name.trim_start_matches('@').replace('/', "-");
+        let page = npm_package_url(name).unwrap();
+        let versions: Vec<String> = self.packages.get(name).unwrap().entries().iter().map(|(version, _)| version.clone()).collect();
+        for version in versions {
+            self = self.reply(&format!("{}/{}", page, version), Reply::json(&format!(r#"{{"repository":"github:acme/{}"}}"#, own)));
+        }
+        self.reply(&format!("https://api.github.com/repos/acme/{}/security-advisories?state=published&per_page=100", own), Reply::json(&format!("[{}]", records.join(","))))
+    }
+
+    /// The last one given counts.
+    pub fn reply(mut self, url: &str, reply: Reply) -> World {
+        self.replies.insert(0, (url.to_string(), reply));
+        self
+    }
+
+    fn machine(&self) -> FakeMachine {
+        let mut replies = self.replies.clone();
+        for (name, versions) in self.packages.entries() {
+            let page = npm_package_url(name).unwrap();
+            let times = versions.entries().iter().map(|(version, own)| (version.as_str(), Json::text(&own.published))).collect();
+            let manifests = versions.entries().iter().map(|(version, own)| (version.as_str(), Json::Object(own.manifest.clone()))).collect();
+            let packument = Json::Object(Object::of(vec![("time", Json::Object(Object::of(times))), ("versions", Json::Object(Object::of(manifests)))]));
+            replies.extend(versions.entries().iter().map(|(version, _)| (format!("{}/{}", page, version), Reply::json("{}"))));
+            replies.push((page, Reply::json(&packument.compact())));
+        }
+        FakeMachine::new(replies.iter().map(|(url, reply)| (url.as_str(), reply.clone())).collect()).with_scanner(&self.affecting)
+    }
+
+    pub fn plan<R: Drop, F: FnOnce(&Planning) -> R + Drop>(&self, use_it: F) -> R {
+        self.plan_with(None, use_it)
+    }
+
+    /// With what running the builds gave.
+    pub fn plan_with<R: Drop, F: FnOnce(&Planning) -> R + Drop>(&self, gradle: Option<&str>, use_it: F) -> R {
+        let files: Vec<(&str, &str)> = self.files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+        let (tree, machine) = (FakeTree::new(&files), self.machine());
+        let bundles = BundleReader::new(&machine, BUNDLE_LIMITS);
+        let environment = GateEnvironment { machine: &machine, scanner: "osv-scanner", github_token: None, bundles: &bundles };
+        let gradle = gradle.map(|builds| {
+            let raw = Json::parse(&format!(r#"{{"schemaVersion":3,"tree":"tree","builds":{}}}"#, builds)).unwrap();
+            done(GradleInventory::read(&raw, "tree", &[]))
+        });
+        let state = done(scan_state(&tree, &environment, gradle.as_ref()));
+        let planning = done(Planning::new(&tree, environment, &state));
+        use_it(&planning)
+    }
+}
+
+/// The lockfile's `carrier@1.0.0` that bundles `brace@5.0.9`, with other entries after it.
+pub fn carrier_lock(labels: &str, more: &str) -> String {
+    let (_, integrity) = release_of("carrier", "1.0.0", "brace@5.0.9");
+    let carrier = format!(
+        r#""node_modules/carrier":{{"version":"1.0.0","resolved":"{}","integrity":"{}"{}}},"node_modules/carrier/node_modules/brace":{{"version":"5.0.9","inBundle":true}}"#,
+        tarball_url("carrier", "1.0.0").unwrap(), integrity, more
+    );
+    lock(r#"{"name":"app","dependencies":{"carrier":"^1.0.0","host":"^1.0.0"}}"#, labels, &carrier)
+}

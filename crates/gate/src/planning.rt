@@ -111,6 +111,7 @@ impl Scanner for Planning<'_> {
 
 /// The check of the npm publisher that `compare` makes, before the change exists: in each lockfile that ships the
 /// replaced version from the registry, against the copies there that go. No lockfile lends another its copies.
+#[derive(Drop)]
 struct IdentityCheck<'a> {
     registry: &'a NpmRegistry<'a>,
     lockfiles: &'a [NpmLockfile],
@@ -183,6 +184,7 @@ pub fn prepared_peers(planning: &Planning, seeds: &[PackageVersion], is_for_secu
     prepare(&planning.locks, seeds, &PlannedPeers { planning, is_for_security })
 }
 
+#[derive(Drop)]
 struct PlannedPeers<'p, 'a> {
     planning: &'p Planning<'a>,
     is_for_security: bool,

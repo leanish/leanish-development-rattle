@@ -55,6 +55,7 @@ tested_library(
         "release_age-tests",
         "report-tests",
         "repository_advisories-tests",
+        "security_candidates-tests",
         "shape-tests",
         "snapshot-tests",
         "source_repos-tests",

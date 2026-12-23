@@ -290,6 +290,7 @@ pub fn candidates(planning: &Planning) -> Outcome<SecurityCandidates> {
 // ---- Carriers ----
 
 /// Keeps the notes of the snapshots that carriers are chosen on.
+#[derive(Drop)]
 struct NotingScanner<'p, 'a> {
     planning: &'p Planning<'a>,
     notes: Mutex<Vec<String>>,
@@ -598,5 +599,361 @@ fn add_unreviewed(fixes: &mut Vec<SecurityFix>, findings: &[Finding], triggers: 
             Some(fix) => fix.notes.extend(held.into_iter().map(|(note, _)| note)),
             None => fixes.extend(held.into_iter().map(|(_, report)| report)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, texts, Reply};
+    use crate::npm_peers::PeerMove;
+    use crate::worlds::{carrier_lock, integrity, lock, World, MALFORMED};
+
+    fn fixes_of(world: &World) -> Vec<SecurityFix> {
+        world.plan(|planning: &Planning| done(candidates(planning)).fixes)
+    }
+
+    /// `lib@1.0.0 > 1.0.1`, or `lib@1.0.0: why not`, sorted.
+    fn moves(fixes: &[SecurityFix]) -> Vec<String> {
+        sorted(fixes.iter().map(|fix| match &fix.outcome {
+            FixOutcome::Move(to) => format!("{} > {}", fix.from.label(), to.version),
+            _ => format!("{}: {}", fix.from.label(), fix.problem().unwrap()),
+        }).collect())
+    }
+
+    fn undecided(fixes: &[SecurityFix]) -> Vec<String> {
+        sorted(fixes.iter().filter(|fix| matches!(fix.outcome, FixOutcome::Undecided(_))).map(|fix| fix.from.label()).collect())
+    }
+
+    fn to(version: &str, line: &str, has_waited: bool, leaves_line: bool) -> Option<SecurityMove> {
+        Some(SecurityMove { version: version.to_string(), line: line.to_string(), has_waited, leaves_line, blockers: Vec::new() })
+    }
+
+    /// The move of `lib@1.0.0`.
+    fn lib_move(versions: &str, affected: &[(&'static str, &'static str)]) -> Option<SecurityMove> {
+        let world = affected.iter().fold(World::with("lib@1.0.0").publishes("lib", versions), |world, (label, advisories)| world.affected(label, advisories));
+        fixes_of(&world)[0].movement().cloned()
+    }
+
+    #[test]
+    fn picks_the_lowest_fix_that_waited_in_the_first_line() {
+        let affected = [("lib@1.0.0", "GHSA-a"), ("lib@1.0.1", "GHSA-a")];
+        assert_eq!(lib_move("1.0.0 1.0.1 1.0.2 1.1.0 2.0.0", &affected), to("1.0.2", "1", true, false));
+        assert_eq!(lib_move("1.0.0 1.0.1 1.0.2~ 1.0.3~ 2.0.0", &affected), to("1.0.2", "1", false, false));
+        assert_eq!(lib_move("1.0.0 1.0.1 2.0.0~ 2.1.0 3.0.0", &affected), to("2.1.0", "2", true, true));
+    }
+
+    #[test]
+    fn fixes_what_it_can() {
+        let world = World::with("lib@1.0.0").publishes("lib", "1.0.0 1.0.1 1.0.2");
+        let world = world.affected("lib@1.0.0", "GHSA-a!MODERATE GHSA-b!CRITICAL").affected("lib@1.0.1", "GHSA-b GHSA-new").affected("lib@1.0.2", "GHSA-b");
+        let fix = &fixes_of(&world)[0];
+        assert_eq!((&fix.targets, &fix.unfixable, moves(&[fix.clone()])), (&texts(&["GHSA-a", "GHSA-b"]), &texts(&["GHSA-b"]), texts(&["lib@1.0.0 > 1.0.2"])));
+        assert_eq!((fix.severity.as_deref(), &fix.locations), (Some("CRITICAL"), &texts(&["node_modules/lib"])));
+    }
+
+    #[test]
+    fn leaves_malware_for_the_nearest_clean_version() {
+        let trusted = r#"{"trustedPackages":{"npm":{"scopes":["@acme"]}}}"#;
+        for (versions, expected) in [
+            ("1.0.0 1.0.1 1.0.2 1.0.3~ 1.0.4", "@acme/evil@1.0.1 > 1.0.4"),
+            ("0.9.0 0.9.9 1.0.0 1.0.1 1.0.2 2.0.0", "@acme/evil@1.0.1 > 1.0.0"),
+            ("0.9.0 1.0.1 1.0.2 2.0.0", "@acme/evil@1.0.1 > 2.0.0"),
+            ("1.0.1 1.0.3~", "@acme/evil@1.0.1: no clean version of @acme/evil at least 7 days old to leave the malicious 1.0.1 for"),
+            ("1.0.1 1.0.3:never", "@acme/evil@1.0.1: no clean version of @acme/evil at least 7 days old to leave the malicious 1.0.1 for, and a clean version without a publish date the gate can trust (an action without an immutable release, say) can't prove it"),
+        ] {
+            let world = World::with("@acme/evil@1.0.1").publishes("@acme/evil", versions).affected("@acme/evil@1.0.1", "MAL-2026-1").affected("@acme/evil@1.0.2", "MAL-2026-1");
+            // One that shipped malware waits, whoever trusts it.
+            let fixes = fixes_of(&world.file(".github/supply-chain.json", trusted));
+            assert_eq!((moves(&fixes), fixes[0].is_malicious), (texts(&[expected]), true));
+        }
+    }
+
+    #[test]
+    fn a_trusted_package_never_waits_and_exceptions_dont_count() {
+        let excepted = r#"{"vulnerabilities":[{"id":"GHSA-x","package":"other","version":"1.0.0","paths":["node_modules/other"],"reason":"dev only","expires":"2026-12-31"}]}"#;
+        let world = World::with("@acme/lib@1.0.0 other@1.0.0").publishes("@acme/lib", "1.0.0 1.0.1~ 1.0.2").publishes("other", "1.0.0 1.0.1 2.0.0");
+        let world = world.affected("@acme/lib@1.0.0", "GHSA-a").affected("other@1.0.0", "GHSA-x GHSA-y").affected("other@1.0.1", "GHSA-x");
+        let world = world.file(".github/supply-chain.json", r#"{"trustedPackages":{"npm":{"scopes":["@acme"]}}}"#).file(".github/supply-chain-exceptions.json", excepted);
+        let fixes = fixes_of(&world);
+        assert_eq!(moves(&fixes), texts(&["@acme/lib@1.0.0 > 1.0.1", "other@1.0.0 > 2.0.0"]));
+        assert!(fixes[0].movement().unwrap().has_waited);
+    }
+
+    #[test]
+    fn says_why_there_is_no_move() {
+        let world = World::with("lib@1.0.0 odd@1.0.0").publishes("lib", "1.0.0 1.1.0").publishes("odd", "1.0.0 1.0.1:never 1.0.2");
+        let world = world.affected("lib@1.0.0", "GHSA-a").affected("lib@1.1.0", "GHSA-a").affected("odd@1.0.0", "GHSA-o");
+        assert_eq!(moves(&fixes_of(&world)), texts(&[
+            "lib@1.0.0: no version above 1.0.0 fixes GHSA-a",
+            "odd@1.0.0: the publish time of 1.0.1 (fixing, line 1) is unknown, so the rule can't tell which fix is old enough",
+        ]));
+    }
+
+    #[test]
+    fn a_candidate_can_join_two_advisories() {
+        let world = World::with("lib@1.0.0").publishes("lib", "1.0.0 1.0.1 1.0.2").affected("lib@1.0.0", "CVE-2026-1").affected("lib@1.0.1", "GHSA-a=CVE-2026-1");
+        let fixes = fixes_of(&world);
+        assert_eq!((&fixes[0].targets, moves(&fixes)), (&texts(&["GHSA-a"]), texts(&["lib@1.0.0 > 1.0.2"])));
+    }
+
+    #[test]
+    fn an_incomplete_inventory_says_so() {
+        let builds = r#"[{"build":".","configurations":[{"id":":run","kind":"project","resolved":[],"unresolved":[{"requested":"com.acme:gone:1.0","failure":"Could not resolve it"}],"declared":[],"edges":[]}]}]"#;
+        let found = World::without_lock().file("settings.gradle", "").plan_with(Some(builds), |planning: &Planning| done(candidates(planning)));
+        assert_eq!((found.fixes.len(), found.incomplete), (0, texts(&["Gradle :run couldn't resolve com.acme:gone:1.0: Could not resolve it"])));
+    }
+
+    // ---- Unreviewed advisories ----
+
+    const ONLY_THERE: &str = "only in the project's repository advisories (not corroborated by the sources this decision used)";
+
+    #[test]
+    fn unreviewed_advisories_call_for_no_fix() {
+        let lib = |versions: &str| World::with("lib@1.0.0").publishes("lib", versions).repository("lib", &[("GHSA-repo", "< 2.0.0")]);
+        let report = format!("lib@1.0.0: lib@1.0.0 is affected by GHSA-repo, {}: no fix is proposed until a reviewed source lists it", ONLY_THERE);
+        let fixes = fixes_of(&lib("1.0.0 1.0.1"));
+        assert!(matches!(fixes[0].outcome, FixOutcome::UnreviewedOnly(_)));
+        assert_eq!(moves(&fixes), [report.clone()]);
+
+        // On a fix that moves the package anyway they're a note, and a report when it can't.
+        let noted = fixes_of(&lib("1.0.0 1.0.1").affected("lib@1.0.0", "GHSA-a"));
+        assert_eq!(moves(&noted), texts(&["lib@1.0.0 > 1.0.1"]));
+        assert_eq!(noted[0].notes, [format!("lib@1.0.0 is affected by GHSA-repo, {}: these advisories alone don't trigger an update", ONLY_THERE)]);
+        assert_eq!(moves(&fixes_of(&lib("1.0.0").affected("lib@1.0.0", "GHSA-a"))), [report, "lib@1.0.0: no version above 1.0.0 fixes GHSA-a".to_string()]);
+    }
+
+    #[test]
+    fn another_versions_are_notes_too() {
+        let world = World::with("lib@1.0.0 other@1.0.0 other/node_modules/lib@2.0.0").publishes("lib", "1.0.0 1.0.1 2.0.0 2.0.1").publishes("other", "1.0.0");
+        let fixes = fixes_of(&world.affected("lib@1.0.0", "GHSA-a").repository("lib", &[("GHSA-repo", ">= 2.0.0, < 2.0.1")]));
+        assert_eq!(moves(&fixes), texts(&["lib@1.0.0 > 1.0.1"]));
+        assert!(fixes[0].notes.len() == 1 && fixes[0].notes[0].starts_with("lib@2.0.0 is affected by GHSA-repo, only in"));
+    }
+
+    /// The versions that unreviewed advisories ruled out.
+    fn vetoed(fix: &SecurityFix) -> String {
+        fix.vetoes.vetoed.iter().map(|veto| format!("{} ({})", veto.version, veto.advisories.join(" "))).collect::<Vec<_>>().join(", ")
+    }
+
+    #[test]
+    fn records_what_unreviewed_advisories_ruled_out() {
+        let lib = |versions: &str, advisories: &[(&str, &str)]| fixes_of(&World::with("lib@1.0.0").publishes("lib", versions).affected("lib@1.0.0", "GHSA-a").repository("lib", advisories));
+        let steered = lib("1.0.0 1.0.1 1.0.2~", &[("GHSA-b", ">= 1.0.1, < 1.0.2")]);
+        assert_eq!((moves(&steered), vetoed(&steered[0])), (texts(&["lib@1.0.0 > 1.0.2"]), "1.0.1 (GHSA-b)".to_string()));
+        let above = lib("1.0.0 1.0.1~ 1.1.0", &[("GHSA-b", ">= 1.1.0")]);
+        assert_eq!((moves(&above), vetoed(&above[0])), (texts(&["lib@1.0.0 > 1.0.1"]), "1.1.0 (GHSA-b)".to_string()));
+        assert_eq!(moves(&lib("1.0.0 1.0.1 1.0.2", &[("GHSA-b", ">= 1.0.1")])), texts(&["lib@1.0.0: no version above 1.0.0 fixes GHSA-a; advisories no reviewed source corroborates ruled out 1.0.1 (GHSA-b), 1.0.2 (GHSA-b)"]));
+
+        let all = (0..31).map(|patch| format!("1.0.{}", patch)).collect::<Vec<_>>().join(" ");
+        for (range, version, first, left_out) in [(">= 1.0.1, < 1.0.25", "1.0.25", "1.0.15", 14), (">= 1.0.2", "1.0.1", "1.0.2", 19)] {
+            let fix = lib(&all, &[("GHSA-b", range)]).remove(0);
+            assert_eq!((fix.movement().unwrap().version.as_str(), fix.vetoes.vetoed[0].version.as_str()), (version, first));
+            assert_eq!((fix.vetoes.vetoed.len(), fix.vetoes.left_out), (10, left_out));
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_the_vetoes_of_its_own_targets() {
+        let world = World::with("lib@1.0.0").publishes("lib", "1.0.0 1.0.1 1.0.2 1.0.3").affected("lib@1.0.0", "GHSA-a GHSA-b GHSA-c");
+        let world = world.affected("lib@1.0.1", "GHSA-b GHSA-c").affected("lib@1.0.2", "GHSA-a GHSA-c").affected("lib@1.0.3", "GHSA-c").repository("lib", &[("GHSA-u", ">= 1.0.3")]);
+        assert_eq!(moves(&fixes_of(&world)), texts(&["lib@1.0.0: no single version above 1.0.0 fixes all of GHSA-a, GHSA-b, though each has a fix; advisories no reviewed source corroborates ruled out 1.0.3 (GHSA-u)"]));
+    }
+
+    #[test]
+    fn records_vetoes_away_from_malware_and_of_trusted_packages() {
+        let world = World::with("lib@1.0.5").publishes("lib", "1.0.1 1.0.3 1.0.5 1.0.6").affected("lib@1.0.5", "MAL-2026-1");
+        let fixes = fixes_of(&world.repository("lib", &[("GHSA-b", ">= 1.0.6"), ("GHSA-c", "< 1.0.2")]));
+        assert_eq!((moves(&fixes), vetoed(&fixes[0])), (texts(&["lib@1.0.5 > 1.0.3"]), "1.0.6 (GHSA-b), 1.0.1 (GHSA-c)".to_string()));
+
+        let world = World::with("@acme/lib@1.0.0").publishes("@acme/lib", "1.0.0 1.0.1~ 1.0.2~ 1.0.3").affected("@acme/lib@1.0.0", "GHSA-a");
+        let world = world.repository("@acme/lib", &[("GHSA-b", ">= 1.0.1, < 1.0.2")]).file(".github/supply-chain.json", r#"{"trustedPackages":{"npm":{"scopes":["@acme"]}}}"#);
+        let fixes = fixes_of(&world);
+        assert_eq!((moves(&fixes), vetoed(&fixes[0])), (texts(&["@acme/lib@1.0.0 > 1.0.2"]), "1.0.1 (GHSA-b)".to_string()));
+    }
+
+    // ---- Publishers ----
+
+    /// alice published 1.0.0; bob did 2.0.0, and then both fixes.
+    fn two_publishers(root: &str, more: &str) -> World {
+        let world = World::new(&lock(root, "lib@1.0.0 x@1.0.0 x/node_modules/lib@2.0.0", more)).publishes("x", "1.0.0");
+        world.publishes("lib", "1.0.0:2025-10-01 2.0.0:2025-11-01 1.0.1:2025-12-01 2.0.1:2025-12-01").publisher("alice", "lib@1.0.0").publisher("bob", "lib@2.0.0 lib@1.0.1 lib@2.0.1")
+    }
+
+    #[test]
+    fn a_publisher_is_judged_with_all_that_moves() {
+        let judged = |affected: &[(&'static str, &'static str)]| {
+            let fixes = fixes_of(&affected.iter().fold(two_publishers(r#"{"name":"app"}"#, ""), |world, (label, advisory)| world.affected(label, advisory)));
+            assert!(undecided(&fixes).is_empty());
+            let is_blocked = |from: &str| fixes.iter().find(|fix| fix.from.version == from).and_then(|fix| fix.movement()).map(|to| {
+                assert!(to.blockers.iter().all(|blocker| blocker.contains("its publisher bob hadn't published any version up to the one it replaces")));
+                !to.blockers.is_empty()
+            });
+            (is_blocked("1.0.0"), is_blocked("2.0.0"))
+        };
+        assert_eq!(judged(&[("lib@1.0.0", "GHSA-a"), ("lib@2.0.0", "GHSA-a")]), (Some(false), Some(false)));
+        assert_eq!(judged(&[("lib@1.0.0", "GHSA-a")]), (Some(true), None));
+        // Malware leaves on its own, and one without a move lends nothing.
+        assert_eq!(judged(&[("lib@1.0.0", "MAL-2026-1"), ("lib@2.0.0", "GHSA-a")]), (Some(true), Some(false)));
+        assert_eq!(judged(&[("lib@1.0.0", "GHSA-a"), ("lib@2.0.0", "GHSA-b"), ("lib@2.0.1", "GHSA-b")]), (Some(true), None));
+    }
+
+    fn peer_moves(fixes: &[SecurityFix]) -> Vec<PeerMove> {
+        fixes.iter().filter_map(|fix| fix.movement().map(|to| PeerMove { name: fix.from.name().to_string(), from: fix.from.version.clone(), to: to.version.clone(), locations: fix.locations.clone() })).collect()
+    }
+
+    #[test]
+    fn companions_dont_judge_it_again_alone() {
+        let peers = r#""peerDependencies":{"host":"^1.0.0"}"#;
+        let world = ["lib@1.0.0", "lib@2.0.0", "lib@1.0.1", "lib@2.0.1"].iter().fold(two_publishers(r#"{"devDependencies":{"lib":"^1.0.0","host":"^1.0.0"}}"#, ""), |world, label| world.manifest(label, peers));
+        let world = World::new(&lock(r#"{"devDependencies":{"lib":"^1.0.0","host":"^1.0.0"}}"#, "host@1.0.0 lib@1.0.0 x@1.0.0 x/node_modules/lib@2.0.0", "")).over(world).publishes("host", "1.0.0");
+        world.affected("lib@1.0.0", "GHSA-a").affected("lib@2.0.0", "GHSA-a").plan(|planning: &Planning| {
+            let found = done(candidates(planning));
+            let resolved = done(found.peers.resolve(&peer_moves(&found.fixes), planning));
+            assert_eq!((resolved.blocked.len(), resolved.sets), (0, vec![texts(&["host", "lib"])]));
+        });
+    }
+
+    #[test]
+    fn companions_move_on_the_same_snapshot() {
+        let root = r#"{"devDependencies":{"vitest":"^4.1.7","@vitest/ui":"^4.1.7"}}"#;
+        let ui = r#""node_modules/@vitest/ui":{"version":"4.1.7","resolved":"https://registry.npmjs.org/@vitest/ui/-/ui-4.1.7.tgz","integrity":"sha512-AAAA","peerDependencies":{"vitest":"4.1.7"}}"#;
+        let world = World::new(&lock(root, "vitest@4.1.7", ui)).publishes("vitest", "4.1.7 4.1.11 4.1.12").publishes("@vitest/ui", "4.1.7 4.1.11 4.1.12").affected("vitest@4.1.7", "GHSA-a");
+        let world = ["4.1.7", "4.1.11", "4.1.12"].iter().fold(world, |world, version| world.manifest(&format!("@vitest/ui@{}", version), &format!(r#""peerDependencies":{{"vitest":"{}"}}"#, version)));
+        world.plan(|planning: &Planning| {
+            let found = done(candidates(planning));
+            assert_eq!(moves(&found.fixes), texts(&["vitest@4.1.7 > 4.1.11"]));
+            for peers in [&found.peers, &done(found.peers_with(&[PackageVersion::new(Ecosystem::Npm, "vitest", "4.1.12")], planning))] {
+                let additions = done(peers.resolve(&peer_moves(&found.fixes), planning)).additions;
+                assert_eq!((additions.len(), additions[0].movement.name.as_str(), additions[0].movement.to.as_str()), (1, "@vitest/ui", "4.1.11"));
+            }
+        });
+    }
+
+    #[test]
+    fn what_cant_be_judged_holds_its_unit() {
+        let world = || World::with("lib@1.0.0 other@1.0.0 x@1.0.0 x/node_modules/lib@2.0.0").publishes("x", "1.0.0").publishes("lib", "1.0.0 1.0.1 2.0.0 2.0.1").publishes("other", "1.0.0 1.0.1").affected("other@1.0.0", "GHSA-o");
+        let why = |label: &str, version: &str| format!("{}: {}'s publisher identity can't be decided: registry has malformed attestations for lib@{}", label, label, version);
+        for broken in ["1.0.1", "2.0.1"] {
+            let fixes = fixes_of(&world().affected("lib@1.0.0", "GHSA-a").affected("lib@2.0.0", "GHSA-a").manifest(&format!("lib@{}", broken), MALFORMED));
+            assert_eq!(moves(&fixes), [why("lib@1.0.0", broken), why("lib@2.0.0", broken), "other@1.0.0 > 1.0.1".to_string()]);
+            assert_eq!(undecided(&fixes), texts(&["lib@1.0.0", "lib@2.0.0"]));
+        }
+        let malware = fixes_of(&world().affected("lib@1.0.0", "MAL-2026-1").affected("lib@2.0.0", "GHSA-a").manifest("lib@1.0.1", MALFORMED));
+        assert_eq!(moves(&malware), [why("lib@1.0.0", "1.0.1"), "lib@2.0.0 > 2.0.1".to_string(), "other@1.0.0 > 1.0.1".to_string()]);
+        // What it replaces can be what the registry doesn't serve.
+        let world = world().affected("lib@1.0.0", "GHSA-a").affected("lib@2.0.0", "MAL-2026-1").attested("lib@1.0.0", &integrity("old"), false).attested("lib@1.0.1", &integrity("new"), true);
+        let unserved = "lib@1.0.0: lib@1.0.0's publisher identity can't be decided: attestation lookup https://registry.npmjs.org/-/npm/v1/attestations/lib@1.0.0 failed with HTTP 503";
+        assert_eq!(moves(&fixes_of(&world)), texts(&[unserved, "lib@2.0.0 > 2.0.1", "other@1.0.0 > 1.0.1"]));
+    }
+
+    // ---- Bundled copies ----
+
+    /// `carrier@1.0.0` bundles `brace@5.0.9`, and 1.1.0 does 5.0.12.
+    fn carrier(labels: &str) -> World {
+        let world = World::new(&carrier_lock(labels, "")).publishes("carrier", "1.0.0 1.1.0").publishes("brace", "5.0.9 5.0.12");
+        world.packs("carrier", "1.0.0", "brace@5.0.9").packs("carrier", "1.1.0", "brace@5.0.12")
+    }
+
+    #[test]
+    fn a_carrier_moves_for_what_it_bundles() {
+        let fixes = fixes_of(&carrier("brace@5.0.9").affected("brace@5.0.9", "GHSA-brace"));
+        assert_eq!(moves(&fixes), texts(&["brace@5.0.9 > 5.0.12", "carrier@1.0.0 > 1.1.0"]));
+        let bundled = CarriedPackage {
+            name: "brace".to_string(),
+            from: texts(&["5.0.9"]),
+            locations: texts(&["node_modules/carrier/node_modules/brace"]),
+            advisories: texts(&["GHSA-brace"]),
+            to: texts(&["5.0.12"]),
+        };
+        assert_eq!((&fixes[1].locations, fixes[1].targets.len(), &fixes[1].carries), (&texts(&["node_modules/carrier"]), 0, &Some(vec![bundled])));
+        assert!(fixes[0].carries.is_none());
+
+        let own = fixes_of(&carrier("").affected("brace@5.0.9", "GHSA-brace").affected("carrier@1.0.0", "GHSA-forever").affected("carrier@1.1.0", "GHSA-forever"));
+        assert_eq!((moves(&own), &own[0].targets, &own[0].unfixable), (texts(&["carrier@1.0.0 > 1.1.0"]), &texts(&["GHSA-forever"]), &texts(&["GHSA-forever"])));
+
+        let refused = fixes_of(&carrier("").affected("brace@5.0.9", "GHSA-brace").affected("brace@5.0.12", "GHSA-brace"));
+        assert_eq!(moves(&refused), texts(&["carrier@1.0.0: no carrier version above 1.0.0 ships a bundle without brace GHSA-brace"]));
+        assert!(undecided(&refused).is_empty());
+    }
+
+    #[test]
+    fn a_bundled_unreviewed_advisory_calls_for_nothing() {
+        let unreviewed = || carrier("").repository("brace", &[("GHSA-brace-repo", "< 5.0.12")]);
+        let own = fixes_of(&unreviewed().affected("carrier@1.0.0", "GHSA-own"));
+        assert_eq!((moves(&own)[1].as_str(), &own[0].targets, &own[0].carries), ("carrier@1.0.0 > 1.1.0", &texts(&["GHSA-own"]), &Some(Vec::new())));
+        assert!(moves(&own)[0].starts_with("brace@5.0.9: brace@5.0.9 is affected by GHSA-brace-repo, only in"));
+        let stuck = fixes_of(&unreviewed().affected("carrier@1.0.0", "GHSA-own").affected("carrier@1.1.0", "GHSA-own"));
+        assert_eq!((stuck[0].problem(), &stuck[0].unfixable), (Some("no version of carrier fixes GHSA-own"), &texts(&["GHSA-own"])));
+        let noted = fixes_of(&unreviewed().affected("brace@5.0.9", "GHSA-brace"));
+        assert_eq!(moves(&noted), texts(&["carrier@1.0.0 > 1.1.0"]));
+        assert!(noted[0].notes[0].starts_with("brace@5.0.9 is affected by GHSA-brace-repo, only in"));
+    }
+
+    #[test]
+    fn notes_come_from_a_carriers_archive_too() {
+        let id = "GHSA-surprise-reconciled";
+        let world = carrier("").packs("carrier", "1.1.0", "brace@5.0.12 surprise@1.0.0").publishes("surprise", "1.0.0").repository("surprise", &[(id, "<2.0.0")]).affected("brace@5.0.9", "GHSA-brace");
+        let reviewed = format!(r#"{{"id":"{}","affected":[{{"package":{{"ecosystem":"npm","name":"surprise"}},"versions":["0.9.0"]}}]}}"#, id);
+        let found = world.reply(&format!("https://api.osv.dev/v1/vulns/{}", id), Reply::json(&reviewed)).plan(|planning: &Planning| done(candidates(planning)));
+        assert_eq!(moves(&found.fixes), texts(&["carrier@1.0.0 > 1.1.0"]));
+        assert_eq!(found.notes, [format!("{} (acme/surprise) for surprise@1.0.0: its reviewed ranges clear this version; the reviewed ranges apply", id)]);
+    }
+
+    #[test]
+    fn a_carriers_companions_move_with_it() {
+        let needs = |range: &str| format!(r#""peerDependencies":{{"host":"{}"}}"#, range);
+        let world = World::new(&carrier_lock("host@1.0.0", &format!(",{}", needs("^1.0.0")))).over(carrier("")).publishes("host", "1.0.0 1.5.0");
+        world.manifest("carrier@1.0.0", &needs("^1.0.0")).manifest("carrier@1.1.0", &needs("^1.5.0")).affected("brace@5.0.9", "GHSA-brace").plan(|planning: &Planning| {
+            let found = done(candidates(planning));
+            let additions = done(found.peers.resolve(&peer_moves(&found.fixes), planning)).additions;
+            assert_eq!((additions[0].movement.name.as_str(), additions[0].movement.to.as_str()), ("host", "1.5.0"));
+        });
+    }
+
+    #[test]
+    fn a_carrier_that_cant_be_read_holds_only_itself() {
+        let world = || carrier("brace@5.0.9").affected("brace@5.0.9", "GHSA-brace");
+        let archive = |version: &str| format!("https://registry.npmjs.org/carrier/-/carrier-{}.tgz", version);
+        for (url, status, problem) in [
+            (archive("1.0.0"), 404, "carrier@1.0.0's bundle can't be read: carrier@1.0.0: GET https://registry.npmjs.org/carrier/-/carrier-1.0.0.tgz answered HTTP 404"),
+            (archive("1.1.0"), 404, "carrier@1.1.0's bundle can't be read: carrier@1.1.0: GET https://registry.npmjs.org/carrier/-/carrier-1.1.0.tgz answered HTTP 404"),
+            ("https://registry.npmjs.org/carrier".to_string(), 503, "carrier@1.0.0's carrier move can't be decided: registry lookup of carrier failed with HTTP 503"),
+        ] {
+            let fixes = fixes_of(&world().reply(&url, Reply::status(status)));
+            assert_eq!(moves(&fixes), ["brace@5.0.9 > 5.0.12".to_string(), format!("carrier@1.0.0: {}", problem)]);
+            assert_eq!(undecided(&fixes), texts(&["carrier@1.0.0"]));
+        }
+    }
+
+    #[test]
+    fn a_carriers_publisher_is_judged_with_its_unit() {
+        let world = |times: &str| World::new(&carrier_lock("other@1.0.0 x@1.0.0 x/node_modules/carrier@1.2.0", "")).over(carrier("")).publishes("carrier", times)
+            .publishes("x", "1.0.0").publishes("other", "1.0.0 1.0.1").packs("carrier", "1.0.0", "brace@5.0.9").packs("carrier", "1.1.0", "brace@5.0.12").affected("brace@5.0.9", "GHSA-brace");
+        let published = || world("1.0.0:2025-10-01 1.2.0:2025-11-01 1.1.0:2025-12-01 1.2.1:2025-12-01").publisher("alice", "carrier@1.0.0").publisher("bob", "carrier@1.2.0 carrier@1.1.0 carrier@1.2.1");
+        let blockers = |world: World| fixes_of(&world).iter().find(|fix| fix.from.label() == "carrier@1.0.0").unwrap().movement().unwrap().blockers.clone();
+        assert!(blockers(published().affected("carrier@1.2.0", "GHSA-c")).is_empty());
+        assert!(blockers(published())[0].contains("its publisher bob hadn't published"));
+
+        let archived = |version: &str, bundles: &str| crate::archives::release_of("carrier", version, bundles).1;
+        let unserved = world("1.0.0 1.1.0 1.2.0 1.2.1").attested("carrier@1.0.0", &archived("1.0.0", "brace@5.0.9"), false).attested("carrier@1.1.0", &archived("1.1.0", "brace@5.0.12"), true)
+            .attested("carrier@1.2.1", &integrity("fixed"), true).affected("carrier@1.2.0", "GHSA-c").affected("other@1.0.0", "GHSA-o");
+        let fixes = fixes_of(&unserved);
+        let why = "attestation lookup https://registry.npmjs.org/-/npm/v1/attestations/carrier@1.0.0 failed with HTTP 503";
+        assert_eq!(moves(&fixes), [
+            format!("carrier@1.0.0: carrier@1.0.0's carrier move can't be decided: {}", why),
+            format!("carrier@1.2.0: carrier@1.2.0's publisher identity can't be decided: {}", why),
+            "other@1.0.0 > 1.0.1".to_string(),
+        ]);
+        // People still see what it would have carried.
+        let held = fixes.iter().find(|fix| fix.from.label() == "carrier@1.0.0").unwrap();
+        assert_eq!(held.carries.as_ref().unwrap()[0].to, texts(&["5.0.12"]));
+    }
+
+    #[test]
+    fn writes_them_for_the_tools() {
+        let world = World::with("lib@1.0.0").publishes("lib", "1.0.0 1.0.1").affected("lib@1.0.0", "GHSA-a!HIGH");
+        let json = world.plan(|planning: &Planning| done(candidates(planning)).fixes[0].to_json().compact());
+        assert_eq!(json, r#"{"ecosystem":"npm","name":"lib","from":"1.0.0","locations":["node_modules/lib"],"targets":["GHSA-a"],"malicious":false,"severity":"HIGH","unfixable":[],"to":{"version":"1.0.1","line":"1","aged":true,"major":false,"blockers":[]}}"#);
     }
 }

@@ -94,6 +94,15 @@ impl FakeMachine {
     }
 }
 
+/// `GHSA-a`, with an alias in `GHSA-a=CVE-1` or a severity in `GHSA-a!HIGH`.
+fn record(advisory: &str) -> String {
+    let (named, alias) = advisory.split_once('=').unwrap_or((advisory, ""));
+    let (id, severity) = named.split_once('!').unwrap_or((named, ""));
+    let aliases = if alias.is_empty() { String::new() } else { format!(r#","aliases":["{}"]"#, alias) };
+    let severity = if severity.is_empty() { String::new() } else { format!(r#","database_specific":{{"severity":"{}"}}"#, severity) };
+    format!(r#"{{"id":"{}","summary":"{} summary"{}{}}}"#, id, id, aliases, severity)
+}
+
 fn scanned(command: &Command, affecting: &[(&'static str, &'static str)]) -> String {
     if command.arguments[0] == "--version" {
         return "osv-scanner version: 2.6.0".to_string();
@@ -104,7 +113,7 @@ fn scanned(command: &Command, affecting: &[(&'static str, &'static str)]) -> Str
     let entries: Vec<String> = packages.iter().map(|entry| {
         let package = entry.get("package").unwrap();
         let label = format!("{}@{}", dug_text(package, &["name"]).unwrap(), dug_text(package, &["version"]).unwrap());
-        let records: Vec<String> = affecting.iter().filter(|(own, _)| *own == label).map(|(_, id)| format!(r#"{{"id":"{}","summary":"{} summary"}}"#, id, id)).collect();
+        let records: Vec<String> = affecting.iter().filter(|(own, _)| *own == label).map(|(_, advisory)| record(advisory)).collect();
         format!(r#"{{"package":{},"vulnerabilities":[{}]}}"#, package.compact(), records.join(","))
     }).collect();
     format!(r#"{{"results":[{{"packages":[{}]}}]}}"#, entries.join(","))
