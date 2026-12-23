@@ -1,8 +1,9 @@
 //! Git reads use fixed metadata and real objects, without ambient configuration or hooks to run.
 
 use data::failure::{fail, Outcome};
-use platform::machine::Machine;
-use platform::process::{Command, Environment, Finished};
+
+use crate::machine::Machine;
+use crate::process::{Command, Environment, Finished};
 
 const SETTINGS: [&str; 5] = ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
 
@@ -17,9 +18,7 @@ pub struct Repository<'m> {
 impl<'m> Repository<'m> {
     /// The checkout at `root`, whose metadata is looked up now, once, before anything is read.
     pub fn find(machine: &'m dyn Machine, root: &str) -> Outcome<Repository<'m>> {
-        let mut arguments = SETTINGS.to_vec();
-        arguments.extend(["rev-parse", "--absolute-git-dir"]);
-        let found = machine.run(&git(machine, root, &arguments))?;
+        let found = machine.run(&command(machine, root, &["rev-parse", "--absolute-git-dir"]))?;
         let output = found.output_text();
         let directory = output.trim();
         if found.code != 0 || !directory.starts_with('/') {
@@ -37,18 +36,24 @@ impl<'m> Repository<'m> {
     }
 
     pub fn run(&self, arguments: &[&str]) -> Outcome<Finished> {
+        self.machine.run(&self.command(arguments))
+    }
+
+    /// What `run` runs, for a caller to give it more.
+    pub fn command(&self, arguments: &[&str]) -> Command {
         let directory = format!("--git-dir={}", self.directory);
         let root = format!("--work-tree={}", self.root);
-        let mut all = SETTINGS.to_vec();
-        all.push(&directory);
-        all.push(&root);
+        let mut all = vec![directory.as_str(), root.as_str()];
         all.extend(arguments);
-        self.machine.run(&git(self.machine, &self.root, &all))
+        command(self.machine, &self.root, &all)
     }
 }
 
-fn git(machine: &dyn Machine, root: &str, arguments: &[&str]) -> Command {
-    Command::new("git", arguments).within(root).with_environment(environment(machine.environment()))
+/// Git within `folder`, for what has no repository yet.
+pub fn command(machine: &dyn Machine, folder: &str, arguments: &[&str]) -> Command {
+    let mut all = SETTINGS.to_vec();
+    all.extend(arguments);
+    Command::new("git", &all).within(folder).with_environment(environment(machine.environment()))
 }
 
 fn environment(own: &Environment) -> Environment {

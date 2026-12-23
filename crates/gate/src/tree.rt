@@ -4,9 +4,8 @@
 use data::failure::{fail, Outcome};
 use data::order::by_code_units;
 use platform::files::{self, Entry, Kind};
+use platform::git::Repository;
 use platform::paths;
-
-use crate::git::Repository;
 
 pub const WORKING_TREE: &str = "worktree";
 

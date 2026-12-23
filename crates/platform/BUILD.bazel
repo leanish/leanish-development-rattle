@@ -21,6 +21,7 @@ tested_library(
     foreign = True,
     test_modules = [
         "files-tests",
+        "git-tests",
         "http-tests",
         "paths-tests",
         "process-tests",

@@ -1,0 +1,758 @@
+//! The repository's working copy. The agent edits its files, and only the tool runs git: it prepares the branch, commits
+//! and pushes, never by force.
+//!
+//! Git's metadata is apart from the files, in `<root>/.git-dirs/`. Every call names both folders and reads no settings
+//! from outside the repository, and no hooks. So nothing that the agent writes, as another `.git` or a filter in
+//! `.gitattributes`, makes this git run its code.
+
+use codec::base64;
+use data::failure::{fail, Failure, Outcome};
+use pattern::{pattern, trim, Parts};
+use platform::files::{self, TemporaryFolder};
+use platform::git::{self, Repository};
+use platform::machine::Machine;
+use platform::paths;
+use platform::process::{Command, Finished};
+
+const METADATA: &str = ".git-dirs";
+const TRACKED: &str = "refs/remotes/origin/";
+/// Where the commit that verification read last is kept, within the metadata, which the agent can't write.
+const CANDIDATE: &str = "refs/leanish/candidate";
+const USUAL_MARKER_SIZE: usize = 7;
+const MASK: &str = "<redacted>";
+/// How much of git's own explanation a failure quotes: its end, which is where the reason is.
+const QUOTED: usize = 2000;
+
+pattern!(BRANCH, r"^[A-Za-z0-9._][A-Za-z0-9._/-]*$", "");
+pattern!(COMMIT, r"^[0-9a-f]{40}$", "");
+// The header's whole value, whatever its scheme.
+pattern!(AUTHORIZATION, r"(authorization:[ \t]*)[^\r\n]*", "i");
+// To the last `@` before the path, since a password may have one that isn't encoded.
+pattern!(USER_IN_URL, r"(https?:\/\/)[^\s\/?#]*@", "i");
+
+/// A clone of a repository, at the head that its branch had when it was synced.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct WorkingCopy {
+    pub url: String,
+    pub path: String,
+    /// The branch that pull requests go into.
+    pub branch: String,
+    pub head: String,
+    pub metadata: String,
+}
+
+impl WorkingCopy {
+    pub fn repository<'m>(&self, machine: &'m dyn Machine) -> Outcome<Repository<'m>> {
+        Repository::at(machine, &self.path, &self.metadata)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct CommitIdentity {
+    pub name: String,
+    pub email: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Start {
+    /// A new branch, from the default one's head.
+    New,
+    /// The branch as it is on GitHub, with the default one merged in. Conflicts stay in the files, to be solved there.
+    Merging,
+}
+
+/// A branch checked out for the agent, with the heads it was made from.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Prepared {
+    pub branch: String,
+    /// The default branch's head.
+    pub base: String,
+    /// The branch's own head on GitHub. A new one has none.
+    pub remote_head: Option<String>,
+    /// What was checked out.
+    pub head: String,
+    /// The files whose conflicts have to be solved.
+    pub conflicted: Vec<String>,
+}
+
+/// What verification read, ready to be committed on top of its parent.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Verified {
+    pub prepared: Prepared,
+    pub tree: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum Deletion {
+    Deleted,
+    /// It had another head, or none, and was left as it was.
+    Moved(Option<String>),
+}
+
+pub trait Workspace {
+    /// Leaves out all that an earlier run left behind.
+    fn sync(&self, repo: &str, url: &str, branch: &str) -> Outcome<WorkingCopy>;
+    fn prepare(&self, copy: &WorkingCopy, branch: &str, start: Start) -> Outcome<Prepared>;
+    /// Detaches at `base` with nothing changed, for a plan to be made again from there. Branches stay as they are.
+    /// Returns what had been changed.
+    fn revert_to_base(&self, copy: &WorkingCopy, base: &str) -> Outcome<Vec<String>>;
+    /// The files as they are now, in a commit that no branch has. Verification reads that commit, and nothing else is
+    /// published, whatever writes to the files later.
+    fn snapshot(&self, copy: &WorkingCopy) -> Outcome<String>;
+    /// The last snapshot, back on the pull request's branch when the plan was made again from the base. Nothing without one.
+    fn verified(&self, copy: &WorkingCopy, prepared: &Prepared) -> Outcome<Option<Verified>>;
+    /// Commits what was verified. Nothing when the branch would get nothing new. It fails when the files changed since, or
+    /// the branch moved.
+    fn commit(&self, copy: &WorkingCopy, verified: &Verified, message: &str) -> Outcome<Option<String>>;
+    fn push(&self, copy: &WorkingCopy, branch: &str, head: &str) -> Outcome<()>;
+    /// Deletes the branch on GitHub while it's at `head`.
+    fn delete_branch(&self, copy: &WorkingCopy, branch: &str, head: &str) -> Outcome<Deletion>;
+}
+
+/// With the git that's installed.
+#[derive(Clone, Drop)]
+pub struct GitWorkspace<'a> {
+    pub machine: &'a dyn Machine,
+    /// Where the working copies are.
+    pub root: String,
+    /// Sent to GitHub alone.
+    pub token: String,
+    pub identity: CommitIdentity,
+}
+
+/// A working copy's git, which explains its failures without showing the token.
+#[derive(Drop)]
+struct Git<'w> {
+    workspace: &'w GitWorkspace<'w>,
+    repository: Repository<'w>,
+    url: String,
+}
+
+impl<'a> GitWorkspace<'a> {
+    fn git<'w>(&'w self, copy: &WorkingCopy) -> Outcome<Git<'w>> {
+        Ok(Git { workspace: self, repository: copy.repository(self.machine)?, url: copy.url.clone() })
+    }
+
+    /// The token goes with one call and is never written to the repository's settings, where the agent could read it. The
+    /// setting names the host, so that a redirection elsewhere doesn't get it.
+    fn credentials(&self, url: &str) -> Vec<String> {
+        if !url.starts_with("https://github.com/") {
+            return Vec::new();
+        }
+        vec!["-c".to_string(), format!("http.https://github.com/.extraheader=Authorization: Basic {}", self.basic())]
+    }
+
+    fn basic(&self) -> String {
+        base64::encode(format!("x-access-token:{}", self.token).as_bytes())
+    }
+
+    fn masked(&self, text: &str) -> String {
+        let mut masked = text.replace(&self.basic(), MASK);
+        if !self.token.is_empty() {
+            masked = masked.replace(&self.token, MASK);
+        }
+        let masked = AUTHORIZATION.replace_all(&masked, |found| format!("{}{}", found.group_or_empty(1), MASK));
+        USER_IN_URL.replace_all(&masked, |found| format!("{}{}@", found.group_or_empty(1), MASK))
+    }
+
+    fn failure(&self, arguments: &[&str], finished: &Finished) -> Failure {
+        let errors = self.masked(&finished.errors_text());
+        let errors = trim(&errors);
+        let from = errors.char_indices().rev().nth(QUOTED.saturating_sub(1)).map(|(at, _)| at).unwrap_or(0);
+        let quoted = match (errors, from) {
+            ("", _) => String::new(),
+            (_, 0) => format!("; stderr: {}", errors),
+            _ => format!("; stderr: …{}", errors.rest(from)),
+        };
+        Failure::new(format!("git {} exited with code {}{}", self.masked(&arguments.join(" ")), finished.code, quoted))
+    }
+
+    #[unconfined]
+    fn clone(&self, copy: &WorkingCopy) -> Outcome<()> {
+        // One half may be missing.
+        files::remove(&copy.path)?;
+        files::remove(&copy.metadata)?;
+        let credentials = self.credentials(&copy.url);
+        let separate = format!("--separate-git-dir={}", copy.metadata);
+        let mut arguments: Vec<&str> = credentials.iter().map(|argument| argument.as_str()).collect();
+        arguments.extend(["clone", "--quiet", &separate, "--branch", &copy.branch, "--", &copy.url, &copy.path]);
+        let finished = self.machine.run(&git::command(self.machine, &self.root, &arguments))?;
+        if finished.code != 0 {
+            return Err(self.failure(&arguments, &finished));
+        }
+        Ok(())
+    }
+}
+
+impl Git<'_> {
+    fn code(&self, arguments: &[&str]) -> Outcome<i32> {
+        Ok(self.repository.run(arguments)?.code)
+    }
+
+    fn run(&self, arguments: &[&str]) -> Outcome<String> {
+        self.finish(arguments, self.repository.command(arguments))
+    }
+
+    fn finish(&self, arguments: &[&str], command: Command) -> Outcome<String> {
+        let finished = self.workspace.machine.run(&command)?;
+        if finished.code != 0 {
+            return Err(self.workspace.failure(arguments, &finished));
+        }
+        Ok(finished.output_text())
+    }
+
+    /// The same, for what asks GitHub.
+    fn run_remote(&self, arguments: &[&str]) -> Outcome<String> {
+        let credentials = self.workspace.credentials(&self.url);
+        let mut all: Vec<&str> = credentials.iter().map(|argument| argument.as_str()).collect();
+        all.extend(arguments);
+        self.run(&all)
+    }
+
+    fn commit_of(&self, name: &str) -> Outcome<String> {
+        let name = format!("{}^{{commit}}", name);
+        Ok(trim(&self.run(&["rev-parse", "--verify", "--quiet", &name])?).to_string())
+    }
+
+    /// Nothing when it's detached.
+    fn current_branch(&self) -> Outcome<Option<String>> {
+        let found = self.repository.run(&["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+        Ok(if found.code == 0 { Some(trim(&found.output_text()).to_string()) } else { None })
+    }
+
+    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Outcome<bool> {
+        Ok(self.code(&["merge-base", "--is-ancestor", ancestor, descendant])? == 0)
+    }
+
+    fn fetch(&self, branch: &str) -> Outcome<String> {
+        self.drop_conflicting(branch)?;
+        let tracked = format!("{}{}", TRACKED, branch);
+        self.run_remote(&["fetch", "--quiet", "origin", &format!("+refs/heads/{}:{}", branch, tracked)])?;
+        self.commit_of(&tracked)
+    }
+
+    /// Git can't keep both `origin/bump-it` and `origin/bump-it/x`, and GitHub doesn't take both either. So the one that's
+    /// here is left from a branch that was deleted, and it goes while it's still what was read.
+    fn drop_conflicting(&self, branch: &str) -> Outcome<()> {
+        let wanted = format!("{}{}", TRACKED, branch);
+        for line in self.run(&["for-each-ref", "--format=%(objectname) %(refname)", TRACKED])?.lines() {
+            if let Some((object, name)) = line.split_once(' ') {
+                if is_folder_of(name, &wanted) || is_folder_of(&wanted, name) {
+                    self.run(&["update-ref", "--no-deref", "-d", name, object])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The files become exactly those of `commit`: whatever isn't in it goes, ignored or not.
+    fn check_out(&self, branch: &str, commit: &str) -> Outcome<()> {
+        self.run(&["checkout", "--quiet", "--force", "-B", branch, commit])?;
+        self.run(&["clean", "-ffdxq"])?;
+        Ok(())
+    }
+
+    fn conflicted(&self) -> Outcome<Vec<String>> {
+        Ok(listed(&self.run(&["diff", "--name-only", "--diff-filter=U", "-z"])?))
+    }
+
+    fn remote_head(&self, branch: &str) -> Outcome<Option<String>> {
+        let name = format!("refs/heads/{}", branch);
+        let found = self.run_remote(&["ls-remote", "--heads", "origin", &name])?;
+        Ok(found.lines().filter_map(|line| line.split_once('\t')).find(|(_, found)| *found == name).map(|(head, _)| head.to_string()))
+    }
+
+    /// Reads what's staged, which is what the commit gets, and not the files, which something still running could change for
+    /// this check alone.
+    fn check_solved(&self, conflicted: &[String]) -> Outcome<()> {
+        let mut unsolved: Vec<&str> = Vec::new();
+        for path in conflicted {
+            // `:0:` says which entry. With `:<path>` alone, a path such as `0:package.json` would be read as another one.
+            // Without an entry it was solved by removing it.
+            let staged = self.repository.run(&["show", &format!(":0:{}", path)])?;
+            if staged.code == 0 && has_markers(&staged.output_text(), self.marker_size(path)?) {
+                unsolved.push(path);
+            }
+        }
+        if !unsolved.is_empty() {
+            return fail(format!("{} still has conflict markers", unsolved.join(", ")));
+        }
+        Ok(())
+    }
+
+    /// The size that the staged `.gitattributes` give, which git used for the path's markers.
+    fn marker_size(&self, path: &str) -> Outcome<usize> {
+        let found = self.run(&["check-attr", "--cached", "-z", "conflict-marker-size", "--", path])?;
+        // The path, the attribute and its value, each ended by a NUL.
+        let value = found.split('\0').nth(2).unwrap_or("").to_string();
+        let digits: String = value.chars().take_while(|c| c.is_ascii_digit()).collect();
+        Ok(digits.parse().ok().filter(|size: &usize| *size > 0).unwrap_or(USUAL_MARKER_SIZE))
+    }
+
+    fn check_staged(&self, conflicted: &[String], tree: &str) -> Outcome<()> {
+        self.check_solved(conflicted)?;
+        // The commit is made from this same index, so nothing can change in between.
+        let staged = self.run(&["write-tree"])?;
+        if trim(&staged) != tree {
+            return fail(format!("the working tree changed after verification (staged {}, verified {}); nothing was published", trim(&staged), tree));
+        }
+        Ok(())
+    }
+
+    fn changed_since(&self, commit: &str) -> Outcome<Vec<String>> {
+        changed_since(&self.repository, commit)
+    }
+
+    /// Puts what was verified back on the pull request's branch, without touching a file, when it was made again from the
+    /// base. A base that the branch doesn't have yet becomes the commit's second parent.
+    #[unconfined]
+    fn reattach(&self, copy: &WorkingCopy, prepared: &Prepared) -> Outcome<Prepared> {
+        if self.current_branch()?.is_some() {
+            return Ok(prepared.clone());
+        }
+        if self.commit_of("HEAD")? != prepared.base {
+            return fail("publication workspace is no longer at the prepared base".to_string());
+        }
+        let branch = format!("refs/heads/{}", prepared.branch);
+        let parent = prepared.remote_head.as_ref().unwrap_or(&prepared.base);
+        // It fails when the branch isn't where it was prepared, though the agent worked away from it.
+        self.run(&["update-ref", &branch, parent, &prepared.head])?;
+        self.run(&["symbolic-ref", "HEAD", &branch])?;
+        if prepared.remote_head.is_some() {
+            let arguments = ["merge-base", "--is-ancestor", prepared.base.as_str(), parent.as_str()];
+            let found = self.repository.run(&arguments)?;
+            match found.code {
+                0 => {}
+                1 => files::write(&paths::join(&[&copy.metadata, "MERGE_HEAD"]), format!("{}\n", prepared.base).as_bytes())?,
+                _ => return Err(self.workspace.failure(&arguments, &found)),
+            }
+        }
+        Ok(Prepared { head: parent.clone(), ..prepared.clone() })
+    }
+}
+
+impl Workspace for GitWorkspace<'_> {
+    #[unconfined]
+    fn sync(&self, repo: &str, url: &str, branch: &str) -> Outcome<WorkingCopy> {
+        check_branch(branch)?;
+        let folder = repo.replace('/', "__");
+        let mut copy = WorkingCopy {
+            url: url.to_string(),
+            path: paths::join(&[&self.root, &folder]),
+            branch: branch.to_string(),
+            head: String::new(),
+            metadata: paths::join(&[&self.root, METADATA, &folder]),
+        };
+        files::make_folders(&paths::join(&[&self.root, METADATA]))?;
+        let git = self.git(&copy)?;
+        if files::entry(&copy.metadata)?.is_none() || files::entry(&copy.path)?.is_none() {
+            self.clone(&copy)?;
+            copy.head = git.commit_of("HEAD")?;
+        } else {
+            copy.head = git.fetch(branch)?;
+            git.check_out(branch, &copy.head)?;
+        }
+        Ok(copy)
+    }
+
+    fn prepare(&self, copy: &WorkingCopy, branch: &str, start: Start) -> Outcome<Prepared> {
+        check_branch(branch)?;
+        let git = self.git(copy)?;
+        let base = git.fetch(&copy.branch)?;
+        let mut prepared = Prepared { branch: branch.to_string(), base: base.clone(), remote_head: None, head: base.clone(), conflicted: Vec::new() };
+        if start == Start::New {
+            git.check_out(branch, &base)?;
+            return Ok(prepared);
+        }
+        let remote_head = git.fetch(branch)?;
+        git.check_out(branch, &remote_head)?;
+        prepared.remote_head = Some(remote_head.clone());
+        if !git.is_ancestor(&base, &remote_head)? {
+            let (name, email) = self.identity.settings();
+            let tracked = format!("{}{}", TRACKED, copy.branch);
+            if git.code(&["-c", &name, "-c", &email, "merge", "--no-edit", "--no-verify", &tracked])? != 0 {
+                prepared.conflicted = git.conflicted()?;
+                if prepared.conflicted.is_empty() {
+                    let _ = git.code(&["merge", "--abort"])?;
+                    git.check_out(branch, &remote_head)?;
+                    return fail(format!("merging origin/{} into {} failed without conflicts", copy.branch, branch));
+                }
+            }
+        }
+        // While a merge has conflicts this is still the branch's own head.
+        prepared.head = git.commit_of("HEAD")?;
+        Ok(prepared)
+    }
+
+    fn revert_to_base(&self, copy: &WorkingCopy, base: &str) -> Outcome<Vec<String>> {
+        if !COMMIT.test(base) {
+            return fail(format!("reverting needs a full commit sha; got '{}'", base));
+        }
+        let git = self.git(copy)?;
+        let changed = git.changed_since(base)?;
+        git.run(&["checkout", "--quiet", "--detach", "--force", base])?;
+        if !changed.is_empty() {
+            let mut arguments = vec!["--literal-pathspecs", "clean", "-q", "-f", "-d", "--"];
+            arguments.extend(changed.iter().map(|path| path.as_str()));
+            git.run(&arguments)?;
+        }
+        let still = git.changed_since(base)?;
+        if !still.is_empty() {
+            return fail(format!("reverting to {} left {} changed", base, still.join(", ")));
+        }
+        Ok(changed)
+    }
+
+    #[unconfined]
+    fn snapshot(&self, copy: &WorkingCopy) -> Outcome<String> {
+        let git = self.git(copy)?;
+        // An index of its own, so that the real one stays as it is.
+        let folder = TemporaryFolder::new("candidate-index-")?;
+        let step = |arguments: &[&str]| -> Outcome<String> {
+            let mut command = git.repository.command(arguments);
+            if let Some(environment) = &mut command.environment {
+                environment.insert("GIT_INDEX_FILE".to_string(), folder.file("index"));
+            }
+            Ok(trim(&git.finish(arguments, command)?).to_string())
+        };
+        step(&["read-tree", "HEAD"])?;
+        step(&["add", "--all"])?;
+        let tree = step(&["write-tree"])?;
+        let commit = step(&["-c", "user.name=supply-chain", "-c", "user.email=supply-chain@localhost", "commit-tree", &tree, "-p", "HEAD", "-m", "verification snapshot"])?;
+        git.run(&["update-ref", CANDIDATE, &commit])?;
+        Ok(commit)
+    }
+
+    #[unconfined]
+    fn verified(&self, copy: &WorkingCopy, prepared: &Prepared) -> Outcome<Option<Verified>> {
+        let git = self.git(copy)?;
+        let found = git.repository.run(&["rev-parse", "--quiet", "--verify", &format!("{}^{{tree}}", CANDIDATE)])?;
+        if found.code != 0 {
+            return Ok(None);
+        }
+        Ok(Some(Verified { prepared: git.reattach(copy, prepared)?, tree: trim(&found.output_text()).to_string() }))
+    }
+
+    fn commit(&self, copy: &WorkingCopy, verified: &Verified, message: &str) -> Outcome<Option<String>> {
+        let prepared = &verified.prepared;
+        if trim(message).is_empty() {
+            return fail("the commit's message is empty".to_string());
+        }
+        let git = self.git(copy)?;
+        if git.current_branch()?.as_ref() != Some(&prepared.branch) || git.commit_of("HEAD")? != prepared.head {
+            return fail(format!("{} is no longer at the prepared {} head", copy.path, prepared.branch));
+        }
+        let is_merging = git.code(&["rev-parse", "--quiet", "--verify", "MERGE_HEAD"])? == 0;
+        // Staging takes every conflict as solved, so which ones there were is asked before.
+        let conflicted = if is_merging { git.conflicted()? } else { Vec::new() };
+        git.run(&["add", "--all"])?;
+        if let Err(failure) = git.check_staged(&conflicted, &verified.tree) {
+            // They're in conflict again, so that a later try looks at their markers too.
+            if !conflicted.is_empty() {
+                let mut arguments = vec!["update-index", "--unresolve", "--"];
+                arguments.extend(conflicted.iter().map(|path| path.as_str()));
+                git.run(&arguments)?;
+            }
+            return Err(failure);
+        }
+        // A merge is a change of its own, even when it leaves the branch's files as they were.
+        if is_merging || git.code(&["diff", "--cached", "--quiet"])? == 1 {
+            let (name, email) = self.identity.settings();
+            git.run(&["-c", &name, "-c", &email, "commit", "--no-verify", "--quiet", "-m", message])?;
+        }
+        let head = git.commit_of("HEAD")?;
+        if head == *prepared.remote_head.as_ref().unwrap_or(&prepared.base) {
+            return Ok(None);
+        }
+        let remote_head = git.remote_head(&prepared.branch)?;
+        if remote_head != prepared.remote_head {
+            let named = |head: &Option<String>| head.clone().unwrap_or("no branch".to_string());
+            return fail(format!("origin/{} moved since it was prepared (expected {}, found {})", prepared.branch, named(&prepared.remote_head), named(&remote_head)));
+        }
+        Ok(Some(head))
+    }
+
+    fn push(&self, copy: &WorkingCopy, branch: &str, head: &str) -> Outcome<()> {
+        check_branch(branch)?;
+        let git = self.git(copy)?;
+        // Pushing also writes `origin/<branch>` here, which would fail after the push was done.
+        git.drop_conflicting(branch)?;
+        // GitHub only takes a new branch or one that goes forward.
+        git.run_remote(&["push", "--no-verify", "--quiet", "origin", &format!("{}:refs/heads/{}", head, branch)])?;
+        Ok(())
+    }
+
+    fn delete_branch(&self, copy: &WorkingCopy, branch: &str, head: &str) -> Outcome<Deletion> {
+        check_branch(branch)?;
+        let git = self.git(copy)?;
+        // With the lease GitHub itself refuses when the branch has another head.
+        let lease = format!("--force-with-lease=refs/heads/{}:{}", branch, head);
+        let deleted = git.run_remote(&["push", "--no-verify", "--quiet", &lease, "origin", &format!(":refs/heads/{}", branch)]);
+        let Err(failure) = deleted else {
+            return Ok(Deletion::Deleted);
+        };
+        match git.remote_head(branch)? {
+            Some(found) if found == head => Err(failure),
+            found => Ok(Deletion::Moved(found)),
+        }
+    }
+}
+
+impl CommitIdentity {
+    fn settings(&self) -> (String, String) {
+        (format!("user.name={}", self.name), format!("user.email={}", self.email))
+    }
+}
+
+/// Every path that isn't as in `commit`, with those git doesn't know but doesn't ignore either.
+pub fn changed_since(repository: &Repository, commit: &str) -> Outcome<Vec<String>> {
+    let mut changed: Vec<String> = Vec::new();
+    for arguments in [vec!["diff", "--name-only", "-z", "--no-renames", commit, "--"], vec!["ls-files", "--others", "--exclude-standard", "-z"]] {
+        let found = repository.run(&arguments)?;
+        if found.code != 0 {
+            return fail(format!("git {} failed: {}", arguments.join(" "), trim(&found.errors_text())));
+        }
+        changed.extend(listed(&found.output_text()));
+    }
+    let mut changed = data::order::sorted(changed);
+    changed.dedup();
+    Ok(changed)
+}
+
+/// The paths in what git writes with `-z`.
+pub fn listed(output: &str) -> Vec<String> {
+    output.split('\0').filter(|path| !path.is_empty()).map(|path| path.to_string()).collect()
+}
+
+fn is_folder_of(folder: &str, name: &str) -> bool {
+    name.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// It's never taken for an option.
+fn check_branch(branch: &str) -> Outcome<()> {
+    if !BRANCH.test(branch) || branch.contains("..") || branch.ends_with(".lock") || branch.ends_with('/') {
+        return fail(format!("'{}' isn't a branch name that the workspace handles", branch));
+    }
+    Ok(())
+}
+
+/// Whether a line is one of git's markers of this size, or of the usual one or longer, since the merge may have changed the
+/// size after git wrote them. `=======` has to be alone and of an exact size: a longer one, or with text after it, underlines
+/// a heading.
+fn has_markers(text: &str, size: usize) -> bool {
+    text.split(['\n', '\r', '\u{2028}', '\u{2029}']).any(|line| {
+        let Some(first) = line.chars().next() else { return false };
+        let rest = line.trim_start_matches(first);
+        // All four marks take one byte.
+        let run = line.len().saturating_sub(rest.len());
+        let is_exact = run == size || run == USUAL_MARKER_SIZE;
+        match first {
+            '<' | '>' => (is_exact || run > USUAL_MARKER_SIZE) && (rest.is_empty() || rest.starts_with(' ')),
+            '|' => is_exact && (rest.is_empty() || rest.starts_with(' ')),
+            '=' => is_exact && rest.is_empty(),
+            _ => false,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, texts};
+    use platform::machine::ThisMachine;
+
+    /// A repository that stands in for GitHub's, someone's clone of it, and the tool's workspace.
+    #[derive(Drop)]
+    struct Place {
+        folder: TemporaryFolder,
+        machine: ThisMachine,
+    }
+
+    impl Place {
+        fn new() -> Place {
+            let place = Place { folder: done(TemporaryFolder::new("workspace-test-")), machine: ThisMachine::new() };
+            place.git(".", &["init", "--quiet", "--bare", "--initial-branch=main", "origin"]);
+            place.git(".", &["clone", "--quiet", "origin", "someone"]);
+            place.git("someone", &["checkout", "--quiet", "-B", "main"]);
+            place.write("someone", "a.txt", "one\n");
+            place.write("someone", ".gitignore", "ignored\n");
+            place.publish("main");
+            place
+        }
+
+        fn git(&self, within: &str, arguments: &[&str]) -> String {
+            let mut all = vec!["-c", "user.name=someone", "-c", "user.email=s@example.com"];
+            all.extend(arguments);
+            let finished = done(self.machine.run(&git::command(&self.machine, &self.folder.file(within), &all)));
+            if finished.code != 0 {
+                eprintln!("{:?}: {}", arguments, finished.errors_text());
+                panic!("git failed")
+            }
+            finished.output_text().trim().to_string()
+        }
+
+        fn write(&self, within: &str, path: &str, text: &str) {
+            done(files::write(&self.folder.file(&format!("{}/{}", within, path)), text.as_bytes()));
+        }
+
+        /// Commits all that someone changed, on `branch`.
+        fn publish(&self, branch: &str) -> String {
+            self.git("someone", &["add", "--all"]);
+            self.git("someone", &["commit", "--quiet", "-m", "change"]);
+            self.git("someone", &["push", "--quiet", "origin", &format!("HEAD:refs/heads/{}", branch)]);
+            self.git("someone", &["rev-parse", "HEAD"])
+        }
+
+        fn workspace(&self) -> GitWorkspace<'_> {
+            GitWorkspace { machine: &self.machine, root: self.folder.file("work"), token: "s3cret".to_string(), identity: CommitIdentity { name: "bot".to_string(), email: "bot@example.com".to_string() } }
+        }
+
+        fn sync(&self) -> WorkingCopy {
+            done(self.workspace().sync("acme/widget", &self.folder.file("origin"), "main"))
+        }
+
+        fn remote(&self, name: &str) -> String {
+            self.git("origin", &["rev-parse", name])
+        }
+
+        fn verified(&self, copy: &WorkingCopy, prepared: &Prepared) -> Verified {
+            done(self.workspace().snapshot(copy));
+            done(self.workspace().verified(copy, prepared)).unwrap()
+        }
+    }
+
+    const COPY: &str = "work/acme__widget";
+
+    #[test]
+    fn syncs_and_leaves_nothing_behind() {
+        let place = Place::new();
+        let copy = place.sync();
+        assert_eq!(copy.head, place.remote("main"));
+        assert!(copy.metadata.ends_with("/work/.git-dirs/acme__widget"));
+        place.write(COPY, "a.txt", "edited");
+        place.write(COPY, "new", "");
+        place.write(COPY, "ignored", "");
+        place.git(COPY, &["checkout", "--quiet", "-b", "other"]);
+        place.write("someone", "a.txt", "two\n");
+        let head = place.publish("main");
+        assert_eq!(place.sync().head, head);
+        assert_eq!(done(files::read_text(&place.folder.file("work/acme__widget/a.txt"))), "two\n");
+        assert_eq!(data::order::sorted(done(files::names(&copy.path))), texts(&[".git", ".gitignore", "a.txt"]));
+        // An agent's own `.git` doesn't count.
+        done(files::remove(&format!("{}/.git", copy.path)));
+        assert_eq!(place.sync().head, head);
+        assert!(place.workspace().sync("acme/widget", &copy.url, "--evil").is_err());
+    }
+
+    #[test]
+    fn publishes_a_new_branch() {
+        let place = Place::new();
+        let (copy, workspace) = (place.sync(), place.workspace());
+        let prepared = done(workspace.prepare(&copy, "bot/x", Start::New));
+        assert_eq!((prepared.base.as_str(), prepared.remote_head.is_none()), (copy.head.as_str(), true));
+        assert_eq!(done(workspace.verified(&copy, &prepared)), None);
+        place.write(COPY, "a.txt", "fixed\n");
+        let verified = place.verified(&copy, &prepared);
+        let head = done(workspace.commit(&copy, &verified, "fix")).unwrap();
+        done(workspace.push(&copy, "bot/x", &head));
+        assert_eq!((place.remote("bot/x"), place.remote("bot/x^{tree}"), place.remote("bot/x^")), (head.clone(), verified.tree.clone(), copy.head.clone()));
+        assert_eq!(place.git("origin", &["log", "-1", "--format=%an %ae %s", "bot/x"]), "bot bot@example.com fix");
+        assert_eq!(done(workspace.delete_branch(&copy, "bot/x", &copy.head)), Deletion::Moved(Some(head.clone())));
+        assert_eq!(done(workspace.delete_branch(&copy, "bot/x", &head)), Deletion::Deleted);
+        assert_eq!(done(workspace.delete_branch(&copy, "bot/x", &head)), Deletion::Moved(None));
+        // A leftover of `bot/x` here doesn't get in the way of `bot`.
+        place.git(COPY, &["update-ref", "refs/remotes/origin/bot/x", &head]);
+        done(workspace.push(&copy, "bot", &head));
+        assert_eq!(place.remote("bot"), head);
+    }
+
+    #[test]
+    fn publishes_only_what_was_verified() {
+        let place = Place::new();
+        let (copy, workspace) = (place.sync(), place.workspace());
+        let prepared = done(workspace.prepare(&copy, "bot/x", Start::New));
+        let nothing = place.verified(&copy, &prepared);
+        assert_eq!(done(workspace.commit(&copy, &nothing, "fix")), None);
+        place.write(COPY, "late", "");
+        assert!(workspace.commit(&copy, &nothing, "fix").unwrap_err().message().starts_with("the working tree changed after verification"));
+        let verified = place.verified(&copy, &prepared);
+        // Someone took the branch meanwhile.
+        place.write("someone", "b.txt", "");
+        place.publish("bot/x");
+        assert!(workspace.commit(&copy, &verified, "fix").unwrap_err().message().contains("moved since it was prepared (expected no branch, found "));
+        assert!(workspace.commit(&copy, &verified, "fix").unwrap_err().message().contains("is no longer at the prepared bot/x head"));
+    }
+
+    /// A branch that changes the same line as `main` does later.
+    fn conflicting() -> (Place, WorkingCopy, String) {
+        let place = Place::new();
+        place.write("someone", "a.txt", "branch\n");
+        let head = place.publish("bot/x");
+        place.git("someone", &["reset", "--quiet", "--hard", "HEAD~1"]);
+        place.write("someone", "a.txt", "main\n");
+        place.publish("main");
+        let copy = place.sync();
+        (place, copy, head)
+    }
+
+    #[test]
+    fn merges_the_base_and_publishes_what_was_solved() {
+        let (place, copy, head) = conflicting();
+        let workspace = place.workspace();
+        let prepared = done(workspace.prepare(&copy, "bot/x", Start::Merging));
+        assert_eq!(prepared, Prepared { branch: "bot/x".to_string(), base: copy.head.clone(), remote_head: Some(head.clone()), head: head.clone(), conflicted: texts(&["a.txt"]) });
+        for _ in 0..2 {
+            let unsolved = place.verified(&copy, &prepared);
+            assert_eq!(workspace.commit(&copy, &unsolved, "merge").unwrap_err().message(), "a.txt still has conflict markers");
+        }
+        place.write(COPY, "a.txt", "both\n");
+        let merged = done(workspace.commit(&copy, &place.verified(&copy, &prepared), "merge")).unwrap();
+        done(workspace.push(&copy, "bot/x", &merged));
+        assert_eq!((place.remote("bot/x^1"), place.remote("bot/x^2")), (head, copy.head.clone()));
+    }
+
+    #[test]
+    fn makes_a_branch_again_from_the_base() {
+        let (place, copy, head) = conflicting();
+        let workspace = place.workspace();
+        let prepared = done(workspace.prepare(&copy, "bot/x", Start::Merging));
+        place.write(COPY, "extra*", "");
+        assert_eq!(done(workspace.revert_to_base(&copy, &copy.head)), texts(&["a.txt", "extra*"]));
+        assert_eq!(done(files::read_text(&format!("{}/a.txt", copy.path))), "main\n");
+        place.write(COPY, "b.txt", "new plan\n");
+        let verified = place.verified(&copy, &prepared);
+        let again = done(workspace.commit(&copy, &verified, "again")).unwrap();
+        done(workspace.push(&copy, "bot/x", &again));
+        // It has both histories, and only the new plan's change.
+        assert_eq!((place.remote("bot/x^1"), place.remote("bot/x^2")), (head, copy.head.clone()));
+        assert_eq!(place.git("origin", &["diff", "--name-only", "main", "bot/x"]), "b.txt");
+        assert!(workspace.revert_to_base(&copy, "main").is_err());
+    }
+
+    #[test]
+    fn never_shows_the_token() {
+        let place = Place::new();
+        let workspace = place.workspace();
+        let credentials = workspace.credentials("https://github.com/acme/widget.git");
+        assert_eq!(credentials, texts(&["-c", "http.https://github.com/.extraheader=Authorization: Basic eC1hY2Nlc3MtdG9rZW46czNjcmV0"]));
+        assert_eq!(workspace.credentials("https://github.com.evil.example/acme/widget.git"), texts(&[]));
+        let arguments = ["-c", credentials[1].as_str(), "fetch"];
+        let finished = Finished { code: 128, output: Vec::new(), errors: b"fatal: s3cret at https://me:p@ss@github.com/x eC1hY2Nlc3MtdG9rZW46czNjcmV0\n".to_vec() };
+        assert_eq!(
+            workspace.failure(&arguments, &finished).message(),
+            "git -c http.https://github.com/.extraheader=Authorization: <redacted> exited with code 128; stderr: fatal: <redacted> at https://<redacted>@github.com/x <redacted>"
+        );
+        let long = Finished { errors: "é".repeat(3000).into_bytes(), ..finished };
+        assert!(workspace.failure(&["x"], &long).message().ends_with(&format!("; stderr: …{}", "é".repeat(2000))));
+    }
+
+    #[test]
+    fn recognizes_markers() {
+        for text in ["a\n<<<<<<< HEAD\n", ">>>>>>>", "|||||||| x", "=======", "<<< x", "===", "a\r\n=======\r\n"] {
+            assert!(has_markers(text, if text.starts_with("||||||||") { 8 } else { 3 }));
+        }
+        for text in ["======== ", "========", "======= x", "<<<<<<<x", "<<<< x", " <<<<<<<", "", "|||||||| x"] {
+            assert!(!has_markers(text, 7));
+        }
+    }
+}

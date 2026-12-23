@@ -4,7 +4,7 @@ data lib pattern
 codec lib data
 platform lib data
 versions lib data pattern
-agent lib data pattern platform
+agent lib codec data pattern platform
 gate lib codec data pattern platform versions
 probe bin codec data pattern platform versions
 tool_runtime lib agent codec data gate pattern platform versions

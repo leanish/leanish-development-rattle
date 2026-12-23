@@ -4,6 +4,7 @@ tested_library(
     name = "agent",
     const_eval = True,
     deps = [
+        "//crates/codec",
         "//crates/data",
         "//crates/pattern",
         "//crates/platform",
@@ -12,5 +13,7 @@ tested_library(
     test_modules = [
         "fake",
         "github-tests",
+        "log-tests",
+        "workspace-tests",
     ],
 )

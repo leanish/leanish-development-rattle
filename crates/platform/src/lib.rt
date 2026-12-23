@@ -3,6 +3,7 @@
 
 mod direct;
 pub mod files;
+pub mod git;
 pub mod http;
 pub mod machine;
 pub mod paths;

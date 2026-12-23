@@ -1,0 +1,68 @@
+//! What a run tells whoever reads its output: one JSON object a line, on the error stream.
+
+use data::json::{Json, Object};
+use platform::machine::Machine;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    fn name(self) -> &'static str {
+        match self {
+            Level::Info => "info",
+            Level::Warn => "warn",
+            Level::Error => "error",
+        }
+    }
+}
+
+pub trait Log {
+    fn write(&self, level: Level, message: &str, fields: Vec<(&str, Json)>);
+}
+
+/// Writes each line with what's in `context`, which a line's own fields may replace.
+#[derive(Clone, Drop)]
+pub struct ConsoleLog<'a> {
+    pub machine: &'a dyn Machine,
+    pub context: Object,
+}
+
+impl ConsoleLog<'_> {
+    fn line(&self, level: Level, message: &str, fields: Vec<(&str, Json)>) -> String {
+        let mut line = Object::of(vec![("ts", Json::text(&self.machine.now().iso())), ("level", Json::text(level.name())), ("msg", Json::text(message))]);
+        for (key, value) in self.context.entries() {
+            line.set(key, value.clone());
+        }
+        for (key, value) in fields {
+            line.set(key, value);
+        }
+        Json::Object(line).compact()
+    }
+}
+
+impl Log for ConsoleLog<'_> {
+    #[unconfined]
+    fn write(&self, level: Level, message: &str, fields: Vec<(&str, Json)>) {
+        eprintln!("{}", self.line(level, message, fields));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::FakeMachine;
+
+    #[test]
+    fn writes_one_object_a_line() {
+        let machine = FakeMachine::answering(Vec::new());
+        let log = ConsoleLog { machine: &machine, context: Object::of(vec![("tool", Json::text("t")), ("repo", Json::text("a/b"))]) };
+        assert_eq!(
+            log.line(Level::Warn, "two\nlines", vec![("repo", Json::text("c/d")), ("number", Json::whole(7))]),
+            r#"{"ts":"2026-01-31T00:00:00.000Z","level":"warn","msg":"two\nlines","tool":"t","repo":"c/d","number":7}"#
+        );
+    }
+}

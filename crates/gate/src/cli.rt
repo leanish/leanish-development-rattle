@@ -16,13 +16,13 @@ use data::json::Json;
 use data::ordered::Ordered;
 use pattern::pattern;
 use platform::files;
+use platform::git::Repository;
 use platform::machine::Machine;
 use platform::paths;
 
 use crate::bump_candidates;
 use crate::cooldown::cooldown_of;
 use crate::gate::{base_sources, compare, lenient_sources, scan, scan_state, strict_sources, CompareOutcome, GateEnvironment, GateOutcome, GradleInputs};
-use crate::git::Repository;
 use crate::gradle::{self, Additions, GradleInventory};
 use crate::npm_bundles::{BundleReader, BUNDLE_LIMITS};
 use crate::npm_signatures;

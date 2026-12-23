@@ -33,7 +33,6 @@ tested_library(
         "findings-tests",
         "floors-tests",
         "gate-tests",
-        "git-tests",
         "github-tests",
         "gradle-tests",
         "gradle_sources-tests",

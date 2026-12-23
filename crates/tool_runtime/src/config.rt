@@ -23,6 +23,7 @@
 //!
 //! A field that isn't known fails, so that a typo can't turn something off.
 
+use agent::workspace::CommitIdentity;
 use data::failure::{fail, Outcome};
 use data::json::{Json, Object};
 use data::yaml;
@@ -56,12 +57,6 @@ pub struct Secrets {
     pub write: String,
     pub read: String,
     pub signing: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Drop)]
-pub struct CommitIdentity {
-    pub name: String,
-    pub email: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Drop)]
