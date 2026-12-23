@@ -26,3 +26,5 @@ pub mod wrapper_properties;
 
 #[cfg(test)]
 mod fake;
+#[cfg(test)]
+mod world;

@@ -455,3 +455,150 @@ fn targets(plan: &BumpPlan) -> Vec<String> {
     keys.sort();
     distinct(keys)
 }
+
+#[cfg(test)]
+mod tests {
+    use gate::bump_candidates::{BumpCandidates, BumpMove};
+    use gate::package::PackageVersion;
+    use versions::scheme::Ecosystem;
+
+    use super::*;
+    use crate::fake::{done, texts};
+    use crate::peers::UndecidedPeers;
+    use crate::world::{prepared, World};
+
+    /// It could go to `1.1.0`, or to `2.0.0` when it's a major.
+    fn bump(name: &str, is_major: bool) -> Bump {
+        let to = |version: &str| Some(BumpMove { version: version.to_string(), line: String::new() });
+        let (minor, major) = if is_major { (None, to("2.0.0")) } else { (to("1.1.0"), None) };
+        Bump { from: PackageVersion::new(Ecosystem::Maven, name, "1.0.0"), locations: texts(&[":a"]), declarations: Vec::new(), minor, major, problems: Vec::new(), undecided: None }
+    }
+
+    fn world(bumps: Vec<Bump>) -> World {
+        World::new(BumpCandidates { bumps, peers: None, incomplete: Vec::new(), gaps: Vec::new(), notes: Vec::new() })
+    }
+
+    /// Each unit with what was done, and the detail or the pull request.
+    fn units(world: &World) -> Vec<String> {
+        let result = Json::Object(done(world.flow().run()));
+        result.get("units").unwrap().as_list().unwrap().iter().map(|unit| {
+            let text = |name: &str| unit.get(name).and_then(|value| value.as_text()).unwrap_or_default().to_string();
+            format!("{} {} {}{}", text("topic"), text("outcome"), text("pullRequest"), text("detail")).trim().to_string()
+        }).collect()
+    }
+
+    fn unit_of(world: &World, at: usize) -> Unit {
+        let mut units = vec![routine_unit(&world.found.bumps, &world.wrapper)];
+        units.extend(major_units(&world.found.bumps, &world.wrapper));
+        units.remove(at)
+    }
+
+    #[test]
+    fn opens_the_routine_and_as_many_majors_as_it_may() {
+        let world = world(vec![bump("g:a", false), bump("g:b", true), bump("g:c", true)]);
+        let first = units(&world);
+        assert_eq!(first.len(), 3);
+        assert_eq!(first[0], "routine published 100");
+        assert!(first[1].ends_with("published 101") && first[2].ends_with("deferred"));
+        assert!(!world.noted().iter().any(|noted| noted.starts_with("compute") && first[2].starts_with(&noted["compute ".len()..])));
+        // What waited goes first in the next run, and what's open stays.
+        let second = units(&world);
+        assert_eq!(second[0], "routine already-open 100");
+        assert_eq!(second.iter().filter(|unit| unit.contains(" already-open 101") || unit.ends_with(" published 102")).count(), 2);
+    }
+
+    #[test]
+    fn a_new_plan_goes_on_the_open_pull_request() {
+        let mut world = world(vec![bump("g:a", false)]);
+        world.opened(7, "routine", &unit_of(&world, 0));
+        world.found.bumps.push(bump("g:b", false));
+        assert_eq!(units(&world), texts(&["routine updated 7"]));
+        assert_eq!(world.noted(), texts(&["compute routine", "revert", "Apply routine", "update 7 routine"]));
+    }
+
+    #[test]
+    fn what_cant_be_decided_keeps_the_pull_request() {
+        let mut world = world(vec![bump("g:a", false)]);
+        world.opened(7, "routine", &unit_of(&world, 0));
+        world.found.bumps = vec![Bump { minor: None, undecided: Some("down".to_string()), ..bump("g:a", false) }];
+        assert_eq!(units(&world), texts(&["routine failed Maven g:a's publisher identity can't be decided; keeping the PR"]));
+        assert_eq!(Json::Object(done(world.flow().run())).get("errors").unwrap().compact(), r#"["g:a@1.0.0: down"]"#);
+        let failure = world.flow().rebase(&world.open.lock()[0].clone(), &prepared("x", false, &[]), &world.flow().publication).unwrap_err();
+        assert_eq!(failure.message(), "publisher identity can't be decided on the new base; keeping the PR: g:a@1.0.0: down");
+    }
+
+    #[test]
+    fn the_agent_is_asked_once_more() {
+        let mut world = world(vec![bump("g:a", false)]);
+        world.needs_agent = true;
+        *world.problems.lock() = vec![texts(&["bad"])];
+        assert_eq!(units(&world), texts(&["routine published 100"]));
+        assert_eq!(world.noted(), texts(&["compute routine", "Apply routine", "revert", "Apply routine (bad)", "create bump-it/2026-01-31-routine"]));
+        world.open.lock().clear();
+        *world.problems.lock() = vec![texts(&["bad"]), texts(&["worse"])];
+        assert_eq!(units(&world), texts(&["routine failed verification failed: worse (asked again after verification failed: bad)"]));
+        world.needs_agent = false;
+        *world.problems.lock() = vec![texts(&["bad"])];
+        assert_eq!(units(&world), texts(&["routine failed verification failed: bad"]));
+    }
+
+    #[test]
+    fn says_when_theres_nothing_or_not_all() {
+        let mut world = world(Vec::new());
+        assert_eq!(units(&world), texts(&["routine nothing-to-move"]));
+        world.found.incomplete = texts(&["a lock"]);
+        assert_eq!(Json::Object(done(world.flow().run())).compact(), r#"{"outcome":"incomplete","incomplete":["a lock"]}"#);
+    }
+
+    #[test]
+    fn follows_the_default_branch() {
+        let mut world = world(vec![bump("g:a", false), bump("g:b", true)]);
+        let major = world.opened(8, "g-b-major", &unit_of(&world, 1));
+        let routine = world.opened(7, "routine", &unit_of(&world, 0));
+        let rebase = |world: &World, own: &PullRequest, conflicted: &[&str]| {
+            // As it was opened.
+            world.open.lock().iter_mut().filter(|open| open.number == own.number).for_each(|open| *open = own.clone());
+            world.noted();
+            let flow = world.flow();
+            let result = flow.rebase(own, &prepared(&own.head_ref, false, conflicted), &flow.publication);
+            (result.map_err(|failure| failure.message().to_string()), world.noted())
+        };
+        let topic = unit_of(&world, 1).topic;
+        let compute = format!("compute {}", topic);
+        assert_eq!(rebase(&world, &major, &[]), (Ok(Rebase::Rebased), texts(&[&compute, "write again", "update 8 title"])));
+        let resolve = format!("Resolve {} (src/a.ts)", topic);
+        assert_eq!(rebase(&world, &major, &["package.json", "src/a.ts"]), (Ok(Rebase::Rebased), texts(&[&compute, "restore package.json", &resolve, &format!("update 8 {}", topic)])));
+        assert_eq!(rebase(&world, &routine, &["src/a.ts"]).0, Err("a routine PR may not resolve code conflicts".to_string()));
+        world.alter = |computed| computed.undecided = vec![UndecidedPeers { names: texts(&["x"]), reason: "why".to_string() }];
+        assert_eq!(rebase(&world, &major, &[]).0, Err("a direct-peer set can't be decided on the new base; keeping the PR: why".to_string()));
+        world.alter = |_| {};
+        world.found.bumps = Vec::new();
+        assert_eq!(rebase(&world, &major, &[]), (Ok(Rebase::Retired), texts(&["close 8"])));
+        assert_eq!(rebase(&world, &routine, &[]).0, Ok(Rebase::Retired));
+        world.found.bumps = vec![bump("g:c", false)];
+        assert_eq!(rebase(&world, &routine, &[]), (Ok(Rebase::Rebased), texts(&["compute routine", "revert", "Apply routine", "update 7 routine"])));
+    }
+
+    #[test]
+    fn only_a_major_is_adapted() {
+        let world = world(vec![bump("g:a", false), bump("g:b", true)]);
+        let major = world.opened(8, "g-b-major", &unit_of(&world, 1));
+        let routine = world.opened(7, "routine", &unit_of(&world, 0));
+        let flow = world.flow();
+        let adapt = |own: &PullRequest| done(flow.adapt(own, &prepared(&own.head_ref, false, &[]), &flow.publication, 1, &texts(&["ci"])));
+        assert_eq!(adapt(&routine), Adaptation::Unchanged);
+        assert!(world.noted().is_empty());
+        assert_eq!(adapt(&major), Adaptation::Published);
+        assert!(world.noted()[0].ends_with(" (ci)"));
+    }
+
+    #[test]
+    fn a_numbered_branch_is_beside_the_first() {
+        assert!(is_beside("lib-major-2", "lib-major"));
+        for topic in ["lib-major-1", "lib-major", "lib-2", "lib-major-x", "lib-major-"] {
+            assert!(!is_beside(topic, "lib-major"));
+        }
+        let long = "a".repeat(60);
+        assert!(is_beside(&format!("{}-12", &long[..57]), &long));
+    }
+}

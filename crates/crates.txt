@@ -10,3 +10,4 @@ probe bin codec data pattern platform versions
 tool_runtime lib agent codec data gate pattern platform versions
 bump_it lib agent codec data gate pattern platform versions tool_runtime
 supply_chain bin gate platform
+bump_it_cli bin bump_it tool_runtime
