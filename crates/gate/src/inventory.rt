@@ -27,7 +27,7 @@ pub struct NpmLockfile {
     pub bundle_problems: Vec<String>,
 }
 
-#[derive(Clone, Debug, Drop)]
+#[derive(Clone, Debug, Default, Drop)]
 pub struct Inventory {
     pub npm: Vec<NpmLockfile>,
     pub gradle: Option<GradleInventory>,

@@ -117,3 +117,73 @@ pub fn review(inputs: &YoungVersionInputs) -> Outcome<YoungVersionReview> {
     notes.extend(scanner.notes.lock().iter().cloned());
     Ok(YoungVersionReview { problems, held: age.held, notes: distinct(notes), snapshot })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{FakeMachine, FakeTree};
+    use crate::npm_bundles::BUNDLE_LIMITS;
+    use crate::snapshot::Gathered;
+    use crate::young_fixes::tests::{now, FakeCatalog};
+
+    /// It finds nothing, and records what each snapshot had to cover.
+    #[derive(Drop)]
+    struct RecordingScanner {
+        scans: Mutex<Vec<String>>,
+    }
+
+    impl Scanner for RecordingScanner {
+        fn scan(&self, versions: &[PackageVersion], candidates: &[PackageVersion]) -> Outcome<Snapshot> {
+            let labels = |versions: &[PackageVersion]| versions.iter().map(|version| version.label()).collect::<Vec<_>>().join(" ");
+            self.scans.lock().push(format!("{} + {}", labels(versions), labels(candidates)));
+            let affecting = ["1.0.0", "1.0.1"].iter().map(|version| (maven(version).key(), Vec::new())).collect();
+            Ok(Snapshot::new(Gathered { affecting, ..Gathered::default() }))
+        }
+    }
+
+    fn maven(version: &str) -> PackageVersion {
+        PackageVersion::new(Ecosystem::Maven, "g:a", version)
+    }
+
+    fn reviewed(day: &str) -> (YoungVersionReview, Vec<String>) {
+        let (machine, tree, inventory) = (FakeMachine::new(vec![]), FakeTree::new(&[]), Inventory::default());
+        let (config, exceptions) = (Config::default_one(), Exceptions::default());
+        let catalog = FakeCatalog { days: vec![("1.0.0", Some("2026-01-01")), ("1.0.1", Some("2026-01-30"))] };
+        let scanner = RecordingScanner { scans: Mutex::new(Vec::new()) };
+        let change = ChangedVersion { version: maven("1.0.1"), published: Moment::read(&format!("{}T00:00:00Z", day)).unwrap(), replaced: vec!["1.0.0".to_string()] };
+        let review = review(&YoungVersionInputs {
+            base: &tree,
+            head: &tree,
+            base_inventory: &inventory,
+            head_inventory: &inventory,
+            packages: &[maven("1.0.1")],
+            changes: &[change],
+            trusted_roots: &[],
+            config: &config,
+            exceptions: &exceptions,
+            now: now(),
+            catalogs: Catalogs { npm: &catalog, maven: &catalog, actions: &catalog },
+            registry: &NpmRegistry::new(&machine),
+            reader: &BundleReader::new(&machine, BUNDLE_LIMITS),
+            scanner: &scanner,
+        }).unwrap();
+        let scans = scanner.scans.lock().clone();
+        (review, scans)
+    }
+
+    #[test]
+    fn judges_on_one_snapshot_with_the_candidates() {
+        let (review, scans) = reviewed("2026-01-30");
+        assert_eq!(scans.join("; "), "g:a@1.0.1 + g:a@1.0.1");
+        assert_eq!((review.held.len(), review.problems.len()), (1, 1));
+        assert!(review.problems[0].starts_with("g:a@1.0.1 was published"));
+    }
+
+    #[test]
+    fn returns_its_snapshot_when_nothing_is_young() {
+        let (review, scans) = reviewed("2026-01-01");
+        assert_eq!(scans.join("; "), "g:a@1.0.1 + ");
+        assert!(review.held.is_empty() && review.problems.is_empty() && review.notes.is_empty());
+        assert!(review.snapshot.covers(&maven("1.0.1")));
+    }
+}

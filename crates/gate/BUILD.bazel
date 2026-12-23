@@ -20,6 +20,7 @@ tested_library(
         "advisory_records-tests",
         "age-tests",
         "archives",
+        "bundle_fix_proof-tests",
         "carrier_fixes-tests",
         "catalogs-tests",
         "config-tests",
@@ -54,5 +55,6 @@ tested_library(
         "take_snapshot-tests",
         "tree-tests",
         "young_fixes-tests",
+        "young_versions-tests",
     ],
 )

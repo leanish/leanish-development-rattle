@@ -257,3 +257,234 @@ fn packages_at<'i>(inventory: &'i Inventory, path: &str) -> Outcome<&'i [LockedP
         None => fail(format!("no lockfile {} in the tree", path)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archives::{file, packed};
+    use crate::catalogs::NpmCatalog;
+    use crate::fake::{texts, FakeMachine, Reply};
+    use crate::inventory::NpmLockfile;
+    use crate::npm_bundles::BUNDLE_LIMITS;
+    use crate::npm_lock::locked_packages;
+    use crate::snapshot::tests::{advisory, npm, snapshot_of};
+    use crate::snapshot::Source;
+    use crate::young_fixes::tests::now;
+    use data::json::Json;
+
+    const VULNERABLE: &str = "brace@5.0.9 minimatch@10.2.5";
+    const FIXED: &str = "brace@5.0.12 minimatch@10.2.5";
+    const LONG_AGO: &str = "2025-12-01";
+    const YESTERDAY: &str = "2026-01-30";
+
+    /// A version of the carrier, its publish day and what it bundles.
+    type Release = (&'static str, &'static str, &'static str);
+
+    /// Each version's advisories: `GHSA-a+CVE-1` is one with an alias, and after `repo:` only the repository has it.
+    #[derive(Drop)]
+    struct FakeScanner {
+        affecting: Vec<(&'static str, &'static str)>,
+        works: bool,
+    }
+
+    impl Scanner for FakeScanner {
+        fn scan(&self, versions: &[PackageVersion], _candidates: &[PackageVersion]) -> Outcome<Snapshot> {
+            if !self.works {
+                return fail("scanner crashed".to_string());
+            }
+            let labels: Vec<String> = versions.iter().map(|version| version.label()).collect();
+            let advisories = |label: &str| {
+                let own = self.affecting.iter().filter(|(version, _)| *version == label);
+                own.map(|(_, ids)| {
+                    let source = if ids.starts_with("repo:") { Source::Repository } else { Source::Osv };
+                    advisory(&ids.trim_start_matches("repo:").split('+').collect::<Vec<_>>(), source)
+                }).collect()
+            };
+            Ok(snapshot_of(labels.iter().map(|label| (label.as_str(), advisories(label))).collect()))
+        }
+    }
+
+    fn archive_of(version: &str, bundles: &str) -> (Vec<u8>, String) {
+        let manifest = |label: &str| {
+            let (name, version) = label.rsplit_once('@').unwrap();
+            format!(r#"{{"name":"{}","version":"{}"}}"#, name, version)
+        };
+        let mut entries = vec![file("package/package.json", &manifest(&format!("carrier@{}", version)))];
+        for label in bundles.split(' ') {
+            entries.push(file(&format!("package/node_modules/{}/package.json", npm(label).name()), &manifest(label)));
+        }
+        packed(&entries)
+    }
+
+    /// The carrier at a path of a lockfile, with what the lockfile says that it bundles.
+    #[derive(Clone, Copy)]
+    struct Copy<'a> {
+        path: &'a str,
+        version: &'a str,
+        integrity: &'a str,
+        bundles: &'a str,
+    }
+
+    fn lockfile(copies: &[Copy]) -> Inventory {
+        let mut entries = vec![r#""":{"name":"app"}"#.to_string()];
+        for copy in copies {
+            if let Some((holder, _)) = copy.path.rsplit_once("/node_modules/") {
+                entries.push(format!(r#""{}":{{"version":"1.0.0"}}"#, holder));
+            }
+            entries.push(format!(r#""{}":{{"version":"{}","integrity":"{}"}}"#, copy.path, copy.version, copy.integrity));
+            for label in copy.bundles.split(' ') {
+                let version = npm(label);
+                entries.push(format!(r#""{}/node_modules/{}":{{"version":"{}","inBundle":true}}"#, copy.path, version.name(), version.version));
+            }
+        }
+        let lock = Json::parse(&format!(r#"{{"lockfileVersion":3,"packages":{{{}}}}}"#, entries.join(","))).unwrap();
+        let npm = NpmLockfile { path: "package-lock.json".to_string(), packages: locked_packages(&lock).unwrap(), bundle_problems: Vec::new() };
+        Inventory { npm: vec![npm], ..Inventory::default() }
+    }
+
+    /// An upgrade of the carrier from the first release to the last one.
+    #[derive(Drop)]
+    struct Upgrade {
+        releases: Vec<Release>,
+        affecting: Vec<(&'static str, &'static str)>,
+        /// The head's copies: where, and what the lockfile says that each bundles.
+        copies: Vec<(&'static str, &'static str)>,
+        has_other_archive: bool,
+        works: bool,
+    }
+
+    const IN_PLACE: &str = "node_modules/carrier";
+    const NESTED: &str = "node_modules/holder/node_modules/carrier";
+
+    fn upgrade(releases: Vec<Release>) -> Upgrade {
+        let copies = vec![(IN_PLACE, releases[releases.len() - 1].2)];
+        Upgrade { releases, affecting: vec![("brace@5.0.9", "GHSA-brace")], copies, has_other_archive: false, works: true }
+    }
+
+    fn proof(upgrade: &Upgrade) -> Option<BundleFixProof> {
+        let archives: Vec<(Vec<u8>, String)> = upgrade.releases.iter().map(|(version, _, bundles)| archive_of(version, bundles)).collect();
+        let times: Vec<String> = upgrade.releases.iter().map(|(version, day, _)| format!(r#""{}":"{}T00:00:00Z""#, version, day)).collect();
+        let versions: Vec<String> = upgrade.releases.iter().zip(&archives).map(|((version, _, _), (_, integrity))| format!(r#""{}":{{"dist":{{"integrity":"{}"}}}}"#, version, integrity)).collect();
+        let packument = format!(r#"{{"time":{{{}}},"versions":{{{}}}}}"#, times.join(","), versions.join(","));
+        let urls: Vec<String> = upgrade.releases.iter().map(|(version, _, _)| format!("https://registry.npmjs.org/carrier/-/carrier-{}.tgz", version)).collect();
+        let mut replies = vec![("https://registry.npmjs.org/carrier", Reply::json(&packument))];
+        replies.extend(urls.iter().zip(&archives).map(|(url, (body, _))| (url.as_str(), Reply::bytes(body.clone()))));
+        let machine = FakeMachine::new(replies);
+
+        let (from, to) = (upgrade.releases[0], upgrade.releases[upgrade.releases.len() - 1]);
+        let other = archive_of(to.0, "other@1.0.0").1;
+        let integrity = if upgrade.has_other_archive { &other } else { &archives[archives.len() - 1].1 };
+        let base = lockfile(&[IN_PLACE, NESTED].map(|path| Copy { path, version: from.0, integrity: &archives[0].1, bundles: from.2 }));
+        let head = lockfile(&upgrade.copies.iter().map(|(path, bundles)| Copy { path, version: to.0, integrity, bundles }).collect::<Vec<_>>());
+        let registry = NpmRegistry::new(&machine);
+        let reader = BundleReader::new(&machine, BUNDLE_LIMITS);
+        let catalog = NpmCatalog { registry: &registry };
+        let scanner = FakeScanner { affecting: upgrade.affecting.clone(), works: upgrade.works };
+        let config = Config::default_one();
+        let version = npm(&format!("carrier@{}", to.0));
+        let change = ChangedVersion { version: version.clone(), published: Moment::read(&format!("{}T00:00:00Z", to.1)).unwrap(), replaced: vec![from.0.to_string()] };
+        let inputs = BundleFixInputs { base: &base, head: &head, reader: &reader, registry: &registry, catalog: &catalog, config: &config, now: now(), scanner: &scanner };
+        bundle_fix_proofs(&[change], &inputs).remove(&version.key())
+    }
+
+    /// Why it's not proved, or its targets: `brace* 5.0.9>5.0.12 (GHSA-brace)`, with a star for a bundled package.
+    fn shown(upgrade: &Upgrade) -> String {
+        let proof = proof(upgrade).unwrap();
+        proof.problem.unwrap_or_else(|| {
+            let shown = proof.targets.iter().map(|target| {
+                let groups: Vec<String> = target.groups.iter().map(|group| group.ids.join(" ")).collect();
+                format!("{}{} {}>{} ({})", target.name, if target.is_bundled { "*" } else { "" }, target.replaced.join(" "), target.proposed.join(" "), groups.join("; "))
+            });
+            shown.collect::<Vec<_>>().join(", ")
+        })
+    }
+
+    fn simple() -> Upgrade {
+        upgrade(vec![("1.0.0", LONG_AGO, VULNERABLE), ("1.1.0", YESTERDAY, FIXED)])
+    }
+
+    #[test]
+    fn proves_the_version_that_the_rule_picks() {
+        assert_eq!(shown(&simple()), "brace* 5.0.9>5.0.12 (GHSA-brace)");
+        let own = Upgrade { affecting: vec![("brace@5.0.9", "GHSA-brace"), ("carrier@1.0.0", "GHSA-own")], ..simple() };
+        assert_eq!(shown(&own), "carrier 1.0.0>1.1.0 (GHSA-own), brace* 5.0.9>5.0.12 (GHSA-brace)");
+        let both = Upgrade {
+            affecting: vec![("brace@5.0.9", "GHSA-brace"), ("carrier@1.0.0", "GHSA-own"), ("carrier@1.1.0", "GHSA-own")],
+            ..upgrade(vec![("1.0.0", LONG_AGO, VULNERABLE), ("1.0.5", LONG_AGO, VULNERABLE), ("1.1.0", LONG_AGO, FIXED), ("1.2.0", YESTERDAY, FIXED)])
+        };
+        assert_eq!(shown(&both), "carrier 1.0.0>1.2.0 (GHSA-own), brace* 5.0.9>5.0.12 (GHSA-brace)");
+    }
+
+    #[test]
+    fn another_version_that_the_rule_picks_refutes_it() {
+        let waited = upgrade(vec![("1.0.0", LONG_AGO, VULNERABLE), ("1.0.5", LONG_AGO, FIXED), ("1.1.0", YESTERDAY, FIXED)]);
+        assert_eq!(shown(&waited), "package-lock.json: node_modules/carrier: 1.0.5 ships a bundle without brace GHSA-brace too and is at least 7 days old (line 1)");
+        let lower = upgrade(vec![("1.0.0", LONG_AGO, VULNERABLE), ("1.0.5", YESTERDAY, FIXED), ("1.1.0", YESTERDAY, FIXED)]);
+        assert_eq!(shown(&lower), "package-lock.json: node_modules/carrier: 1.0.5 is the lowest version whose bundle drops brace GHSA-brace (line 1)");
+    }
+
+    #[test]
+    fn needs_a_reviewed_advisory_that_the_bundle_no_longer_has() {
+        let same = upgrade(vec![("1.0.0", LONG_AGO, VULNERABLE), ("1.1.0", YESTERDAY, VULNERABLE)]);
+        let nothing = "package-lock.json: node_modules/carrier: carrier@1.1.0's bundle fixes no reviewed bundled advisory affecting 1.0.0; fixes of the carrier's own advisories need the ordinary young-fix rule or a release-age exception";
+        assert_eq!(shown(&same), nothing);
+        assert_eq!(shown(&Upgrade { affecting: vec![("brace@5.0.9", "GHSA-brace"), ("carrier@1.0.0", "GHSA-own")], ..same }), nothing);
+        let unreviewed = Upgrade { affecting: vec![("brace@5.0.9", "repo:GHSA-brace")], ..simple() };
+        assert_eq!(
+            shown(&unreviewed),
+            "package-lock.json: node_modules/carrier: carrier@1.1.0's bundle fixes no reviewed advisory 1.0.0's had (brace GHSA-brace only in the project's repository advisories, not corroborated by the sources this decision used)"
+        );
+    }
+
+    #[test]
+    fn names_what_only_unreviewed_advisories_ruled_out() {
+        let vetoed = Upgrade { affecting: vec![("brace@5.0.9", "GHSA-brace"), ("brace@5.0.12", "repo:GHSA-new")], ..simple() };
+        assert_eq!(
+            shown(&vetoed),
+            "package-lock.json: node_modules/carrier: the bundle-fix justification could not be established: no carrier version above 1.0.0 ships a bundle without brace GHSA-brace; advisories no reviewed source corroborates ruled out 1.1.0 (GHSA-new)"
+        );
+    }
+
+    #[test]
+    fn the_lockfile_has_to_say_what_the_archive_ships() {
+        let same = upgrade(vec![("1.0.0", LONG_AGO, VULNERABLE), ("1.1.0", YESTERDAY, VULNERABLE)]);
+        assert_eq!(
+            shown(&Upgrade { copies: vec![(IN_PLACE, FIXED)], ..same }),
+            "package-lock.json: node_modules/carrier: node_modules/carrier ships brace@5.0.9 at node_modules/brace, but the lockfile records brace@5.0.12"
+        );
+        assert_eq!(shown(&Upgrade { has_other_archive: true, ..simple() }), "package-lock.json: node_modules/carrier: the locked carrier@1.1.0 isn't the registry's archive");
+    }
+
+    #[test]
+    fn every_copy_has_to_pass() {
+        assert_eq!(shown(&Upgrade { copies: vec![(IN_PLACE, FIXED), (NESTED, FIXED)], ..simple() }), "brace* 5.0.9>5.0.12 (GHSA-brace)");
+        assert_eq!(
+            shown(&Upgrade { copies: vec![(IN_PLACE, FIXED), (NESTED, VULNERABLE)], ..simple() }),
+            "package-lock.json: node_modules/holder/node_modules/carrier: node_modules/holder/node_modules/carrier ships brace@5.0.12 at node_modules/brace, but the lockfile records brace@5.0.9"
+        );
+        let added = "node_modules/added/node_modules/carrier";
+        assert_eq!(shown(&Upgrade { copies: vec![(IN_PLACE, FIXED), (added, FIXED)], ..simple() }), "carrier@1.1.0 is also where it replaces no carrier copy in place");
+        assert!(proof(&Upgrade { copies: vec![(added, FIXED)], ..simple() }).is_none());
+    }
+
+    #[test]
+    fn a_failure_leaves_it_unproved() {
+        assert_eq!(shown(&Upgrade { works: false, ..simple() }), "package-lock.json: node_modules/carrier: the bundle-fix justification could not be established: scanner crashed");
+    }
+
+    #[test]
+    fn names_a_group_by_what_the_whole_search_learned() {
+        // Only the bundle of 1.0.5, read during the search, links the CVE to its GHSA.
+        let linked = Upgrade {
+            affecting: vec![("brace@5.0.9", "CVE-B"), ("brace@5.0.11", "GHSA-b+CVE-B")],
+            ..upgrade(vec![("1.0.0", LONG_AGO, VULNERABLE), ("1.0.5", LONG_AGO, "brace@5.0.11 minimatch@10.2.5"), ("1.1.0", YESTERDAY, FIXED)])
+        };
+        assert_eq!(shown(&linked), "brace* 5.0.9>5.0.12 (CVE-B GHSA-b)");
+    }
+
+    #[test]
+    fn replaced_copies_are_those_the_fix_was_for() {
+        let snapshot = snapshot_of(vec![("brace@5.0.9", vec![advisory(&["GHSA-brace", "CVE-1"], Source::Osv)]), ("brace@6.0.0", vec![])]);
+        assert_eq!(affected_versions(&snapshot, "brace", &texts(&["5.0.9", "6.0.0"]), &[snapshot.group("GHSA-brace")]).unwrap(), texts(&["5.0.9"]));
+    }
+}
