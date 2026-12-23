@@ -1,7 +1,8 @@
-#![dialect(Rust)]
 //! JavaScript's two orders of text. The original sorts with both, and its output shows it.
 
 use std::cmp::Ordering;
+use std::marker::Unconditional;
+use std::str::Chars;
 
 /// The order of `<` and of `sort()` without a comparator: by UTF-16 code units, which isn't the
 /// order of UTF-8 bytes once a character is outside the basic plane.
@@ -42,11 +43,11 @@ pub fn by_locale(left: &str, right: &str) -> Ordering {
     Ordering::Equal
 }
 
-fn compare_by(left: &str, right: &str, weight: fn(char) -> u32) -> Ordering {
-    let mut lefts = left.chars().map(weight).filter(is_weighted);
-    let mut rights = right.chars().map(weight).filter(is_weighted);
+fn compare_by<F: Fn(char) -> u32 + Drop + Unconditional>(left: &str, right: &str, weight: F) -> Ordering {
+    let mut lefts = left.chars();
+    let mut rights = right.chars();
     loop {
-        match (lefts.next(), rights.next()) {
+        match (next_weight(&mut lefts, &weight), next_weight(&mut rights, &weight)) {
             (None, None) => return Ordering::Equal,
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
@@ -62,8 +63,14 @@ fn compare_by(left: &str, right: &str, weight: fn(char) -> u32) -> Ordering {
 /// Control characters are ignored by the collation, so they have no weight.
 const IGNORED: u32 = 0;
 
-fn is_weighted(weight: &u32) -> bool {
-    *weight != IGNORED
+fn next_weight<F: Fn(char) -> u32 + Drop + Unconditional>(characters: &mut Chars<'_>, weight: &F) -> Option<u32> {
+    while let Some(c) = characters.next() {
+        let weight = weight(c);
+        if weight != IGNORED {
+            return Some(weight);
+        }
+    }
+    None
 }
 
 /// ASCII's punctuation and digits in the root collation's order, as Node 24 sorts them.

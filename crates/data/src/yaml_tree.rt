@@ -1,8 +1,8 @@
-#![dialect(Rust)]
 //! YAML's second step: tokens built into a tree of collections and values, each still with the
 //! spaces, comments and line ends around it. It follows the parser of the original's `yaml`
 //! package (2.9), misplaced tokens included: they stay in the tree, and the next step reports them.
 
+use pattern::Parts;
 use crate::failure::{fail, Outcome};
 use crate::yaml_tokens::{tokens, Kind};
 
@@ -18,7 +18,7 @@ pub struct Token<'a> {
 }
 
 /// An item of a collection, or a pair: what comes before it, its key, what comes between, its value.
-#[derive(Default)]
+#[derive(Default, Drop)]
 pub struct Item<'a> {
     pub start: Vec<Token<'a>>,
     pub is_explicit: bool,
@@ -27,12 +27,14 @@ pub struct Item<'a> {
     pub value: Option<Box<Tree<'a>>>,
 }
 
+#[derive(Drop)]
 pub struct Tree<'a> {
     pub offset: usize,
     pub indent: usize,
     pub shape: Shape<'a>,
 }
 
+#[derive(Drop)]
 pub enum Shape<'a> {
     /// An alias, or a plain or quoted scalar, with what follows it on its line.
     Flow { kind: Kind, text: &'a str, end: Option<Vec<Token<'a>>> },
@@ -101,6 +103,7 @@ pub fn trees(text: &str) -> Outcome<Vec<Tree<'_>>> {
     Ok(parser.out)
 }
 
+#[derive(Drop)]
 struct Parser<'a> {
     /// Whether spaces and `-` still count as indentation.
     is_at_new_line: bool,
@@ -176,12 +179,12 @@ impl<'a> Parser<'a> {
         if kind == Kind::Scalar {
             self.is_at_new_line = false;
             self.step();
-            self.offset += text.len();
+            self.offset = self.offset.saturating_add(text.len());
             return;
         }
         if kind == Kind::Error {
             self.out.push(self.error(format!("Not a YAML token: {}", text)));
-            self.offset += text.len();
+            self.offset = self.offset.saturating_add(text.len());
             return;
         }
         self.step();
@@ -192,18 +195,18 @@ impl<'a> Parser<'a> {
             }
             Kind::Space => {
                 if self.is_at_new_line && text.starts_with(' ') {
-                    self.indent += text.len();
+                    self.indent = self.indent.saturating_add(text.len());
                 }
             }
             Kind::ExplicitKey | Kind::MapValue | Kind::SeqItem => {
                 if self.is_at_new_line {
-                    self.indent += text.len();
+                    self.indent = self.indent.saturating_add(text.len());
                 }
             }
             Kind::DocumentMode | Kind::FlowErrorEnd => return,
             _ => self.is_at_new_line = false,
         }
-        self.offset += text.len();
+        self.offset = self.offset.saturating_add(text.len());
     }
 
     fn token(&self) -> Token<'a> {
@@ -713,11 +716,10 @@ impl<'a> Parser<'a> {
 
     /// Takes a new map's start from what its parent, the `depth`th from the innermost, has read.
     fn take_start_from_parent(&mut self, depth: usize) -> Vec<Token<'a>> {
-        let at = match self.stack.len().checked_sub(depth) {
-            Some(at) => at,
-            None => return Vec::new(),
+        let Some(parent) = self.stack.len().checked_sub(depth).and_then(|at| self.stack.get_mut(at)) else {
+            return Vec::new();
         };
-        match &mut self.stack[at].shape {
+        match &mut parent.shape {
             Shape::Document { start, .. } => take_key_start(start),
             Shape::Map(items) => match items.last_mut() {
                 Some(last) => take_key_start(last.separator.as_mut().unwrap_or(&mut last.start)),
@@ -754,7 +756,7 @@ fn add_filler<'a>(items: &mut Vec<Item<'a>>, token: Token<'a>, indent: usize) {
     last.start.push(token);
     let is_indented_comment = token.kind == Kind::Comment
         && token.indent > indent
-        && last.start[..last.start.len() - 1].iter().all(|before| before.kind == Kind::Newline || before.kind == Kind::Space);
+        && last.start.part(0, last.start.len() - 1).iter().all(|before| before.kind == Kind::Newline || before.kind == Kind::Space);
     if !is_indented_comment || items.len() < 2 {
         return;
     }

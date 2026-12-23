@@ -1,4 +1,3 @@
-#![dialect(Rust)]
 //! YAML documents as the original's `yaml` package (2.9) reads them: the same problems, the same
 //! comment beside a value and, in bytes, the same positions, which edits rely on.
 //!
@@ -6,8 +5,10 @@
 //! dates, merges, sets and ordered maps; and, for a document's value, a collection as a key. No
 //! workflow or configuration has a use for them.
 
+use pattern::Parts;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::toml::whole_number;
 use crate::failure::{fail, Outcome};
 use crate::json::{number_text, Json, Object};
 use crate::yaml_tokens::Kind;
@@ -16,18 +17,21 @@ use crate::yaml_tree::{trees, Item, Shape, Token, Tree};
 /// How many copies of what an anchor names may be made, as the original limits them.
 const ALIAS_LIMIT: usize = 100;
 
+#[derive(Drop)]
 pub struct Document {
     /// Nothing when the text has no document at all.
     pub contents: Option<Node>,
     problems: Vec<Problem>,
 }
 
+#[derive(Drop)]
 struct Problem {
     line: usize,
     column: usize,
     message: String,
 }
 
+#[derive(Drop)]
 pub struct Node {
     /// Unique in its document, and in the order nodes are read.
     pub id: usize,
@@ -42,6 +46,7 @@ pub struct Node {
     full_end: usize,
 }
 
+#[derive(Drop)]
 pub enum Content {
     /// Null, a boolean, a number or a text.
     Scalar(Json),
@@ -51,6 +56,7 @@ pub enum Content {
     Alias(String),
 }
 
+#[derive(Drop)]
 pub struct Pair {
     pub key: Node,
     pub value: Option<Node>,
@@ -139,17 +145,18 @@ pub fn parse(text: &str) -> Outcome<Json> {
 }
 
 fn problem(text: &str, offset: usize, message: &str) -> Problem {
-    let before = &text.as_bytes()[..offset.min(text.len())];
+    let before = text.as_bytes().part(0, offset.min(text.len()));
     let line_start = before.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
     Problem {
-        line: 1 + before.iter().filter(|b| **b == b'\n').count(),
-        column: 1 + String::from_utf8_lossy(&before[line_start..]).chars().count(),
+        line: before.iter().filter(|b| **b == b'\n').count().saturating_add(1),
+        column: String::from_utf8_lossy(before.rest(line_start)).chars().count().saturating_add(1),
         message: message.to_string(),
     }
 }
 
 // ---- Aliases and values ----
 
+#[derive(Drop)]
 pub struct Aliases<'n> {
     targets: BTreeMap<usize, &'n Node>,
 }
@@ -191,6 +198,7 @@ impl<'n> Aliases<'n> {
     }
 }
 
+#[derive(Drop)]
 struct Copies {
     count: usize,
     /// How many copies its own aliases already make of something; 0 until it's needed.
@@ -198,6 +206,7 @@ struct Copies {
     value: Option<Json>,
 }
 
+#[derive(Drop)]
 struct Values<'n> {
     aliases: Aliases<'n>,
     copies: BTreeMap<usize, Copies>,
@@ -261,9 +270,9 @@ impl<'n> Values<'n> {
             Some(copies) => copies,
             None => return fail(format!("the anchor {} was never read", name)),
         };
-        copies.count += 1;
+        copies.count = copies.count.saturating_add(1);
         copies.inner = inner;
-        if copies.count * copies.inner > ALIAS_LIMIT {
+        if copies.count.saturating_mul(copies.inner) > ALIAS_LIMIT {
             return fail("Excessive alias count indicates a resource exhaustion attack".to_string());
         }
         match &copies.value {
@@ -276,7 +285,7 @@ impl<'n> Values<'n> {
         match &node.content {
             Content::Scalar(_) => 1,
             Content::Alias(_) => match self.aliases.resolve(node).and_then(|target| self.copies.get(&target.id)) {
-                Some(copies) => copies.count * copies.inner,
+                Some(copies) => copies.count.saturating_mul(copies.inner),
                 None => 0,
             },
             Content::Seq(items) => items.iter().map(|item| self.copies_in(item)).max().unwrap_or(0),
@@ -304,6 +313,7 @@ const BLOCK_IN_FLOW: &str = "Block collections are not allowed within flow colle
 const DUPLICATE_KEY: &str = "Map keys must be unique";
 const ONE_LINE_PAIR: &str = "Implicit keys of flow sequence pairs need to be on a single line";
 
+#[derive(Drop)]
 struct Composer<'a> {
     text: &'a str,
     problems: Vec<(usize, String)>,
@@ -315,6 +325,7 @@ struct Composer<'a> {
 }
 
 /// What comes before a node: its indicator, anchor, tag and comment.
+#[derive(Drop)]
 struct Props<'a> {
     comma: Option<Token<'a>>,
     found: Option<Token<'a>>,
@@ -327,6 +338,7 @@ struct Props<'a> {
     end: usize,
 }
 
+#[derive(Drop)]
 struct Rules {
     /// The kind of flow collection it's in, if any.
     flow: Option<&'static str>,
@@ -376,7 +388,7 @@ fn spans_lines(tree: &Tree) -> bool {
 
 /// A comment without its `#`; one that says nothing is still a comment.
 fn comment_text(token: &Token) -> String {
-    let text = &token.text[1..];
+    let text = token.text.rest(1);
     if text.is_empty() { " ".to_string() } else { text.to_string() }
 }
 
@@ -387,10 +399,10 @@ fn empty_position(offset: usize, before: &[Token]) -> usize {
         Some(last) => last + 1,
         None => 0,
     };
-    let blank: usize = before[from..].iter().map(|token| token.text.len()).sum();
-    let mut position = offset - blank;
+    let blank: usize = before.rest(from).iter().map(|token| token.text.len()).sum();
+    let mut position = offset.saturating_sub(blank);
     if from > 0 {
-        position += before[from..].iter().take_while(|token| token.kind == Kind::Space).map(|token| token.text.len()).sum::<usize>();
+        position = position.saturating_add(before.rest(from).iter().take_while(|token| token.kind == Kind::Space).map(|token| token.text.len()).sum::<usize>());
     }
     position
 }
@@ -412,7 +424,7 @@ impl<'a> Composer<'a> {
     fn node(&mut self, content: Content, start: usize, end: usize, full_end: usize) -> Node {
         // Collections get theirs once their items have them.
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         Node { id, content, anchor: None, comment: None, start, end, full_end }
     }
 
@@ -447,7 +459,7 @@ impl<'a> Composer<'a> {
                 }
                 Shape::DocumentEnd { text, end } => {
                     if has_document {
-                        self.end(end, tree.offset + text.len(), true);
+                        self.end(end, tree.offset.saturating_add(text.len()), true);
                     } else {
                         self.report(tree.offset, "Unexpected doc-end without preceding document");
                     }
@@ -475,7 +487,7 @@ impl<'a> Composer<'a> {
                 let numbers: Vec<&str> = parts[1].split('.').collect();
                 let is_version = numbers.len() == 2 && numbers.iter().all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
                 if !is_version {
-                    self.report(token.offset + 6, &format!("Unsupported YAML version {}", parts[1]));
+                    self.report(token.offset.saturating_add(6), &format!("Unsupported YAML version {}", parts[1]));
                 }
             }
             _ => {}
@@ -524,7 +536,7 @@ impl<'a> Composer<'a> {
                 }
                 _ => self.report(token.offset, &format!("Unexpected {} at node end", token.kind.name())),
             }
-            offset += token.text.len();
+            offset = offset.saturating_add(token.text.len());
         }
         (if comment.is_empty() { None } else { Some(comment) }, offset)
     }
@@ -536,7 +548,7 @@ impl<'a> Composer<'a> {
         let mut needs_space = false;
         let mut tab: Option<Token<'a>> = None;
         let mut start: Option<usize> = None;
-        let end = tokens.last().map_or(rules.offset, |last| last.offset + last.text.len());
+        let end = tokens.last().map_or(rules.offset, |last| last.offset.saturating_add(last.text.len()));
         let mut props = Props {
             comma: None,
             found: None,
@@ -689,7 +701,7 @@ impl<'a> Composer<'a> {
             if anchor.text.len() == 1 {
                 self.report(anchor.offset, "Anchor cannot be an empty string");
             }
-            node.anchor = Some(anchor.text[1..].to_string());
+            node.anchor = Some(anchor.text.rest(1).to_string());
         }
     }
 
@@ -697,9 +709,9 @@ impl<'a> Composer<'a> {
         if text.len() == 1 {
             self.report(offset, "Alias cannot be an empty string");
         }
-        let own_end = offset + text.len();
+        let own_end = offset.saturating_add(text.len());
         let (comment, full_end) = self.end(end, own_end, true);
-        let mut node = self.node(Content::Alias(text[1..].to_string()), offset, own_end, full_end);
+        let mut node = self.node(Content::Alias(text.rest(1).to_string()), offset, own_end, full_end);
         node.comment = comment;
         node
     }
@@ -753,7 +765,7 @@ impl<'a> Composer<'a> {
             Kind::DoubleQuoted => self.double_quoted(offset, text),
             _ => self.plain(offset, text),
         };
-        let own_end = offset + text.len();
+        let own_end = offset.saturating_add(text.len());
         let (comment, full_end) = self.end(end, own_end, true);
         let value = self.tagged(value, kind == Kind::Scalar, tag);
         let mut node = self.node(Content::Scalar(value), offset, own_end, full_end);
@@ -803,28 +815,28 @@ impl<'a> Composer<'a> {
     }
 
     fn single_quoted(&mut self, offset: usize, text: &str) -> String {
-        let inner = match text[1..].strip_suffix('\'') {
+        let inner = match text.rest(1).strip_suffix('\'') {
             Some(inner) => inner,
             None => {
-                self.report(offset + text.len(), "Missing closing 'quote");
-                &text[1..]
+                self.report(offset.saturating_add(text.len()), "Missing closing 'quote");
+                text.rest(1)
             }
         };
         unfolded(inner).replace("''", "'")
     }
 
     fn double_quoted(&mut self, offset: usize, text: &str) -> String {
-        let inner = match text[1..].strip_suffix('"') {
+        let inner = match text.rest(1).strip_suffix('"') {
             Some(inner) => inner,
             None => {
-                self.report(offset + text.len(), "Missing closing \"quote");
-                &text[1..]
+                self.report(offset.saturating_add(text.len()), "Missing closing \"quote");
+                text.rest(1)
             }
         };
         match unescaped(inner) {
             Ok(value) => value,
             Err((at, message)) => {
-                self.report(offset + 1 + at, &message);
+                self.report(offset.saturating_add(1).saturating_add(at), &message);
                 String::new()
             }
         }
@@ -833,8 +845,8 @@ impl<'a> Composer<'a> {
     fn block_scalar(&mut self, tree: &Tree<'a>, header: &[Token<'a>], text: &str, tag: Option<Token<'a>>) -> Node {
         let start = tree.offset;
         let (style, comment, header_length) = self.block_header(start, header);
-        let end = start + header_length + text.len();
-        let value = self.block_text(start + header_length, tree.indent, &style, text);
+        let end = start.saturating_add(header_length).saturating_add(text.len());
+        let value = self.block_text(start.saturating_add(header_length), tree.indent, &style, text);
         let value = self.tagged(value, false, tag);
         let mut node = self.node(Content::Scalar(value), start, end, end);
         node.comment = comment;
@@ -849,7 +861,7 @@ impl<'a> Composer<'a> {
             match c {
                 '-' | '+' if style.chomp.is_none() => style.chomp = Some(c),
                 '1'..='9' if style.indent == 0 => style.indent = c.to_digit(10).unwrap_or(0) as usize,
-                _ => extra = extra.or(Some(offset + i)),
+                _ => extra = extra.or(Some(offset.saturating_add(i))),
             }
         }
         if let Some(at) = extra {
@@ -859,14 +871,14 @@ impl<'a> Composer<'a> {
         let mut comment = None;
         let mut length = text.len();
         for token in header.iter().skip(1) {
-            length += token.text.len();
+            length = length.saturating_add(token.text.len());
             match token.kind {
                 Kind::Space => has_space = true,
                 Kind::Comment => {
                     if !has_space {
                         self.report(token.offset, COMMENT_SPACE);
                     }
-                    let text = &token.text[1..];
+                    let text = token.text.rest(1);
                     comment = if text.is_empty() { None } else { Some(text.to_string()) };
                 }
                 _ => {}
@@ -885,18 +897,18 @@ impl<'a> Composer<'a> {
             return if keeps { "\n".repeat(lines.len().saturating_sub(1).max(1)) } else { String::new() };
         }
         let mut offset = offset;
-        let mut trim = parent_indent + style.indent;
+        let mut trim = parent_indent.saturating_add(style.indent);
         let mut content_from = 0;
-        for (i, line) in lines[..blank_from].iter().enumerate() {
+        for (i, line) in lines.part(0, blank_from).iter().enumerate() {
             if is_blank(line) {
                 if style.indent == 0 {
                     trim = trim.max(line.indent);
                 }
-                offset += line.indent + line.content.len() + 1;
+                offset = offset.saturating_add(line.indent).saturating_add(line.content.len()).saturating_add(1);
                 continue;
             }
             if line.indent < trim {
-                self.report(offset + line.indent, "Block scalars with more-indented leading empty lines must use an explicit indentation indicator");
+                self.report(offset.saturating_add(line.indent), "Block scalars with more-indented leading empty lines must use an explicit indentation indicator");
             }
             if style.indent == 0 {
                 trim = line.indent;
@@ -908,24 +920,24 @@ impl<'a> Composer<'a> {
             break;
         }
         // Blank lines at the end that are indented further are content too.
-        let content_to = lines[blank_from..].iter().rposition(|line| line.indent > trim).map_or(blank_from, |last| blank_from + last + 1);
+        let content_to = lines.rest(blank_from).iter().rposition(|line| line.indent > trim).map_or(blank_from, |last| blank_from.saturating_add(last).saturating_add(1));
         let rest = |line: &Line| " ".repeat(line.indent.saturating_sub(trim));
         let mut value = String::new();
-        for line in &lines[..content_from] {
+        for line in lines.part(0, content_from) {
             value.push_str(&rest(line));
             value.push('\n');
         }
         let mut separator = "";
         let mut was_further_in = false;
-        for line in &lines[content_from..content_to] {
+        for line in lines.part(content_from, content_to) {
             let content = line.content.strip_suffix('\r').unwrap_or(line.content);
             let mut indent = line.indent;
             if !content.is_empty() && indent < trim {
                 let source = if style.indent > 0 { "explicit indentation indicator" } else { "first line" };
-                self.report(offset + indent, &format!("Block scalar lines must not be less indented than their {}", source));
+                self.report(offset.saturating_add(indent), &format!("Block scalar lines must not be less indented than their {}", source));
                 indent = 0;
             }
-            offset += line.indent + line.content.len() + 1;
+            offset = offset.saturating_add(line.indent).saturating_add(line.content.len()).saturating_add(1);
             let is_further_in = indent > trim || content.starts_with('\t');
             if !style.is_folded || is_further_in {
                 if style.is_folded {
@@ -956,7 +968,7 @@ impl<'a> Composer<'a> {
         match style.chomp {
             Some('-') => {}
             Some(_) => {
-                for line in &lines[content_to..] {
+                for line in lines.rest(content_to) {
                     value.push('\n');
                     value.push_str(&rest(line));
                 }
@@ -1087,7 +1099,7 @@ impl<'a> Composer<'a> {
 
     /// Whether more than 1024 characters, counted as JavaScript does, separate two positions.
     fn is_far(&self, from: usize, to: usize) -> bool {
-        to > from + 1024 && self.text[from..to].encode_utf16().count() > 1024
+        to > from.saturating_add(1024) && self.text.part(from, to).encode_utf16().count() > 1024
     }
 
     fn block_seq(&mut self, tree: &Tree<'a>, items: &[Item<'a>]) -> Node {
@@ -1125,7 +1137,7 @@ impl<'a> Composer<'a> {
         let mut pairs: Vec<Pair> = Vec::new();
         let mut nodes: Vec<Node> = Vec::new();
         let mut keys = BTreeSet::new();
-        let mut offset = tree.offset + open.text.len();
+        let mut offset = tree.offset.saturating_add(open.text.len());
         for (i, item) in items.iter().enumerate() {
             let key = item.key.as_deref();
             let value = item.value.as_deref();
@@ -1137,7 +1149,7 @@ impl<'a> Composer<'a> {
             }
             if props.found.is_none() {
                 if props.anchor.is_none() && props.tag.is_none() && item.separator.is_none() && value.is_none() {
-                    if i < items.len() - 1 && (i > 0 || props.comma.is_none()) {
+                    if i < items.len().saturating_sub(1) && (i > 0 || props.comma.is_none()) {
                         self.report(props.start, &format!("Unexpected empty item in {}", name));
                     }
                     offset = props.end;
@@ -1185,8 +1197,8 @@ impl<'a> Composer<'a> {
         let mut own_end = offset;
         match end.first() {
             Some(close) if close.text == expected => {
-                own_end = close.offset + close.text.len();
-                rest = &end[1..];
+                own_end = close.offset.saturating_add(close.text.len());
+                rest = end.rest(1);
             }
             first => {
                 let what = if is_map { "Flow map" } else { "Flow sequence" };
@@ -1196,7 +1208,7 @@ impl<'a> Composer<'a> {
                     format!("{} in block collection must be sufficiently indented and end with a {}", what, expected)
                 };
                 if first.is_some_and(|close| close.text.len() == 1) {
-                    rest = &end[1..];
+                    rest = end.rest(1);
                 }
                 self.report(offset, &message);
             }
@@ -1265,7 +1277,7 @@ impl<'a> Composer<'a> {
 /// `a, # comment`: the comment after an item's comma is that item's, not the next one's.
 fn move_comment_to(last: Option<&mut Node>, start: &[Token], props: &mut Props) {
     let comment = match start.iter().find(|token| token.kind != Kind::Comma && token.kind != Kind::Space) {
-        Some(token) if token.kind == Kind::Comment => &token.text[1..],
+        Some(token) if token.kind == Kind::Comment => token.text.rest(1),
         _ => return,
     };
     if comment.is_empty() || props.comment.is_empty() {
@@ -1277,6 +1289,7 @@ fn move_comment_to(last: Option<&mut Node>, start: &[Token], props: &mut Props) 
     props.comment = props.comment.get(comment.len() + 1..).unwrap_or("").to_string();
 }
 
+#[derive(Drop)]
 struct BlockStyle {
     is_folded: bool,
     /// How much further in than its parent it says it is; 0 when it doesn't.
@@ -1284,6 +1297,7 @@ struct BlockStyle {
     chomp: Option<char>,
 }
 
+#[derive(Drop)]
 struct Line<'a> {
     indent: usize,
     content: &'a str,
@@ -1291,7 +1305,7 @@ struct Line<'a> {
 
 fn line_of(line: &str) -> Line<'_> {
     let content = line.trim_start_matches(' ');
-    Line { indent: line.len() - content.len(), content }
+    Line { indent: line.len().saturating_sub(content.len()), content }
 }
 
 /// A plain scalar's value by how it's written, as YAML 1.2's core schema says.
@@ -1309,18 +1323,18 @@ fn plain_value(text: &str) -> Json {
     if let Some(digits) = text.strip_prefix("0x") {
         return based(digits, 16).unwrap_or(Json::text(text));
     }
-    let (sign, unsigned) = match text.strip_prefix('-') {
-        Some(rest) => (-1.0, rest),
-        None => (1.0, text.strip_prefix('+').unwrap_or(text)),
+    let (is_negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
     };
     if matches!(unsigned, ".inf" | ".Inf" | ".INF") {
-        return Json::Number(sign * f64::INFINITY);
+        return Json::Number(if is_negative { f64::NEG_INFINITY } else { f64::INFINITY });
     }
     if !is_decimal(unsigned) {
         return Json::text(text);
     }
     match unsigned.parse::<f64>() {
-        Ok(value) => Json::Number(sign * value),
+        Ok(value) => Json::Number(if is_negative { -value } else { value }),
         Err(_) => Json::text(text),
     }
 }
@@ -1357,7 +1371,7 @@ fn based(digits: &str, base: u32) -> Option<Json> {
     if digits.is_empty() || !digits.chars().all(|c| c.is_digit(base)) {
         return None;
     }
-    Some(Json::Number(digits.chars().fold(0.0, |sum: f64, c: char| sum * base as f64 + c.to_digit(base).unwrap_or(0) as f64)))
+    Some(Json::Number(whole_number(digits, base)))
 }
 
 fn is_line_space(c: char) -> bool {
@@ -1367,15 +1381,13 @@ fn is_line_space(c: char) -> bool {
 /// A scalar's lines joined: one line end is a space, and each one after it a line end.
 fn unfolded(text: &str) -> String {
     let lines: Vec<&str> = text.split('\n').collect();
-    if lines.len() == 1 {
+    let [first, middle @ .., last] = lines.as_slice() else {
         return text.to_string();
-    }
-    let without_return = |line: &'_ str| line.strip_suffix('\r').unwrap_or(line).to_string();
-    let mut out = without_return(lines[0]).trim_end_matches(is_line_space).to_string();
+    };
+    let mut out = without_return(first).trim_end_matches(is_line_space).to_string();
     let mut separator = " ";
-    for line in &lines[1..lines.len() - 1] {
-        let line = without_return(line);
-        let line = line.trim_matches(is_line_space);
+    for line in middle {
+        let line = without_return(line).trim_matches(is_line_space);
         if line.is_empty() {
             if separator == "\n" {
                 out.push('\n');
@@ -1389,8 +1401,12 @@ fn unfolded(text: &str) -> String {
         }
     }
     out.push_str(separator);
-    out.push_str(lines[lines.len() - 1].trim_start_matches(is_line_space));
+    out.push_str(last.trim_start_matches(is_line_space));
     out
+}
+
+fn without_return(line: &str) -> &str {
+    line.strip_suffix('\r').unwrap_or(line)
 }
 
 /// The text between double quotes; or where an escape is wrong, and how.
@@ -1400,15 +1416,15 @@ fn unescaped(text: &str) -> Result<String, (usize, String)> {
     let is_space = |at: usize| matches!(byte(at), Some(b' ' | b'\t'));
     let mut out = String::new();
     let mut at = 0;
-    while at < bytes.len() {
-        let is_return = byte(at) == Some(b'\r') && byte(at + 1) == Some(b'\n');
-        match bytes[at] {
+    while let Some(next) = byte(at) {
+        let is_return = next == b'\r' && byte(at + 1) == Some(b'\n');
+        match next {
             _ if is_return => at += 1,
             b'\n' => {
-                let mut line_ends = 0;
+                let mut line_ends: usize = 0;
                 at += 1;
                 while is_space(at) || byte(at) == Some(b'\n') || (byte(at) == Some(b'\r') && byte(at + 1) == Some(b'\n')) {
-                    line_ends += if byte(at) == Some(b'\n') { 1 } else { 0 };
+                    line_ends = line_ends.saturating_add(if byte(at) == Some(b'\n') { 1 } else { 0 });
                     at += 1;
                 }
                 out.push_str(&if line_ends == 0 { " ".to_string() } else { "\n".repeat(line_ends) });
@@ -1420,18 +1436,18 @@ fn unescaped(text: &str) -> Result<String, (usize, String)> {
                 }
                 let ends_line = byte(at) == Some(b'\n') || (byte(at) == Some(b'\r') && byte(at + 1) == Some(b'\n'));
                 if !ends_line {
-                    out.push_str(&text[start..at]);
+                    out.push_str(text.part(start, at));
                 }
             }
             b'\\' => at = unescape_one(text, at, &mut out)?,
             _ => {
                 let start = at;
-                while at < bytes.len() && !matches!(bytes[at], b'\r' | b'\n' | b' ' | b'\t' | b'\\') {
+                while byte(at).is_some_and(|b| !matches!(b, b'\r' | b'\n' | b' ' | b'\t' | b'\\')) {
                     at += 1;
                 }
                 // A return that doesn't end a line.
                 at = at.max(start + 1);
-                out.push_str(&text[start..at]);
+                out.push_str(text.part(start, at));
             }
         }
     }
@@ -1440,7 +1456,7 @@ fn unescaped(text: &str) -> Result<String, (usize, String)> {
 
 /// Reads the escape at `at` into `out`, and gives where it ends.
 fn unescape_one(text: &str, at: usize, out: &mut String) -> Result<usize, (usize, String)> {
-    let rest = &text[at + 1..];
+    let rest = text.rest(at.saturating_add(1));
     let escaped = rest.chars().next();
     let length = match escaped {
         Some('x') => 2,
@@ -1467,30 +1483,30 @@ fn unescape_one(text: &str, at: usize, out: &mut String) -> Result<usize, (usize
             let invalid = || (at, format!("Invalid escape sequence \\{}", rest.chars().take(length + 1).collect::<String>()));
             let code = hex(rest, 1, length).ok_or_else(invalid)?;
             // Two escapes can make one character, the way JavaScript writes it.
-            if (0xd800..0xdc00).contains(&code) && length == 4 && rest[5..].starts_with("\\u") {
+            if (0xd800..0xdc00).contains(&code) && length == 4 && rest.rest(5).starts_with("\\u") {
                 let second = hex(rest, 7, 4).unwrap_or(0);
                 if (0xdc00..0xe000).contains(&second) {
                     out.push(char::from_u32(0x10000 + ((code - 0xd800) << 10) + (second - 0xdc00)).ok_or_else(invalid)?);
-                    return Ok(at + 12);
+                    return Ok(at.saturating_add(12));
                 }
             }
             out.push(char::from_u32(code).ok_or_else(invalid)?);
-            return Ok(at + 2 + length);
+            return Ok(at.saturating_add(2).saturating_add(length));
         }
         _ if rest.starts_with('\n') || rest.starts_with("\r\n") => {
             // The next line goes on right here, without its indent.
             let next = if rest.starts_with('\n') { 1 } else { 2 };
-            let spaces = rest[next..].bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
-            return Ok(at + 1 + next + spaces);
+            let spaces = rest.rest(next).bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+            return Ok(at.saturating_add(1).saturating_add(next).saturating_add(spaces));
         }
         other => return Err((at, format!("Invalid escape sequence \\{}", other.map_or(String::new(), |c| c.to_string())))),
     };
     out.push(c);
-    Ok(at + 2)
+    Ok(at.saturating_add(2))
 }
 
 fn hex(text: &str, from: usize, length: usize) -> Option<u32> {
-    let digits = text.get(from..from + length)?;
+    let digits = text.get(from..from.saturating_add(length))?;
     if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -1501,12 +1517,12 @@ fn hex(text: &str, from: usize, length: usize) -> Option<u32> {
 fn percent_decoded(text: &str) -> Option<String> {
     let mut bytes = Vec::new();
     let mut at = 0;
-    while at < text.len() {
-        if text.as_bytes()[at] == b'%' {
-            bytes.push(hex(text, at + 1, 2)? as u8);
+    while let Some(byte) = text.as_bytes().get(at).copied() {
+        if byte == b'%' {
+            bytes.push(u8::try_from(hex(text, at + 1, 2)?).ok()?);
             at += 3;
         } else {
-            bytes.push(text.as_bytes()[at]);
+            bytes.push(byte);
             at += 1;
         }
     }

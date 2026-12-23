@@ -1,8 +1,8 @@
-#![dialect(Rust)]
 //! TOML, read as the original's `smol-toml` package (1.9) does: the same files are refused, and a
 //! value is the same except for dates, which nothing uses and come out as null. Keys come out
 //! sorted, not in the file's order.
 
+use pattern::Parts;
 use std::collections::BTreeMap;
 
 use crate::failure::{fail, Outcome};
@@ -71,6 +71,7 @@ enum Kind {
     BeforeList,
 }
 
+#[derive(Drop)]
 struct Entry {
     kind: Kind,
     /// Whether it was defined itself, not just named on the way to another.
@@ -78,6 +79,7 @@ struct Entry {
     held: Held,
 }
 
+#[derive(Drop)]
 enum Held {
     Value(Json),
     Table(Table),
@@ -88,8 +90,10 @@ type Table = BTreeMap<String, Entry>;
 
 /// Defines `key` in `table`, creating the tables on its way; false when TOML doesn't allow it.
 fn define(table: &mut Table, key: &[String], kind: Kind, value: Json) -> bool {
-    let name = &key[0];
-    let is_last = key.len() == 1;
+    let Some((name, inside)) = key.split_first() else {
+        return false;
+    };
+    let is_last = inside.is_empty();
     let existed = table.contains_key(name);
     if !existed {
         let own = if !is_last && kind == Kind::List { Kind::BeforeList } else { kind };
@@ -107,9 +111,9 @@ fn define(table: &mut Table, key: &[String], kind: Kind, value: Json) -> bool {
             return false;
         }
         return match &mut entry.held {
-            Held::Table(next) => define(next, &key[1..], kind, value),
+            Held::Table(next) => define(next, inside, kind, value),
             Held::Tables(tables) => match tables.last_mut() {
-                Some(next) => define(next, &key[1..], kind, value),
+                Some(next) => define(next, inside, kind, value),
                 None => false,
             },
             Held::Value(_) => false,
@@ -168,6 +172,7 @@ fn to_json(table: Table) -> Json {
 
 // ---- Reading ----
 
+#[derive(Drop)]
 struct Reader<'a> {
     bytes: &'a [u8],
     text: &'a str,
@@ -177,12 +182,12 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn refuse<T>(&self, at: usize, problem: &str) -> Outcome<T> {
-        let line = 1 + self.bytes[..at.min(self.bytes.len())].iter().filter(|b| **b == b'\n').count();
+        let line = self.bytes.iter().take(at).filter(|b| **b == b'\n').count().saturating_add(1);
         fail(format!("invalid TOML: {} (line {})", problem, line))
     }
 
     fn byte(&self, ahead: usize) -> Option<u8> {
-        self.bytes.get(self.at + ahead).copied()
+        self.bytes.get(self.at.saturating_add(ahead)).copied()
     }
 
     fn peek(&self) -> Option<u8> {
@@ -193,7 +198,7 @@ impl<'a> Reader<'a> {
         if self.peek() != Some(expected) {
             return self.refuse(self.at, &format!("a {} is missing", expected as char));
         }
-        self.at += 1;
+        self.at = self.at.saturating_add(1);
         Ok(())
     }
 
@@ -203,7 +208,7 @@ impl<'a> Reader<'a> {
 
     fn skip_spaces(&mut self) {
         while matches!(self.peek(), Some(b' ' | b'\t')) {
-            self.at += 1;
+            self.at = self.at.saturating_add(1);
         }
     }
 
@@ -219,7 +224,7 @@ impl<'a> Reader<'a> {
             if is_control(byte) {
                 return self.refuse(self.at, "a control character in a comment");
             }
-            self.at += 1;
+            self.at = self.at.saturating_add(1);
         }
         Ok(())
     }
@@ -232,7 +237,7 @@ impl<'a> Reader<'a> {
             if !across_lines || !self.at_newline() {
                 return Ok(());
             }
-            self.at += if self.peek() == Some(b'\r') { 2 } else { 1 };
+            self.at = self.at.saturating_add(if self.peek() == Some(b'\r') { 2 } else { 1 });
         }
     }
 
@@ -251,19 +256,19 @@ impl<'a> Reader<'a> {
                 _ => {
                     let start = self.at;
                     while matches!(self.peek(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_')) {
-                        self.at += 1;
+                        self.at = self.at.saturating_add(1);
                     }
                     if self.at == start {
                         return self.refuse(start, "a key can't be read");
                     }
-                    names.push(self.text[start..self.at].to_string());
+                    names.push(self.text.part(start, self.at).to_string());
                 }
             }
             self.skip_spaces();
             match self.peek() {
-                Some(b'.') => self.at += 1,
+                Some(b'.') => self.at = self.at.saturating_add(1),
                 Some(byte) if byte == end => {
-                    self.at += 1;
+                    self.at = self.at.saturating_add(1);
                     return Ok(names);
                 }
                 _ => return self.refuse(self.at, "a key can't be read"),
@@ -278,9 +283,9 @@ impl<'a> Reader<'a> {
                 if self.depth == DEPTH_LIMIT {
                     return self.refuse(self.at, "values nested too deep");
                 }
-                self.depth += 1;
+                self.depth = self.depth.saturating_add(1);
                 let value = if self.peek() == Some(b'[') { self.list()? } else { self.inline_table()? };
-                self.depth -= 1;
+                self.depth = self.depth.saturating_sub(1);
                 Ok(value)
             }
             Some(b'"' | b'\'') => Ok(Json::Text(self.string()?)),
@@ -291,20 +296,20 @@ impl<'a> Reader<'a> {
     }
 
     fn word(&mut self, word: &str, value: Json) -> Outcome<Json> {
-        if !self.bytes[self.at..].starts_with(word.as_bytes()) {
+        if !self.bytes.rest(self.at).starts_with(word.as_bytes()) {
             return self.refuse(self.at, "a value can't be read");
         }
-        self.at += word.len();
+        self.at = self.at.saturating_add(word.len());
         Ok(value)
     }
 
     fn list(&mut self) -> Outcome<Json> {
-        self.at += 1;
+        self.at = self.at.saturating_add(1);
         let mut items = Vec::new();
         loop {
             self.skip_blank(true)?;
             if self.peek() == Some(b']') {
-                self.at += 1;
+                self.at = self.at.saturating_add(1);
                 return Ok(Json::List(items));
             }
             items.push(self.value(Some(b']'))?);
@@ -316,12 +321,12 @@ impl<'a> Reader<'a> {
     }
 
     fn inline_table(&mut self) -> Outcome<Json> {
-        self.at += 1;
+        self.at = self.at.saturating_add(1);
         let mut table = Table::new();
         loop {
             self.skip_blank(true)?;
             if self.peek() == Some(b'}') {
-                self.at += 1;
+                self.at = self.at.saturating_add(1);
                 return Ok(to_json(table));
             }
             let start = self.at;
@@ -342,11 +347,13 @@ impl<'a> Reader<'a> {
 
     fn string(&mut self) -> Outcome<String> {
         let start = self.at;
-        let quote = self.bytes[self.at];
+        let Some(quote) = self.peek() else {
+            return self.refuse(start, "a string is missing");
+        };
         let is_multiline = self.byte(1) == Some(quote) && self.byte(2) == Some(quote);
-        self.at += if is_multiline { 3 } else { 1 };
+        self.at = self.at.saturating_add(if is_multiline { 3 } else { 1 });
         if is_multiline && self.at_newline() {
-            self.at += if self.peek() == Some(b'\r') { 2 } else { 1 };
+            self.at = self.at.saturating_add(if self.peek() == Some(b'\r') { 2 } else { 1 });
         }
         let mut out = String::new();
         let mut plain = self.at;
@@ -356,30 +363,30 @@ impl<'a> Reader<'a> {
                 None => return self.refuse(start, "a string never ends"),
             };
             if is_multiline && self.at_newline() {
-                self.at += if byte == b'\r' { 2 } else { 1 };
+                self.at = self.at.saturating_add(if byte == b'\r' { 2 } else { 1 });
             } else if is_control(byte) {
                 return self.refuse(self.at, "a control character in a string");
             } else if byte == quote && !is_multiline {
-                out.push_str(&self.text[plain..self.at]);
-                self.at += 1;
+                out.push_str(self.text.part(plain, self.at));
+                self.at = self.at.saturating_add(1);
                 return Ok(out);
             } else if byte == quote && self.byte(1) == Some(quote) && self.byte(2) == Some(quote) {
                 // One or two more quotes belong to the text.
                 for _ in 0..2 {
                     if self.byte(3) == Some(quote) {
-                        self.at += 1;
+                        self.at = self.at.saturating_add(1);
                     }
                 }
-                out.push_str(&self.text[plain..self.at]);
-                self.at += 3;
+                out.push_str(self.text.part(plain, self.at));
+                self.at = self.at.saturating_add(3);
                 return Ok(out);
             } else if byte == b'\\' && quote == b'"' {
-                out.push_str(&self.text[plain..self.at]);
-                self.at += 1;
+                out.push_str(self.text.part(plain, self.at));
+                self.at = self.at.saturating_add(1);
                 self.escape(is_multiline, &mut out)?;
                 plain = self.at;
             } else {
-                self.at += 1;
+                self.at = self.at.saturating_add(1);
             }
         }
     }
@@ -392,12 +399,12 @@ impl<'a> Reader<'a> {
                 return self.refuse(start, "only the end of a line can be escaped with spaces");
             }
             while self.at_newline() {
-                self.at += if self.peek() == Some(b'\r') { 2 } else { 1 };
+                self.at = self.at.saturating_add(if self.peek() == Some(b'\r') { 2 } else { 1 });
                 self.skip_spaces();
             }
             return Ok(());
         }
-        let digits = match self.peek() {
+        let digits: usize = match self.peek() {
             Some(b'x') => 2,
             Some(b'u') => 4,
             Some(b'U') => 8,
@@ -407,13 +414,13 @@ impl<'a> Reader<'a> {
             Some(b'x' | b'u' | b'U') => {
                 let mut code = 0u32;
                 for i in 0..digits {
-                    let digit = match self.byte(1 + i).and_then(|b| (b as char).to_digit(16)) {
+                    let digit = match self.byte(i.saturating_add(1)).and_then(|b| (b as char).to_digit(16)) {
                         Some(digit) => digit,
                         None => return self.refuse(start, "an escape needs hexadecimal digits"),
                     };
                     code = (code << 4) | digit;
                 }
-                self.at += digits;
+                self.at = self.at.saturating_add(digits);
                 match char::from_u32(code) {
                     Some(c) => c,
                     None => return self.refuse(start, "an escape isn't a character"),
@@ -429,7 +436,7 @@ impl<'a> Reader<'a> {
             Some(b'\\') => '\\',
             _ => return self.refuse(start, "an escape isn't known"),
         };
-        self.at += 1;
+        self.at = self.at.saturating_add(1);
         out.push(c);
         Ok(())
     }
@@ -443,25 +450,25 @@ impl<'a> Reader<'a> {
             if is_end {
                 break;
             }
-            self.at += 1;
+            self.at = self.at.saturating_add(1);
         }
-        if is_date(&self.bytes[start..self.at]) {
+        if is_date(self.bytes.part(start, self.at)) {
             // `1979-05-27 07:32:00`: a space can stand between a date and its time.
-            let has_time = self.at - start == 10 && self.peek() == Some(b' ') && matches!(self.byte(1), Some(b'0'..=b'9'));
+            let has_time = self.at.saturating_sub(start) == 10 && self.peek() == Some(b' ') && matches!(self.byte(1), Some(b'0'..=b'9'));
             if has_time {
-                self.at += 1;
+                self.at = self.at.saturating_add(1);
                 while matches!(self.peek(), Some(b'0'..=b'9' | b':' | b'.' | b'+' | b'-' | b'Z' | b'z')) {
-                    self.at += 1;
+                    self.at = self.at.saturating_add(1);
                 }
             }
-            let is_valid = if self.at - start == 10 { true } else { is_time(&self.bytes[start + 11..self.at], true) };
+            let is_valid = if self.at.saturating_sub(start) == 10 { true } else { is_time(self.bytes.part(start.saturating_add(11), self.at), true) };
             return if is_valid { Ok(Json::Null) } else { self.refuse(start, "a date can't be read") };
         }
-        if self.bytes.get(start + 2) == Some(&b':') {
-            let is_valid = is_time(&self.bytes[start..self.at], false);
+        if self.bytes.get(start.saturating_add(2)) == Some(&b':') {
+            let is_valid = is_time(self.bytes.part(start, self.at), false);
             return if is_valid { Ok(Json::Null) } else { self.refuse(start, "a time can't be read") };
         }
-        match number(&self.bytes[start..self.at]) {
+        match number(self.bytes.part(start, self.at)) {
             Some(value) => Ok(Json::Number(value)),
             None => self.refuse(start, "a value can't be read"),
         }
@@ -481,16 +488,18 @@ fn two_digits(bytes: &[u8]) -> Option<u32> {
 
 /// `yyyy-mm-dd`, alone or before a `T`. As in JavaScript, any month can have 31 days.
 fn is_date(bytes: &[u8]) -> bool {
-    if bytes.len() < 10 || !bytes[..4].iter().all(|b| b.is_ascii_digit()) || bytes[4] != b'-' || bytes[7] != b'-' {
+    let [y1, y2, y3, y4, b'-', m1, m2, b'-', d1, d2, after @ ..] = bytes else {
         return false;
-    }
-    let is_day = matches!(two_digits(&bytes[5..7]), Some(1..=12)) && matches!(two_digits(&bytes[8..10]), Some(1..=31));
-    is_day && (bytes.len() == 10 || matches!(bytes[10], b'T' | b't'))
+    };
+    [*y1, *y2, *y3, *y4].iter().all(|b| b.is_ascii_digit())
+        && matches!(two_digits(&[*m1, *m2]), Some(1..=12))
+        && matches!(two_digits(&[*d1, *d2]), Some(1..=31))
+        && matches!(after.first(), None | Some(b'T' | b't'))
 }
 
 /// `hh:mm`, with seconds, a fraction and, after a date, an offset if they're there.
 fn is_time(bytes: &[u8], can_have_offset: bool) -> bool {
-    let is_part = |from: usize, most: u32| bytes.len() >= from + 2 && matches!(two_digits(&bytes[from..from + 2]), Some(n) if n <= most);
+    let is_part = |from: usize, most: u32| bytes.get(from..from.saturating_add(2)).and_then(two_digits).is_some_and(|n| n <= most);
     if !is_part(0, 23) || bytes.get(2) != Some(&b':') || !is_part(3, 59) {
         return false;
     }
@@ -502,67 +511,69 @@ fn is_time(bytes: &[u8], can_have_offset: bool) -> bool {
         at = 8;
     }
     if bytes.get(at) == Some(&b'.') {
-        let digits = bytes[at + 1..].iter().take_while(|b| b.is_ascii_digit()).count();
+        let digits = bytes.iter().skip(at + 1).take_while(|b| b.is_ascii_digit()).count();
         if digits == 0 {
             return false;
         }
-        at += 1 + digits;
+        at = at.saturating_add(1).saturating_add(digits);
     }
     match bytes.get(at) {
         None => true,
         Some(_) if !can_have_offset => false,
-        Some(b'Z' | b'z') => bytes.len() == at + 1,
-        Some(b'+' | b'-') => bytes.len() == at + 6 && is_part(at + 1, 23) && bytes[at + 3] == b':' && is_part(at + 4, 59),
+        Some(b'Z' | b'z') => bytes.len() == at.saturating_add(1),
+        Some(b'+' | b'-') => {
+            bytes.len() == at.saturating_add(6)
+                && is_part(at.saturating_add(1), 23)
+                && bytes.get(at.saturating_add(3)) == Some(&b':')
+                && is_part(at.saturating_add(4), 59)
+        }
         Some(_) => false,
     }
 }
 
 /// A whole number JavaScript holds exactly, or a float.
 fn number(bytes: &[u8]) -> Option<f64> {
-    let (sign, unsigned) = match bytes.first() {
-        Some(b'-') => (-1.0, &bytes[1..]),
-        Some(b'+') => (1.0, &bytes[1..]),
-        _ => (1.0, bytes),
+    let (is_negative, unsigned) = match bytes {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, bytes),
     };
     let has_sign = unsigned.len() < bytes.len();
     if unsigned == b"inf" {
-        return Some(sign * f64::INFINITY);
+        return Some(if is_negative { f64::NEG_INFINITY } else { f64::INFINITY });
     }
     if unsigned == b"nan" {
         return Some(f64::NAN);
     }
-    if unsigned.len() > 2 && unsigned[0] == b'0' && !has_sign {
-        let base = match unsigned[1] {
-            b'x' => 16,
-            b'o' => 8,
-            b'b' => 2,
-            _ => 10,
-        };
-        if base != 10 {
-            let digits = plain_digits(&unsigned[2..], base)?;
-            let value = digits.chars().fold(0.0, |sum: f64, c: char| sum * base as f64 + c.to_digit(base).unwrap_or(0) as f64);
-            return if value <= MAX_SAFE_INTEGER { Some(value) } else { None };
-        }
+    let base = match unsigned {
+        [b'0', b'x', _, ..] => 16,
+        [b'0', b'o', _, ..] => 8,
+        [b'0', b'b', _, ..] => 2,
+        _ => 10,
+    };
+    if base != 10 && !has_sign {
+        let value = whole_number(&plain_digits(unsigned.rest(2), base)?, base);
+        return if value <= MAX_SAFE_INTEGER { Some(value) } else { None };
     }
     let exponent_at = unsigned.iter().position(|b| *b == b'e' || *b == b'E');
-    let mantissa = &unsigned[..exponent_at.unwrap_or(unsigned.len())];
+    let mantissa = unsigned.part(0, exponent_at.unwrap_or(unsigned.len()));
     let dot_at = mantissa.iter().position(|b| *b == b'.');
-    let mut written = plain_digits(&mantissa[..dot_at.unwrap_or(mantissa.len())], 10)?;
+    let mut written = plain_digits(mantissa.part(0, dot_at.unwrap_or(mantissa.len())), 10)?;
     if written.len() > 1 && written.starts_with('0') {
         return None;
     }
     let is_whole = dot_at.is_none() && exponent_at.is_none();
     if let Some(at) = dot_at {
         written.push('.');
-        written.push_str(&plain_digits(&mantissa[at + 1..], 10)?);
+        written.push_str(&plain_digits(mantissa.rest(at.saturating_add(1)), 10)?);
     }
     if let Some(at) = exponent_at {
         written.push('e');
-        let exponent = &unsigned[at + 1..];
-        let digits = match exponent.first() {
-            Some(sign @ (b'+' | b'-')) => {
+        let exponent = unsigned.rest(at.saturating_add(1));
+        let digits = match exponent {
+            [sign @ (b'+' | b'-'), digits @ ..] => {
                 written.push(*sign as char);
-                &exponent[1..]
+                digits
             }
             _ => exponent,
         };
@@ -572,7 +583,16 @@ fn number(bytes: &[u8]) -> Option<f64> {
     if is_whole && value > MAX_SAFE_INTEGER {
         return None;
     }
-    Some(sign * value)
+    Some(if is_negative { -value } else { value })
+}
+
+/// The value of digits in a base. Past 2^53 it's the nearest number a float can hold, or close to it.
+pub fn whole_number(digits: &str, base: u32) -> f64 {
+    let mut value: f64 = 0.0;
+    for c in digits.chars() {
+        value = f64::mul_add(value, base as f64, c.to_digit(base).unwrap_or(0) as f64);
+    }
+    value
 }
 
 /// Digits without their underscores, each of which has to stand between two digits.

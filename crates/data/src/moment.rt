@@ -1,6 +1,6 @@
-#![dialect(Rust)]
 //! Points in time to the millisecond, in UTC, written and read as JavaScript's `Date` does.
 
+use pattern::Parts;
 const SECOND: i64 = 1000;
 const MINUTE: i64 = 60 * SECOND;
 const HOUR: i64 = 60 * MINUTE;
@@ -13,12 +13,14 @@ const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Au
 pub struct Moment {
     /// Since 1970.
     pub milliseconds: i64,
+    /// What a `Date` holds, which is `FURTHEST` either way.
+    ghost in_range: { (pos 0 -ℤ pos 8640000000000000 ≤ℤ milliseconds) × (milliseconds ≤ℤ pos 8640000000000000) },
 }
 
 impl Moment {
     /// Nothing when it's outside what a `Date` holds.
     pub fn at(milliseconds: i64) -> Option<Moment> {
-        if milliseconds.abs() > FURTHEST { None } else { Some(Moment { milliseconds }) }
+        if milliseconds < -FURTHEST || milliseconds > FURTHEST { None } else { Some(Moment { milliseconds }) }
     }
 
     /// `2026-12-22T10:00:00.000Z`.
@@ -39,17 +41,12 @@ impl Moment {
     /// `2026-12-22`.
     pub fn day(self) -> String {
         let iso = self.iso();
-        iso[..iso.len() - "T00:00:00.000Z".len()].to_string()
+        iso.split_once('T').map_or(String::new(), |(day, _)| day.to_string())
     }
 
     /// Nothing when that's outside what a `Date` holds.
     pub fn plus_days(self, days: i64) -> Option<Moment> {
         Moment::at(self.milliseconds.checked_add(days.checked_mul(DAY)?)?)
-    }
-
-    /// Days from `earlier` to this, with their fraction.
-    pub fn days_since(self, earlier: Moment) -> f64 {
-        (self.milliseconds - earlier.milliseconds) as f64 / DAY as f64
     }
 
     /// Reads an ISO instant (`2026-12-22T10:00:00Z`, with any fraction, or `+02:00` for the `Z`) or a
@@ -93,6 +90,7 @@ impl Moment {
     }
 }
 
+#[derive(Drop)]
 struct Reader<'a> {
     rest: &'a str,
 }
@@ -108,24 +106,31 @@ impl Reader<'_> {
         }
     }
 
-    fn sign(&mut self) -> Option<i64> {
+    fn sign(&mut self) -> Option<i64>
+        ensures { (sign : ℤ) → result ≡ Some sign → (sign ≡ pos 1) ⊎ (sign ≡ pos 0 -ℤ pos 1) }
+    {
         if self.skip("+") {
             return Some(1);
         }
         if self.skip("-") { Some(-1) } else { None }
     }
 
-    fn number(&mut self, digits: usize) -> Option<i64> {
-        let text = self.rest.get(..digits)?;
+    fn number(&mut self, digits: usize) -> Option<i64>
+        ensures { (number : ℤ) → result ≡ Some number → (pos 0 ≤ℤ number) × (number ≤ℤ pos 999999) }
+    {
+        let (text, rest) = self.rest.split_at_checked(digits)?;
         if !text.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
-        self.rest = &self.rest[digits..];
-        text.parse::<i64>().ok()
+        self.rest = rest;
+        // It has at most six digits. Saying so here is what bounds the arithmetic with it.
+        Some(text.parse::<u32>().ok()?.min(999_999) as i64)
     }
 
     /// `10:00`, `10:00:00` or `10:00:00.000`. Midnight may also be the end of the day before.
-    fn time(&mut self) -> Option<i64> {
+    fn time(&mut self) -> Option<i64>
+        ensures { (time : ℤ) → result ≡ Some time → (pos 0 -ℤ pos 10000000000000 ≤ℤ time) × (time ≤ℤ pos 10000000000000) }
+    {
         let hours = self.number(2)?;
         if !self.skip(":") {
             return None;
@@ -133,20 +138,20 @@ impl Reader<'_> {
         let minutes = self.number(2)?;
         let seconds = if self.skip(":") { self.number(2)? } else { 0 };
         let mut milliseconds = 0;
-        let mut fraction = "";
+        let mut has_fraction = false;
         if self.skip(".") {
-            let digits = self.rest.bytes().take_while(|byte| byte.is_ascii_digit()).count();
-            if digits == 0 {
+            let after = self.rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            let digits = self.rest.strip_suffix(after)?;
+            if digits.is_empty() {
                 return None;
             }
-            for i in 0..3 {
-                milliseconds = milliseconds * 10 + self.rest.as_bytes().get(i).filter(|_| i < digits).map_or(0, |byte| (*byte - b'0') as i64);
-            }
-            fraction = &self.rest[..digits];
-            self.rest = &self.rest[digits..];
+            // `min` changes nothing: it says that three digits are below a thousand.
+            milliseconds = format!("{}00", digits).get(..3)?.parse::<u32>().ok()?.min(999) as i64;
+            has_fraction = digits.bytes().any(|digit| digit != b'0');
+            self.rest = after;
         }
         // Digits past the milliseconds are dropped, but still make it later than midnight.
-        let is_midnight = minutes == 0 && seconds == 0 && fraction.bytes().all(|digit| digit == b'0');
+        let is_midnight = minutes == 0 && seconds == 0 && !has_fraction;
         if hours > 24 || (hours == 24 && !is_midnight) || minutes > 59 || seconds > 59 {
             return None;
         }
@@ -154,7 +159,9 @@ impl Reader<'_> {
     }
 
     /// How far ahead of UTC the time is.
-    fn zone(&mut self) -> Option<i64> {
+    fn zone(&mut self) -> Option<i64>
+        ensures { (time : ℤ) → result ≡ Some time → (pos 0 -ℤ pos 10000000000000 ≤ℤ time) × (time ≤ℤ pos 10000000000000) }
+    {
         if self.skip("Z") {
             return Some(0);
         }
@@ -167,7 +174,10 @@ impl Reader<'_> {
 }
 
 /// Days from 1970 to a date. Years start in March here, so that a leap day comes last.
-fn days_before(year: i64, month: i64, day: i64) -> i64 {
+fn days_before(year: i64, month: i64, day: i64) -> i64
+    requires { (pos 0 -ℤ pos 999999 ≤ℤ year) × (year ≤ℤ pos 999999) × (pos 1 ≤ℤ month) × (month ≤ℤ pos 12) × (pos 1 ≤ℤ day) × (day ≤ℤ pos 31) }
+    ensures { (pos 0 -ℤ pos 400000000 ≤ℤ result) × (result ≤ℤ pos 400000000) }
+{
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
     let year_of_era = year.rem_euclid(400);
@@ -176,7 +186,9 @@ fn days_before(year: i64, month: i64, day: i64) -> i64 {
 }
 
 /// The date that is `days` after 1970 began.
-fn date_of(days: i64) -> (i64, i64, i64) {
+fn date_of(days: i64) -> (i64, i64, i64)
+    requires { (pos 0 -ℤ pos 100000000 ≤ℤ days) × (days ≤ℤ pos 100000000) }
+{
     let days = days + 719_468;
     let era = days.div_euclid(146_097);
     let day_of_era = days.rem_euclid(146_097);
@@ -230,7 +242,7 @@ mod tests {
     #[test]
     fn counts_days() {
         let start = Moment { milliseconds: 0 };
-        assert_eq!(start.plus_days(7).map(|moment| moment.days_since(start)), Some(7.0));
+        assert_eq!(start.plus_days(7).map(|moment| moment.milliseconds), Some(7 * DAY));
         assert_eq!(start.plus_days(i64::MAX), None);
     }
 }

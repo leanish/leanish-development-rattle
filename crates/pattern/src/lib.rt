@@ -9,8 +9,10 @@
 mod compile;
 mod matching;
 mod parse;
+mod parts;
 
 pub use parse::is_space;
+pub use parts::Parts;
 
 use std::marker::Unconditional;
 use std::sync::OnceLock;
@@ -83,13 +85,13 @@ impl<'t> Match<'t> {
     /// Everything the pattern matched.
     pub fn whole(&self) -> &'t str {
         let (start, end) = self.span(0);
-        part(self.text, start, end)
+        self.text.part(start, end)
     }
 
     /// What group `number` took; nothing when it took no part in the match.
     pub fn group(&self, number: usize) -> Option<&'t str> {
         let (start, end) = self.group_span(number)?;
-        Some(part(self.text, start, end))
+        Some(self.text.part(start, end))
     }
 
     /// What group `number` took, or empty text.
@@ -186,11 +188,11 @@ impl Regex {
         let mut out = String::new();
         let mut copied = 0;
         for one in self.all(text) {
-            out.push_str(part(text, copied, one.start()));
+            out.push_str(text.part(copied, one.start()));
             out.push_str(&replacement(&one));
             copied = one.end();
         }
-        out.push_str(part(text, copied, text.len()));
+        out.push_str(text.rest(copied));
         out
     }
 
@@ -200,7 +202,7 @@ impl Regex {
             None => text.to_string(),
             Some(one) => {
                 let changed = replacement(&one);
-                format!("{}{}{}", part(text, 0, one.start()), changed, part(text, one.end(), text.len()))
+                format!("{}{}{}", text.part(0, one.start()), changed, text.rest(one.end()))
             }
         }
     }
@@ -217,7 +219,7 @@ impl Regex {
             let end = self.exec_at(text, at).map(|one| one.end());
             match end {
                 Some(end) if end != part_start => {
-                    parts.push(part(text, part_start, at).to_string());
+                    parts.push(text.part(part_start, at).to_string());
                     part_start = end;
                     // An empty match splits between characters, so the next one starts after it.
                     at = if end > at { end } else { after(text, at) };
@@ -225,7 +227,7 @@ impl Regex {
                 _ => at = after(text, at),
             }
         }
-        parts.push(part(text, part_start, text.len()).to_string());
+        parts.push(text.rest(part_start).to_string());
         parts
     }
 }
@@ -235,13 +237,8 @@ fn after(text: &str, at: usize) -> usize {
 }
 
 fn next_character(text: &str, at: usize) -> Option<usize> {
-    let c = part(text, at, text.len()).chars().next()?;
+    let c = text.rest(at).chars().next()?;
     Some(at.saturating_add(c.len_utf8()))
-}
-
-/// The text from `start` to `end`, which are always between characters.
-fn part(text: &str, start: usize, end: usize) -> &str {
-    text.get(start..end).expect("a position is between two characters")
 }
 
 /// `text.trim()`: what JavaScript calls white space isn't quite what Unicode does.

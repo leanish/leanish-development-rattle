@@ -1,16 +1,16 @@
-#![dialect(Rust)]
 //! JavaScript's `Map` and `Set` with text keys: they keep the order in which keys were first added,
 //! and the original's output shows it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::marker::Unconditional;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub struct Ordered<V> {
     entries: Vec<(String, V)>,
     positions: BTreeMap<String, usize>,
 }
 
-impl<V> Ordered<V> {
+impl<V: Drop> Ordered<V> {
     pub fn new() -> Ordered<V> {
         Ordered { entries: Vec::new(), positions: BTreeMap::new() }
     }
@@ -18,7 +18,7 @@ impl<V> Ordered<V> {
     /// Sets the value at `key`, which keeps its place if it has one.
     pub fn set(&mut self, key: &str, value: V) {
         match self.positions.get(key) {
-            Some(position) => self.entries[*position].1 = value,
+            Some(position) => self.entries.get_mut(*position).expect("each key has its entry").1 = value,
             None => self.add(key, value),
         }
     }
@@ -29,7 +29,8 @@ impl<V> Ordered<V> {
     }
 
     pub fn get(&self, key: &str) -> Option<&V> {
-        self.positions.get(key).map(|position| &self.entries[*position].1)
+        let position = self.positions.get(key)?;
+        Some(&self.entries.get(*position)?.1)
     }
 
     pub fn has(&self, key: &str) -> bool {
@@ -37,12 +38,12 @@ impl<V> Ordered<V> {
     }
 
     /// The value at `key`, added first with `initial` when there's none.
-    pub fn get_or_add<F: FnOnce() -> V>(&mut self, key: &str, initial: F) -> &mut V {
+    pub fn get_or_add<F: FnOnce() -> V + Drop + Unconditional>(&mut self, key: &str, initial: F) -> &mut V {
         if !self.positions.contains_key(key) {
             self.add(key, initial());
         }
-        let position = self.positions[key];
-        &mut self.entries[position].1
+        let position = *self.positions.get(key).expect("the key was just added");
+        &mut self.entries.get_mut(position).expect("each key has its entry").1
     }
 
     pub fn entries(&self) -> &Vec<(String, V)> {
@@ -91,6 +92,6 @@ mod tests {
     #[test]
     fn keeps_each_text_once() {
         let texts = ["b", "a", "b", "c", "a"].iter().map(|text| text.to_string()).collect();
-        assert_eq!(distinct(texts), ["b", "a", "c"]);
+        assert_eq!(distinct(texts).join(" "), "b a c");
     }
 }

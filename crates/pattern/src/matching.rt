@@ -5,7 +5,7 @@ use std::marker::Unconditional;
 
 use crate::compile::{folded, Program, Step};
 use crate::parse::{is_word, Class};
-use crate::part;
+use crate::Parts;
 
 /// Backtracking can take exponential time on text made for it. No pattern here comes near this
 /// on real input, and a wrong "it doesn't match" would be worse than stopping.
@@ -172,11 +172,11 @@ impl<'p, 't> Machine<'p, 't> {
     }
 
     fn after(&self, at: usize) -> Option<char> {
-        part(self.text, at, self.text.len()).chars().next()
+        self.text.rest(at).chars().next()
     }
 
     fn before(&self, at: usize) -> Option<char> {
-        part(self.text, 0, at).chars().next_back()
+        self.text.part(0, at).chars().next_back()
     }
 
     fn is_start(&self, at: usize) -> bool {
@@ -196,7 +196,7 @@ impl<'p, 't> Machine<'p, 't> {
         let Some((from, to)) = self.group(group) else {
             return Some(at);
         };
-        let mut wanted: Vec<char> = part(self.text, from, to).chars().collect();
+        let mut wanted: Vec<char> = self.text.part(from, to).chars().collect();
         if is_back {
             wanted.reverse();
         }

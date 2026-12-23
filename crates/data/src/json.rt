@@ -1,7 +1,7 @@
-#![dialect(Rust)]
 //! JSON as JavaScript reads and writes it: `JSON.parse`, `JSON.stringify` and the order of an
 //! object's keys, so files and hidden blocks come out byte for byte like the original's.
 
+use pattern::Parts;
 use std::collections::BTreeMap;
 
 use crate::failure::{fail, Outcome};
@@ -9,7 +9,7 @@ use crate::failure::{fail, Outcome};
 /// Deeper than any file the tools read. Reading, writing and dropping a value recurse.
 const DEPTH_LIMIT: usize = 512;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub enum Json {
     Null,
     Bool(bool),
@@ -24,8 +24,9 @@ impl Json {
         Json::Text(value.to_string())
     }
 
+    /// A count that the tools keep, which is far below 2^32.
     pub fn count(value: usize) -> Json {
-        Json::Number(value as f64)
+        Json::Number(u32::try_from(value).expect("a count fits in 32 bits") as f64)
     }
 
     pub fn as_text(&self) -> Option<&str> {
@@ -129,8 +130,8 @@ impl Json {
                     if i > 0 {
                         out.push(',');
                     }
-                    new_line(out, indent, depth + 1);
-                    item.write(out, indent, depth + 1);
+                    new_line(out, indent, depth.saturating_add(1));
+                    item.write(out, indent, depth.saturating_add(1));
                 }
                 new_line(out, indent, depth);
                 out.push(']');
@@ -145,13 +146,13 @@ impl Json {
                     if i > 0 {
                         out.push(',');
                     }
-                    new_line(out, indent, depth + 1);
+                    new_line(out, indent, depth.saturating_add(1));
                     write_quoted(key, out);
                     out.push(':');
                     if !indent.is_empty() {
                         out.push(' ');
                     }
-                    value.write(out, indent, depth + 1);
+                    value.write(out, indent, depth.saturating_add(1));
                 }
                 new_line(out, indent, depth);
                 out.push('}');
@@ -221,23 +222,23 @@ pub fn number_text(value: f64) -> String {
         None => (scientific.as_str(), "0"),
     };
     let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    let count = digits.len() as i32;
     // Where the decimal point falls, counted from the first digit.
-    let point = exponent.parse::<i32>().unwrap_or(0) + 1;
+    let point = exponent.parse::<i32>().unwrap_or(0).saturating_add(1);
     if point > 21 || point < -5 {
         let sign = if point > 0 { "+" } else { "-" };
-        let power = (point - 1).abs();
-        let rest = &digits[1..];
+        let power = point.saturating_sub(1).unsigned_abs();
+        let rest = digits.rest(1);
         let dot = if rest.is_empty() { "" } else { "." };
-        return format!("{}{}{}e{}{}", &digits[..1], dot, rest, sign, power);
+        return format!("{}{}{}e{}{}", digits.part(0, 1), dot, rest, sign, power);
     }
     if point <= 0 {
-        return format!("0.{}{}", "0".repeat((-point) as usize), digits);
+        return format!("0.{}{}", "0".repeat(point.unsigned_abs() as usize), digits);
     }
-    if point >= count {
-        return format!("{}{}", digits, "0".repeat((point - count) as usize));
+    let whole = point.unsigned_abs() as usize;
+    if whole >= digits.len() {
+        return format!("{}{}", digits, "0".repeat(whole - digits.len()));
     }
-    format!("{}.{}", &digits[..point as usize], &digits[point as usize..])
+    format!("{}.{}", digits.part(0, whole), digits.rest(whole))
 }
 
 /// The fewest digits that read back as `value`, in `1.5e3`'s form. Of two such numbers equally near
@@ -252,20 +253,15 @@ fn shortest(value: f64) -> String {
 
 /// An object's own keys and values in JavaScript's order: whole numbers first, ascending, then
 /// the rest as they were added. Setting a key again keeps its place.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
 pub struct Object {
     entries: Vec<(String, Json)>,
-    /// Each key's position, kept once a search through the entries would be slow.
+    /// Each key's position, kept once a search through the entries would be slow. It follows from the entries, so
+    /// comparing it too changes nothing.
     positions: Option<BTreeMap<String, usize>>,
 }
 
 const INDEXED_FROM: usize = 16;
-
-impl PartialEq for Object {
-    fn eq(&self, other: &Object) -> bool {
-        self.entries == other.entries
-    }
-}
 
 impl Object {
     pub const fn new() -> Object {
@@ -299,18 +295,18 @@ impl Object {
 
     pub fn get(&self, key: &str) -> Option<&Json> {
         let position = self.position(key)?;
-        Some(&self.entries[position].1)
+        Some(&self.entries.get(position)?.1)
     }
 
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Json> {
         let position = self.position(key)?;
-        Some(&mut self.entries[position].1)
+        Some(&mut self.entries.get_mut(position)?.1)
     }
 
     /// `object[key] = value`.
     pub fn set(&mut self, key: &str, value: Json) {
         if let Some(position) = self.position(key) {
-            self.entries[position].1 = value;
+            self.entries.get_mut(position).expect("each key has its entry").1 = value;
             return;
         }
         if let Some(index) = array_index(key) {
@@ -374,6 +370,7 @@ fn comes_before(key: &str, index: u32) -> bool {
     }
 }
 
+#[derive(Drop)]
 struct Reader<'a> {
     bytes: &'a [u8],
     text: &'a str,
@@ -382,7 +379,7 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn unexpected<T>(&self) -> Outcome<T> {
-        match self.text[self.at..].chars().next() {
+        match self.text.rest(self.at).chars().next() {
             Some(c) => fail(format!("invalid JSON: unexpected {} at byte {}", quoted(&c.to_string()), self.at)),
             None => fail("invalid JSON: it ends too early".to_string()),
         }
@@ -394,7 +391,7 @@ impl<'a> Reader<'a> {
 
     fn skip_space(&mut self) {
         while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.at += 1;
+            self.at = self.at.saturating_add(1);
         }
     }
 
@@ -416,19 +413,19 @@ impl<'a> Reader<'a> {
     }
 
     fn word(&mut self, word: &str, value: Json) -> Outcome<Json> {
-        if !self.text[self.at..].starts_with(word) {
+        if !self.text.rest(self.at).starts_with(word) {
             return self.unexpected();
         }
-        self.at += word.len();
+        self.at = self.at.saturating_add(word.len());
         Ok(value)
     }
 
     fn object(&mut self, depth: usize) -> Outcome<Json> {
-        self.at += 1;
+        self.at = self.at.saturating_add(1);
         let mut object = Object::new();
         self.skip_space();
         if self.peek() == Some(b'}') {
-            self.at += 1;
+            self.at = self.at.saturating_add(1);
             return Ok(Json::Object(object));
         }
         loop {
@@ -441,14 +438,14 @@ impl<'a> Reader<'a> {
             if self.peek() != Some(b':') {
                 return self.unexpected();
             }
-            self.at += 1;
-            let value = self.value(depth + 1)?;
+            self.at = self.at.saturating_add(1);
+            let value = self.value(depth.saturating_add(1))?;
             object.set(&key, value);
             self.skip_space();
             match self.peek() {
-                Some(b',') => self.at += 1,
+                Some(b',') => self.at = self.at.saturating_add(1),
                 Some(b'}') => {
-                    self.at += 1;
+                    self.at = self.at.saturating_add(1);
                     return Ok(Json::Object(object));
                 }
                 _ => return self.unexpected(),
@@ -457,20 +454,20 @@ impl<'a> Reader<'a> {
     }
 
     fn list(&mut self, depth: usize) -> Outcome<Json> {
-        self.at += 1;
+        self.at = self.at.saturating_add(1);
         let mut items = Vec::new();
         self.skip_space();
         if self.peek() == Some(b']') {
-            self.at += 1;
+            self.at = self.at.saturating_add(1);
             return Ok(Json::List(items));
         }
         loop {
-            items.push(self.value(depth + 1)?);
+            items.push(self.value(depth.saturating_add(1))?);
             self.skip_space();
             match self.peek() {
-                Some(b',') => self.at += 1,
+                Some(b',') => self.at = self.at.saturating_add(1),
                 Some(b']') => {
-                    self.at += 1;
+                    self.at = self.at.saturating_add(1);
                     return Ok(Json::List(items));
                 }
                 _ => return self.unexpected(),
@@ -481,25 +478,25 @@ impl<'a> Reader<'a> {
     fn number(&mut self) -> Outcome<Json> {
         let start = self.at;
         if self.peek() == Some(b'-') {
-            self.at += 1;
+            self.at = self.at.saturating_add(1);
         }
         if self.peek() == Some(b'0') {
-            self.at += 1;
+            self.at = self.at.saturating_add(1);
         } else {
             self.digits()?;
         }
         if self.peek() == Some(b'.') {
-            self.at += 1;
+            self.at = self.at.saturating_add(1);
             self.digits()?;
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.at += 1;
+            self.at = self.at.saturating_add(1);
             if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.at += 1;
+                self.at = self.at.saturating_add(1);
             }
             self.digits()?;
         }
-        let written = &self.text[start..self.at];
+        let written = self.text.part(start, self.at);
         match written.parse::<f64>() {
             Ok(value) => Ok(Json::Number(value)),
             Err(_) => fail(format!("invalid JSON: {} isn't a number", written)),
@@ -511,27 +508,27 @@ impl<'a> Reader<'a> {
             return self.unexpected();
         }
         while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.at += 1;
+            self.at = self.at.saturating_add(1);
         }
         Ok(())
     }
 
     fn string(&mut self) -> Outcome<String> {
-        self.at += 1;
+        self.at = self.at.saturating_add(1);
         let mut out = String::new();
         loop {
             let start = self.at;
             while matches!(self.peek(), Some(b) if b != b'"' && b != b'\\' && b >= 0x20) {
-                self.at += 1;
+                self.at = self.at.saturating_add(1);
             }
-            out.push_str(&self.text[start..self.at]);
+            out.push_str(self.text.part(start, self.at));
             match self.peek() {
                 Some(b'"') => {
-                    self.at += 1;
+                    self.at = self.at.saturating_add(1);
                     return Ok(out);
                 }
                 Some(b'\\') => {
-                    self.at += 1;
+                    self.at = self.at.saturating_add(1);
                     let c = self.escape()?;
                     out.push(c);
                 }
@@ -551,20 +548,20 @@ impl<'a> Reader<'a> {
             Some(b'r') => '\r',
             Some(b't') => '\t',
             Some(b'u') => {
-                self.at += 1;
+                self.at = self.at.saturating_add(1);
                 return self.unicode_escape();
             }
             _ => return self.unexpected(),
         };
-        self.at += 1;
+        self.at = self.at.saturating_add(1);
         Ok(c)
     }
 
     fn unicode_escape(&mut self) -> Outcome<char> {
         let first = self.four_hex()?;
         let mut code = first;
-        if (0xd800..0xdc00).contains(&first) && self.text[self.at..].starts_with("\\u") {
-            self.at += 2;
+        if (0xd800..0xdc00).contains(&first) && self.text.rest(self.at).starts_with("\\u") {
+            self.at = self.at.saturating_add(2);
             let second = self.four_hex()?;
             if (0xdc00..0xe000).contains(&second) {
                 code = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
@@ -583,8 +580,8 @@ impl<'a> Reader<'a> {
                 Some(digit) => digit,
                 None => return self.unexpected(),
             };
-            value = value * 16 + digit;
-            self.at += 1;
+            value = value.wrapping_mul(16) | digit;
+            self.at = self.at.saturating_add(1);
         }
         Ok(value)
     }
