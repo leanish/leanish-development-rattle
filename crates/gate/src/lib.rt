@@ -16,6 +16,7 @@ pub mod carrier_candidates;
 pub mod carrier_fixes;
 pub mod catalogs;
 pub mod changes;
+pub mod cli;
 pub mod config;
 pub mod cooldown;
 pub mod exceptions;

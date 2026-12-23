@@ -1,0 +1,571 @@
+//! `supply-chain`, the command that CI runs. Its commands and options are in `USAGE`.
+//!
+//! `compare`, for a pull request, and `scan`, for the default branch, read files from git's objects or the working
+//! tree, and never run anything from them. What a Gradle build resolves comes from `gradle-inventory`, which does run
+//! the build, so CI gives it a job of its own. `candidates` says as JSON where to move versions, and `cooldown` what
+//! a comparison's report holds.
+//!
+//! It ends with 0 when everything passes, 1 when something fails, and 2 when it couldn't tell, which is a failure too.
+//! It reads OSV_SCANNER (the program, `osv-scanner` by default), GITHUB_TOKEN or GH_TOKEN, SUPPLY_CHAIN_COMMIT (the
+//! tool's own, for the report), and GITHUB_ACTIONS, GITHUB_STEP_SUMMARY and GITHUB_OUTPUT.
+
+use std::marker::Unconditional;
+
+use data::failure::{fail, Outcome};
+use data::json::Json;
+use data::ordered::Ordered;
+use pattern::pattern;
+use platform::files;
+use platform::machine::Machine;
+use platform::paths;
+
+use crate::bump_candidates;
+use crate::cooldown::cooldown_of;
+use crate::gate::{base_sources, compare, lenient_sources, scan, scan_state, strict_sources, CompareOutcome, GateEnvironment, GateOutcome, GradleInputs};
+use crate::git::Repository;
+use crate::gradle::{self, Additions, GradleInventory};
+use crate::npm_bundles::{BundleReader, BUNDLE_LIMITS};
+use crate::npm_signatures;
+use crate::planning::Planning;
+use crate::report::{config_digest, escaped, Mode, Report};
+use crate::security_candidates;
+use crate::shape::parsed;
+use crate::tree::{Commit, Tree, WorkingTree};
+
+const USAGE: &str = "usage:
+  supply-chain candidates --rule security|bump [--head <rev> | --head worktree] [--head-gradle <file>] [--repo <dir>] [--out <file>]
+  supply-chain compare --base <rev> [--head <rev>] [--base-gradle <file>] [--head-gradle <file>] [--repo <dir>] [--report <file>]
+  supply-chain scan [--head <rev> | --head worktree] [--head-gradle <file>] [--repo <dir>] [--report <file>]
+  supply-chain cooldown --report <file> --head <sha>
+  supply-chain gradle-inventory --out <file> [--head worktree] [--repo <dir>] [--init-script <file> --define <key>=<value>]
+  supply-chain npm-signatures [--repo <dir>]";
+
+const OPTIONS: [&str; 10] = ["base", "head", "repo", "report", "out", "base-gradle", "head-gradle", "rule", "init-script", "define"];
+/// The tree that isn't a commit.
+const WORKTREE: &str = "worktree";
+
+const PASSES: i32 = 0;
+const FAILS: i32 = 1;
+const INCOMPLETE: i32 = 2;
+
+pattern!(DEFINITION, r"^[\w.]+=.", "");
+
+/// Where a command writes for people.
+pub trait Console {
+    fn print(&self, line: &str);
+    fn print_error(&self, line: &str);
+}
+
+/// Runs the command that `arguments` give, from the folder `current`, and returns the exit code.
+#[unconfined]
+pub fn run(arguments: &[String], current: &str, machine: &dyn Machine, console: &dyn Console) -> i32 {
+    let options = match read_options(arguments.get(1..).unwrap_or_default()) {
+        Ok(options) => options,
+        Err(failure) => {
+            console.print_error(&format!("{}\n{}", failure.message(), USAGE));
+            return INCOMPLETE;
+        }
+    };
+    let root = paths::resolve(current, options.get("repo").map_or(".", |repo| repo.as_str()));
+    let call = Call { options, root, current, machine, console };
+    match arguments.first().map(|command| command.as_str()) {
+        Some("gradle-inventory") if call.option("out").is_some() => call.finish(call.gradle_inventory(), INCOMPLETE),
+        Some("npm-signatures") => call.finish(call.npm_signatures(), FAILS),
+        Some("cooldown") => call.cooldown(),
+        Some("candidates") => call.candidates(),
+        Some("compare") if call.option("base").is_some() => call.finish(call.judge(Mode::Compare), INCOMPLETE),
+        Some("scan") => call.finish(call.judge(Mode::Scan), INCOMPLETE),
+        _ => {
+            console.print_error(USAGE);
+            INCOMPLETE
+        }
+    }
+}
+
+/// `--name value` or `--name=value`. The last one given counts.
+fn read_options(arguments: &[String]) -> Outcome<Ordered<String>> {
+    let mut options = Ordered::new();
+    let mut rest = arguments.iter();
+    while let Some(argument) = rest.next() {
+        let Some(option) = argument.strip_prefix("--") else {
+            return fail(format!("unexpected argument '{}'", argument));
+        };
+        let (name, given) = match option.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_string())),
+            None => (option, None),
+        };
+        if !OPTIONS.contains(&name) {
+            return fail(format!("unknown option '--{}'", name));
+        }
+        let Some(value) = given.or_else(|| rest.next().filter(|value| !value.starts_with('-')).cloned()) else {
+            return fail(format!("option '--{}' needs a value ('--{}=<value>' when it starts with a dash)", name, name));
+        };
+        options.set(name, value);
+    }
+    Ok(options)
+}
+
+#[derive(Drop)]
+struct Call<'a> {
+    options: Ordered<String>,
+    /// The repository's folder.
+    root: String,
+    current: &'a str,
+    machine: &'a dyn Machine,
+    console: &'a dyn Console,
+}
+
+impl Call<'_> {
+    fn option(&self, name: &str) -> Option<&str> {
+        self.options.get(name).map(|value| value.as_str())
+    }
+
+    fn variable(&self, name: &str) -> Option<&str> {
+        self.machine.environment().get(name).map(|value| value.as_str())
+    }
+
+    fn is_annotated(&self) -> bool {
+        self.variable("GITHUB_ACTIONS") == Some("true")
+    }
+
+    fn finish(&self, ended: Outcome<i32>, code: i32) -> i32 {
+        match ended {
+            Ok(code) => code,
+            Err(failure) => {
+                self.console.print_error(&format!("✗ {}", failure.message()));
+                code
+            }
+        }
+    }
+
+    fn environment<'e>(&'e self, bundles: &'e BundleReader<'e>) -> GateEnvironment<'e> {
+        GateEnvironment {
+            machine: self.machine,
+            scanner: self.variable("OSV_SCANNER").unwrap_or("osv-scanner"),
+            github_token: self.variable("GITHUB_TOKEN").or(self.variable("GH_TOKEN")),
+            bundles,
+        }
+    }
+
+    // ---- Compare and scan ----
+
+    /// A failure to judge is in the report too.
+    #[unconfined]
+    fn judge(&self, mode: Mode) -> Outcome<i32> {
+        let started_at = self.machine.now();
+        let mut report = Report {
+            mode,
+            tool_commit: self.variable("SUPPLY_CHAIN_COMMIT").map(|commit| commit.to_string()),
+            osv_scanner: None,
+            config_digest: config_digest(None),
+            base_sha: None,
+            head_sha: self.option("head").unwrap_or("HEAD").to_string(),
+            started_at,
+            completed_at: started_at,
+            is_completed: false,
+            passes: false,
+            failures: Vec::new(),
+            warnings: Vec::new(),
+            notes: Vec::new(),
+            gaps: Vec::new(),
+            error: None,
+            cooldown: None,
+        };
+        match self.judged(mode, &mut report) {
+            Ok(outcome) => {
+                report.osv_scanner = Some(outcome.scanner_version);
+                report.config_digest = config_digest(outcome.config_text.as_deref());
+                report.is_completed = true;
+                report.passes = outcome.failures.is_empty();
+                report.failures = outcome.failures;
+                report.warnings = outcome.warnings;
+                report.notes = outcome.notes;
+                report.gaps = outcome.gaps;
+            }
+            Err(failure) => report.error = Some(failure.message().to_string()),
+        }
+        report.completed_at = self.machine.now();
+        for line in report.log_lines(self.is_annotated()) {
+            self.console.print(&line);
+        }
+        if let Some(path) = self.option("report") {
+            files::write(path, report.json_text().as_bytes())?;
+        }
+        if let Some(path) = self.variable("GITHUB_STEP_SUMMARY") {
+            files::append(path, report.markdown().as_bytes())?;
+        }
+        Ok(match (report.is_completed, report.passes) {
+            (false, _) => INCOMPLETE,
+            (true, true) => PASSES,
+            (true, false) => FAILS,
+        })
+    }
+
+    /// Writes down the commits and the cooldown as they're known.
+    #[unconfined]
+    fn judged(&self, mode: Mode, report: &mut Report) -> Outcome<GateOutcome> {
+        let bundles = BundleReader::new(self.machine, BUNDLE_LIMITS);
+        let environment = self.environment(&bundles);
+        if mode == Mode::Scan {
+            return self.with_head(|head: &dyn Tree| {
+                report.head_sha = head.id().to_string();
+                let gradle = self.gradle_input("head", head, &strict_sources(head)?.gradle_builds)?;
+                scan(head, &environment, gradle.as_ref())
+            });
+        }
+        let repository = Repository::find(self.machine, &self.root)?;
+        let base_revision = self.option("base").unwrap_or_default();
+        let compared: CompareOutcome = self.with_head(|head: &dyn Tree| {
+            report.head_sha = head.id().to_string();
+            let base = Commit::new(&repository, base_revision)?;
+            report.base_sha = Some(base.id().to_string());
+            let sources = strict_sources(head)?;
+            let head_gradle = self.gradle_input("head", head, &sources.gradle_builds)?;
+            let base_gradle = self.gradle_input("base", &base, &base_sources(&base, &sources)?.gradle_builds)?;
+            compare(&base, head, &environment, &GradleInputs { base: base_gradle.as_ref(), head: head_gradle.as_ref() })
+        })?;
+        report.cooldown = Some(compared.cooldown);
+        Ok(compared.outcome)
+    }
+
+    /// The tree that `--head` names.
+    #[unconfined]
+    fn with_head<T: Drop, F: FnOnce(&dyn Tree) -> Outcome<T> + Drop + Unconditional>(&self, use_it: F) -> Outcome<T> {
+        match self.option("head") {
+            Some(WORKTREE) => use_it(&WorkingTree::new(&self.root)),
+            revision => {
+                let repository = Repository::find(self.machine, &self.root)?;
+                use_it(&Commit::new(&repository, revision.unwrap_or("HEAD"))?)
+            }
+        }
+    }
+
+    /// The inventory for a side's builds, from its file, or made here for the working tree.
+    #[unconfined]
+    fn gradle_input(&self, side: &str, tree: &dyn Tree, builds: &[String]) -> Outcome<Option<GradleInventory>> {
+        let file = self.option(&format!("{}-gradle", side));
+        match file {
+            Some(_) if builds.is_empty() => fail(format!("{} has no Gradle builds, but --{}-gradle was given", tree.id(), side)),
+            None if builds.is_empty() => Ok(None),
+            Some(file) => Ok(Some(GradleInventory::read(&parsed(&files::read_text(file)?, file)?, tree.id(), builds)?)),
+            None if tree.id() == WORKTREE => Ok(Some(gradle::run(self.machine, &self.root, builds, WORKTREE, &Additions::default())?)),
+            None => fail(format!("{} has Gradle builds: make its inventory with `gradle-inventory` on a checkout and pass it with --{}-gradle", tree.id(), side)),
+        }
+    }
+
+    // ---- The other commands ----
+
+    /// Holding something isn't a failure here: GITHUB_OUTPUT says it.
+    #[unconfined]
+    fn cooldown(&self) -> i32 {
+        let (Some(path), Some(head)) = (self.option("report"), self.option("head")) else {
+            self.console.print_error(&format!("cooldown needs --report and --head\n{}", USAGE));
+            return INCOMPLETE;
+        };
+        let read = || cooldown_of(&parsed(&files::read_text(path)?, path)?, head);
+        let cooldown = match read() {
+            Ok(cooldown) => cooldown,
+            Err(failure) => {
+                let message = format!("the cooldown can't be evaluated: {}", failure.message());
+                let line = if self.is_annotated() { format!("::error title=supply-chain cooldown not evaluated::{}", escaped(&message)) } else { format!("✗ {}", message) };
+                self.console.print_error(&line);
+                return INCOMPLETE;
+            }
+        };
+        let until = cooldown.until().map(|until| until.iso());
+        match &until {
+            None => self.console.print(&format!("supply-chain cooldown: nothing is under the {}-day wait", cooldown.release_age_days)),
+            Some(until) => {
+                self.console.print(&format!("supply-chain cooldown: {} version(s) under the {}-day wait, held until {}", cooldown.held.len(), cooldown.release_age_days, until));
+                for line in cooldown.lines() {
+                    self.console.print(&format!("  {}", line));
+                }
+            }
+        }
+        let written = match self.variable("GITHUB_OUTPUT") {
+            Some(path) => files::append(path, format!("held={}\nuntil={}\n", until.is_some(), until.unwrap_or_default()).as_bytes()),
+            None => Ok(()),
+        };
+        self.finish(written.map(|_| PASSES), INCOMPLETE)
+    }
+
+    #[unconfined]
+    fn candidates(&self) -> i32 {
+        let is_security = match self.option("rule") {
+            Some("security") => true,
+            Some("bump") => false,
+            _ => {
+                self.console.print_error(&format!("candidates needs --rule security or --rule bump\n{}", USAGE));
+                return INCOMPLETE;
+            }
+        };
+        let bundles = BundleReader::new(self.machine, BUNDLE_LIMITS);
+        let environment = self.environment(&bundles);
+        let found = self.with_head(|head: &dyn Tree| {
+            let gradle = self.gradle_input("head", head, &strict_sources(head)?.gradle_builds)?;
+            let state = scan_state(head, &environment, gradle.as_ref())?;
+            let planning = Planning::new(head, environment, &state)?;
+            if is_security {
+                let found = security_candidates::candidates(&planning)?;
+                return Ok((found.to_json(&planning), found.incomplete));
+            }
+            let found = bump_candidates::candidates(&planning)?;
+            Ok((found.to_json(&planning), found.incomplete))
+        });
+        self.finish(found.and_then(|(json, incomplete)| self.write_candidates(&json, &incomplete)), INCOMPLETE)
+    }
+
+    /// An incomplete list is written too, and says so.
+    #[unconfined]
+    fn write_candidates(&self, json: &Json, incomplete: &[String]) -> Outcome<i32> {
+        let text = json.pretty("  ");
+        match self.option("out") {
+            Some(path) => files::write(path, format!("{}\n", text).as_bytes())?,
+            None => self.console.print(&text),
+        }
+        for problem in incomplete {
+            self.console.print_error(&format!("✗ incomplete inventory: {}", problem));
+        }
+        Ok(if incomplete.is_empty() { PASSES } else { INCOMPLETE })
+    }
+
+    /// Runs the builds of a clean checkout, or of the working tree as it is.
+    #[unconfined]
+    fn gradle_inventory(&self) -> Outcome<i32> {
+        let additions = self.additions()?;
+        match self.option("head") {
+            Some(WORKTREE) => self.write_inventory(&WorkingTree::new(&self.root), &additions),
+            Some(other) => fail(format!("gradle-inventory inventories HEAD or, with --head worktree, the working tree; got --head {}", other)),
+            None => {
+                let repository = Repository::find(self.machine, &self.root)?;
+                let head = Commit::new(&repository, "HEAD")?;
+                let changed = repository.run(&["status", "--porcelain", "--untracked-files=no"])?;
+                if changed.code != 0 || !changed.output_text().trim().is_empty() {
+                    return fail("the checkout has changes to tracked files: the inventory wouldn't describe its commit".to_string());
+                }
+                self.write_inventory(&head, &additions)
+            }
+        }
+    }
+
+    /// A script to run before the inventory's own, and a system property for it.
+    fn additions(&self) -> Outcome<Additions> {
+        match (self.option("init-script"), self.option("define")) {
+            (None, None) => Ok(Additions::default()),
+            (Some(script), Some(definition)) if DEFINITION.test(definition) => {
+                let (key, value) = definition.split_once('=').unwrap_or((definition, ""));
+                Ok(Additions { init_scripts: vec![paths::resolve(self.current, script)], system_properties: vec![(key.to_string(), value.to_string())] })
+            }
+            _ => fail("gradle-inventory takes --init-script and --define <key>=<value> together".to_string()),
+        }
+    }
+
+    #[unconfined]
+    fn write_inventory(&self, tree: &dyn Tree, additions: &Additions) -> Outcome<i32> {
+        let builds = lenient_sources(tree)?.gradle_builds;
+        if builds.is_empty() {
+            // As a base before the first build is. The comparison won't ask for it.
+            self.console.print(&format!("gradle-inventory: {} has no Gradle builds; nothing written", tree.id()));
+            return Ok(PASSES);
+        }
+        let out = self.option("out").unwrap_or_default();
+        let inventory = gradle::run(self.machine, &self.root, &builds, tree.id(), additions)?;
+        files::write(out, format!("{}\n", inventory.write().compact()).as_bytes())?;
+        self.console.print(&format!("gradle-inventory: {} build(s) of {} written to {}", inventory.builds.len(), tree.id(), out));
+        Ok(PASSES)
+    }
+
+    #[unconfined]
+    fn npm_signatures(&self) -> Outcome<i32> {
+        let mut said = Vec::new();
+        let checked = npm_signatures::check(&WorkingTree::new(&self.root), self.machine, &mut said);
+        for text in said {
+            self.console.print(text.trim_end());
+        }
+        let problems = checked?;
+        for problem in &problems {
+            self.console.print_error(&format!("✗ {}", problem));
+        }
+        if !problems.is_empty() {
+            return Ok(FAILS);
+        }
+        self.console.print("npm-signatures: every lockfile installed without scripts and verified");
+        Ok(PASSES)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cooldown::tests::holding_one;
+    use crate::fake::{texts, FakeMachine, Reply};
+    use crate::worlds::lock;
+    use platform::files::TemporaryFolder;
+    use std::sync::Mutex;
+
+    #[derive(Drop)]
+    struct Lines {
+        printed: Mutex<Vec<String>>,
+        errors: Mutex<Vec<String>>,
+    }
+
+    impl Console for Lines {
+        fn print(&self, line: &str) {
+            self.printed.lock().push(line.to_string());
+        }
+
+        fn print_error(&self, line: &str) {
+            self.errors.lock().push(line.to_string());
+        }
+    }
+
+    #[derive(Debug, PartialEq, Drop)]
+    struct Ended {
+        code: i32,
+        printed: String,
+        errors: String,
+    }
+
+    fn ran(command: &str, folder: &str, machine: &FakeMachine) -> Ended {
+        let console = Lines { printed: Mutex::new(Vec::new()), errors: Mutex::new(Vec::new()) };
+        let arguments: Vec<String> = command.split(' ').map(|argument| argument.replace("FOLDER", folder)).collect();
+        let code = run(&arguments, folder, machine, &console);
+        let (printed, errors) = (console.printed.lock().join("\n"), console.errors.lock().join("\n"));
+        Ended { code, printed, errors }
+    }
+
+    fn errors_of(command: &str) -> String {
+        let ended = ran(command, "/nonexistent", &FakeMachine::new(Vec::new()));
+        assert_eq!((ended.code, ended.printed.as_str()), (2, ""));
+        ended.errors
+    }
+
+    #[test]
+    fn explains_its_usage() {
+        for command in ["", "nothing", "compare", "compare --head x", "gradle-inventory"] {
+            assert_eq!(errors_of(command), USAGE, "{}", command);
+        }
+        for (command, problem) in [
+            ("scan --unknown x", "unknown option '--unknown'"),
+            ("scan here", "unexpected argument 'here'"),
+            ("compare --base", "option '--base' needs a value ('--base=<value>' when it starts with a dash)"),
+            ("compare --base --head x", "option '--base' needs a value ('--base=<value>' when it starts with a dash)"),
+            ("candidates --rule all", "candidates needs --rule security or --rule bump"),
+            ("cooldown --report x", "cooldown needs --report and --head"),
+        ] {
+            assert_eq!(errors_of(command), format!("{}\n{}", problem, USAGE));
+        }
+        let options = read_options(&texts(&["--base=-x", "--head", "a", "--head", "b"])).unwrap();
+        assert_eq!((options.get("base").unwrap().as_str(), options.get("head").unwrap().as_str()), ("-x", "b"));
+    }
+
+    #[test]
+    fn a_script_and_its_property_go_together() {
+        for more in ["--init-script s.gradle", "--define a.b=c", "--init-script s.gradle --define no-equals"] {
+            assert_eq!(errors_of(&format!("gradle-inventory --out x --head worktree {}", more)), "✗ gradle-inventory takes --init-script and --define <key>=<value> together");
+        }
+        assert_eq!(errors_of("gradle-inventory --out x --head main"), "✗ gradle-inventory inventories HEAD or, with --head worktree, the working tree; got --head main");
+    }
+
+    fn registry(affecting: &[(&'static str, &'static str)]) -> FakeMachine {
+        let page = r#"{"time":{"1.0.0":"2025-12-01T00:00:00Z","1.0.1":"2025-12-01T00:00:00Z"},"versions":{"1.0.0":{"_npmUser":{"name":"m"},"dist":{}},"1.0.1":{"_npmUser":{"name":"m"},"dist":{}}}}"#;
+        FakeMachine::new(vec![("https://registry.npmjs.org/lib", Reply::json(page)), ("https://registry.npmjs.org/lib/1.0.0", Reply::json("{}")), ("https://registry.npmjs.org/lib/1.0.1", Reply::json("{}"))])
+            .with_scanner(affecting)
+    }
+
+    fn repository(labels: &str) -> TemporaryFolder {
+        let folder = TemporaryFolder::new("supply-chain-cli-").unwrap();
+        files::write(&folder.file("package-lock.json"), lock("{}", labels, "").as_bytes()).unwrap();
+        folder
+    }
+
+    #[test]
+    fn scans_and_reports() {
+        let folder = repository("lib@1.0.0");
+        let failing = ran("scan --head worktree --report FOLDER/report.json", folder.path(), &registry(&[("lib@1.0.0", "GHSA-a")]).with_variable("SUPPLY_CHAIN_COMMIT", "abc"));
+        assert_eq!((failing.code, failing.errors.as_str()), (1, ""));
+        assert!(failing.printed.starts_with("✗ lib@1.0.0: GHSA-a has no exception\n") && failing.printed.ends_with("supply-chain scan: fail"));
+        let report = Json::parse(&files::read_text(&folder.file("report.json")).unwrap()).unwrap();
+        assert_eq!(report.dig(&["tool", "commit"]).and_then(|commit| commit.as_text()), Some("abc"));
+        assert_eq!((report.get("headSha").and_then(|head| head.as_text()), report.get("cooldown")), (Some("worktree"), None));
+
+        let summary = folder.file("summary.md");
+        let passing = registry(&[]).with_variable("GITHUB_STEP_SUMMARY", &summary);
+        assert_eq!(ran("scan --head worktree", folder.path(), &passing).code, 0);
+        assert!(files::read_text(&summary).unwrap().starts_with("## supply-chain scan: ✅ pass\n"));
+
+        // What can't be judged is reported as well.
+        files::write(&folder.file("package-lock.json"), b"{").unwrap();
+        let broken = ran("scan --head worktree --report FOLDER/report.json", folder.path(), &registry(&[]).with_variable("GITHUB_ACTIONS", "true"));
+        assert_eq!((broken.code, broken.printed.as_str()), (2, "::error::package-lock.json isn't JSON\nsupply-chain scan: fail (didn't complete)"));
+        assert!(files::read_text(&folder.file("report.json")).unwrap().contains("\"completed\": false"));
+    }
+
+    #[test]
+    fn writes_candidates() {
+        let folder = repository("lib@1.0.0");
+        let printed = ran("candidates --rule security --head worktree", folder.path(), &registry(&[("lib@1.0.0", "GHSA-a")]));
+        assert_eq!((printed.code, printed.errors.as_str()), (0, ""));
+        let found = Json::parse(&printed.printed).unwrap();
+        let to = found.get("fixes").and_then(|fixes| fixes.as_list()).and_then(|fixes| fixes[0].dig(&["to", "version"])).and_then(|to| to.as_text());
+        assert_eq!((to, found.get("tree").and_then(|tree| tree.as_text())), (Some("1.0.1"), Some("worktree")));
+        let written = ran("candidates --rule bump --head worktree --out FOLDER/bumps.json", folder.path(), &registry(&[]));
+        assert_eq!((written.code, written.printed.as_str()), (0, ""));
+        assert!(files::read_text(&folder.file("bumps.json")).unwrap().contains("\"bumps\": []"));
+    }
+
+    #[test]
+    fn a_gradle_inventory_belongs_to_a_build() {
+        let folder = repository("");
+        let given = ran("scan --head worktree --head-gradle x.json", folder.path(), &registry(&[]));
+        assert!(given.printed.starts_with("✗ worktree has no Gradle builds, but --head-gradle was given\n"));
+        let nothing = ran("gradle-inventory --out x.json --head worktree", folder.path(), &registry(&[]));
+        assert_eq!((nothing.code, nothing.printed.as_str()), (0, "gradle-inventory: worktree has no Gradle builds; nothing written"));
+    }
+
+    #[test]
+    fn says_what_the_cooldown_holds() {
+        let folder = repository("");
+        let head = "a".repeat(40);
+        let mut report = Report {
+            mode: Mode::Compare,
+            tool_commit: None,
+            osv_scanner: Some("2.6.0".to_string()),
+            config_digest: config_digest(None),
+            base_sha: Some("b".repeat(40)),
+            head_sha: head.clone(),
+            started_at: FakeMachine::new(Vec::new()).now(),
+            completed_at: FakeMachine::new(Vec::new()).now(),
+            is_completed: true,
+            passes: true,
+            failures: Vec::new(),
+            warnings: Vec::new(),
+            notes: Vec::new(),
+            gaps: Vec::new(),
+            error: None,
+            cooldown: Some(holding_one()),
+        };
+        let output = folder.file("output");
+        let machine = FakeMachine::new(Vec::new()).with_variable("GITHUB_OUTPUT", &output);
+        let command = format!("cooldown --report FOLDER/report.json --head {}", head);
+        files::write(&folder.file("report.json"), report.json_text().as_bytes()).unwrap();
+        let held = ran(&command, folder.path(), &machine);
+        assert_eq!((held.code, held.printed.lines().count()), (0, 2));
+        report.cooldown = Some(crate::cooldown::Cooldown { release_age_days: 7, held: Vec::new() });
+        files::write(&folder.file("report.json"), report.json_text().as_bytes()).unwrap();
+        assert_eq!(ran(&command, folder.path(), &machine).printed, "supply-chain cooldown: nothing is under the 7-day wait");
+        let written = files::read_text(&output).unwrap();
+        assert!(written.starts_with("held=true\nuntil=2") && written.ends_with("\nheld=false\nuntil=\n"), "{}", written);
+        let other = ran("cooldown --report FOLDER/report.json --head x", folder.path(), &machine);
+        assert!(other.code == 2 && other.errors.starts_with("✗ the cooldown can't be evaluated: "));
+    }
+
+    #[test]
+    fn a_failed_signature_fails() {
+        let folder = repository("");
+        files::write(&folder.file("package.json"), b"{}").unwrap();
+        let ended = |code: i32| ran("npm-signatures", folder.path(), &FakeMachine::new(Vec::new()).with_program("npm", code, "said\n"));
+        assert_eq!(ended(0), Ended { code: 0, printed: "said\nsaid\nnpm-signatures: every lockfile installed without scripts and verified".to_string(), errors: String::new() });
+        assert_eq!(ended(1), Ended { code: 1, printed: "said".to_string(), errors: "✗ npm ci in . failed: ".to_string() });
+    }
+}

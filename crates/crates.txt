@@ -6,3 +6,4 @@ platform lib data
 versions lib data pattern
 gate lib codec data pattern platform versions
 probe bin codec data pattern platform versions
+supply_chain bin gate platform

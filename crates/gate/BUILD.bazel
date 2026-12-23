@@ -25,6 +25,7 @@ tested_library(
         "carrier_candidates-tests",
         "carrier_fixes-tests",
         "catalogs-tests",
+        "cli-tests",
         "config-tests",
         "cooldown-tests",
         "exceptions-tests",

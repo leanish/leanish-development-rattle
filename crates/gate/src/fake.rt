@@ -88,6 +88,11 @@ impl FakeMachine {
         self
     }
 
+    pub fn with_variable(mut self, name: &str, value: &str) -> FakeMachine {
+        self.environment.insert(name.to_string(), value.to_string());
+        self
+    }
+
     pub fn with_replies(mut self, replies: Vec<(&str, Reply)>) -> FakeMachine {
         self.replies.extend(replies.into_iter().map(|(url, reply)| (url.to_string(), reply)));
         self

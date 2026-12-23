@@ -1,0 +1,33 @@
+#![targets("x86_64-linux")]
+//! `supply-chain`, the gate's program. `gate::cli` is all of it.
+
+use gate::cli::{run, Console};
+use platform::machine::ThisMachine;
+
+#[derive(Drop)]
+struct Terminal;
+
+impl Console for Terminal {
+    #[unconfined]
+    fn print(&self, line: &str) {
+        println!("{}", line);
+    }
+
+    #[unconfined]
+    fn print_error(&self, line: &str) {
+        eprintln!("{}", line);
+    }
+}
+
+#[unconfined]
+fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let code = match std::env::current_dir() {
+        Ok(folder) => run(&arguments, &folder.to_string_lossy(), &ThisMachine::new(), &Terminal),
+        Err(error) => {
+            eprintln!("✗ the current folder can't be read: {}", error);
+            2
+        }
+    };
+    std::process::exit(code);
+}

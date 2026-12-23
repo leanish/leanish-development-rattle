@@ -31,7 +31,7 @@ pub struct Report {
     pub mode: Mode,
     pub tool_commit: Option<String>,
     pub osv_scanner: Option<String>,
-    /// `config_digest`, or `unknown` when the run ended before reading the configuration.
+    /// `config_digest`. A run that didn't get to read the configuration has that of none.
     pub config_digest: String,
     pub base_sha: Option<String>,
     pub head_sha: String,

@@ -105,6 +105,11 @@ fn config_in(text: Option<&str>) -> Outcome<Config> {
     }
 }
 
+/// What a tree that's judged has. Its settings have to be readable.
+pub fn strict_sources(tree: &dyn Tree) -> Outcome<TreeSources> {
+    sources_of(tree, &Settings::read(tree)?.config, Shadowed::Refused)
+}
+
 /// What base has, by its own settings, and the lockfiles that either side lists.
 pub fn base_sources(base: &dyn Tree, head: &TreeSources) -> Outcome<TreeSources> {
     let own = lenient_sources(base)?;
