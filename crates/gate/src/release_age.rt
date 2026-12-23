@@ -74,6 +74,11 @@ impl Justification {
             Justification::Unjustified => "unjustified",
         }
     }
+
+    pub fn named(name: &str) -> Option<Justification> {
+        let all = [Justification::SecurityFix, Justification::BundleFix, Justification::Required, Justification::Exception, Justification::Unjustified];
+        all.into_iter().find(|justification| justification.name() == name)
+    }
 }
 
 /// A package whose advisories a young version fixes: its own, or one its bundle carries. It's for people,

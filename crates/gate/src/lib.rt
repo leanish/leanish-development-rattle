@@ -11,10 +11,12 @@ pub mod age;
 #[cfg(test)]
 mod archives;
 pub mod bundle_fix_proof;
+pub mod carrier_candidates;
 pub mod carrier_fixes;
 pub mod catalogs;
 pub mod changes;
 pub mod config;
+pub mod cooldown;
 pub mod exceptions;
 #[cfg(test)]
 mod fake;
@@ -26,6 +28,7 @@ pub mod gradle;
 pub mod gradle_sources;
 pub mod inventory;
 pub mod maven_changes;
+pub mod node_runtime;
 pub mod npm_archive;
 pub mod npm_bundles;
 pub mod npm_changes;
@@ -40,6 +43,7 @@ pub mod osv_scanner;
 pub mod package;
 pub mod policy;
 pub mod release_age;
+pub mod report;
 pub mod repository_advisories;
 mod shape;
 pub mod snapshot;

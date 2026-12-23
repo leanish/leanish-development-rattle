@@ -259,11 +259,11 @@ fn packages_at<'i>(inventory: &'i Inventory, path: &str) -> Outcome<&'i [LockedP
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
-    use crate::archives::{file, packed};
+    use crate::archives::{registry_with, release_of, Release};
     use crate::catalogs::NpmCatalog;
-    use crate::fake::{texts, FakeMachine, Reply};
+    use crate::fake::texts;
     use crate::inventory::NpmLockfile;
     use crate::npm_bundles::BUNDLE_LIMITS;
     use crate::npm_lock::locked_packages;
@@ -277,14 +277,11 @@ mod tests {
     const LONG_AGO: &str = "2025-12-01";
     const YESTERDAY: &str = "2026-01-30";
 
-    /// A version of the carrier, its publish day and what it bundles.
-    type Release = (&'static str, &'static str, &'static str);
-
     /// Each version's advisories: `GHSA-a+CVE-1` is one with an alias, and after `repo:` only the repository has it.
     #[derive(Drop)]
-    struct FakeScanner {
-        affecting: Vec<(&'static str, &'static str)>,
-        works: bool,
+    pub struct FakeScanner {
+        pub affecting: Vec<(&'static str, &'static str)>,
+        pub works: bool,
     }
 
     impl Scanner for FakeScanner {
@@ -302,18 +299,6 @@ mod tests {
             };
             Ok(snapshot_of(labels.iter().map(|label| (label.as_str(), advisories(label))).collect()))
         }
-    }
-
-    fn archive_of(version: &str, bundles: &str) -> (Vec<u8>, String) {
-        let manifest = |label: &str| {
-            let (name, version) = label.rsplit_once('@').unwrap();
-            format!(r#"{{"name":"{}","version":"{}"}}"#, name, version)
-        };
-        let mut entries = vec![file("package/package.json", &manifest(&format!("carrier@{}", version)))];
-        for label in bundles.split(' ') {
-            entries.push(file(&format!("package/node_modules/{}/package.json", npm(label).name()), &manifest(label)));
-        }
-        packed(&entries)
     }
 
     /// The carrier at a path of a lockfile, with what the lockfile says that it bundles.
@@ -362,20 +347,12 @@ mod tests {
     }
 
     fn proof(upgrade: &Upgrade) -> Option<BundleFixProof> {
-        let archives: Vec<(Vec<u8>, String)> = upgrade.releases.iter().map(|(version, _, bundles)| archive_of(version, bundles)).collect();
-        let times: Vec<String> = upgrade.releases.iter().map(|(version, day, _)| format!(r#""{}":"{}T00:00:00Z""#, version, day)).collect();
-        let versions: Vec<String> = upgrade.releases.iter().zip(&archives).map(|((version, _, _), (_, integrity))| format!(r#""{}":{{"dist":{{"integrity":"{}"}}}}"#, version, integrity)).collect();
-        let packument = format!(r#"{{"time":{{{}}},"versions":{{{}}}}}"#, times.join(","), versions.join(","));
-        let urls: Vec<String> = upgrade.releases.iter().map(|(version, _, _)| format!("https://registry.npmjs.org/carrier/-/carrier-{}.tgz", version)).collect();
-        let mut replies = vec![("https://registry.npmjs.org/carrier", Reply::json(&packument))];
-        replies.extend(urls.iter().zip(&archives).map(|(url, (body, _))| (url.as_str(), Reply::bytes(body.clone()))));
-        let machine = FakeMachine::new(replies);
-
+        let machine = registry_with("carrier", &upgrade.releases);
         let (from, to) = (upgrade.releases[0], upgrade.releases[upgrade.releases.len() - 1]);
-        let other = archive_of(to.0, "other@1.0.0").1;
-        let integrity = if upgrade.has_other_archive { &other } else { &archives[archives.len() - 1].1 };
-        let base = lockfile(&[IN_PLACE, NESTED].map(|path| Copy { path, version: from.0, integrity: &archives[0].1, bundles: from.2 }));
-        let head = lockfile(&upgrade.copies.iter().map(|(path, bundles)| Copy { path, version: to.0, integrity, bundles }).collect::<Vec<_>>());
+        let from_integrity = release_of("carrier", from.0, from.2).1;
+        let integrity = release_of("carrier", to.0, if upgrade.has_other_archive { "other@1.0.0" } else { to.2 }).1;
+        let base = lockfile(&[IN_PLACE, NESTED].map(|path| Copy { path, version: from.0, integrity: &from_integrity, bundles: from.2 }));
+        let head = lockfile(&upgrade.copies.iter().map(|(path, bundles)| Copy { path, version: to.0, integrity: &integrity, bundles }).collect::<Vec<_>>());
         let registry = NpmRegistry::new(&machine);
         let reader = BundleReader::new(&machine, BUNDLE_LIMITS);
         let catalog = NpmCatalog { registry: &registry };

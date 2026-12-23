@@ -1,0 +1,213 @@
+//! The run's report: JSON for machines (secure-it and the `cooldown` job read it), and for people, GitHub's annotations
+//! and a step summary in Markdown. `is_completed` says whether the gate ran to its end; one that didn't never passes.
+
+use codec::sha2;
+use data::json::{Json, Object};
+use data::moment::Moment;
+
+use crate::cooldown::Cooldown;
+use crate::shape::list_of;
+
+/// Version 2 has the cooldown of a comparison.
+pub const REPORT_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mode {
+    Compare,
+    Scan,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Compare => "compare",
+            Mode::Scan => "scan",
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Report {
+    pub mode: Mode,
+    pub tool_commit: Option<String>,
+    pub osv_scanner: Option<String>,
+    /// `config_digest`, or `unknown` when the run ended before reading the configuration.
+    pub config_digest: String,
+    pub base_sha: Option<String>,
+    pub head_sha: String,
+    pub started_at: Moment,
+    pub completed_at: Moment,
+    pub is_completed: bool,
+    pub passes: bool,
+    pub failures: Vec<String>,
+    pub warnings: Vec<String>,
+    pub notes: Vec<String>,
+    pub gaps: Vec<String>,
+    pub error: Option<String>,
+    /// What a comparison that ran to its end holds.
+    pub cooldown: Option<Cooldown>,
+}
+
+/// The SHA-256 of `supply-chain.json` as it was read, or `default` without one.
+pub fn config_digest(text: Option<&str>) -> String {
+    match text {
+        Some(text) => format!("sha256:{}", sha2::hex(&sha2::sha256(text.as_bytes()))),
+        None => "default".to_string(),
+    }
+}
+
+impl Report {
+    fn verdict(&self) -> &'static str {
+        if self.passes { "pass" } else { "fail" }
+    }
+
+    /// The file's content.
+    pub fn json_text(&self) -> String {
+        let mut tool = Object::new();
+        set_text(&mut tool, "commit", self.tool_commit.as_deref());
+        set_text(&mut tool, "osvScanner", self.osv_scanner.as_deref());
+        let mut report = Object::of(vec![
+            ("schemaVersion", Json::Number(REPORT_SCHEMA_VERSION as f64)),
+            ("mode", Json::text(self.mode.name())),
+            ("tool", Json::Object(tool)),
+            ("configDigest", Json::text(&self.config_digest)),
+        ]);
+        set_text(&mut report, "baseSha", self.base_sha.as_deref());
+        report.set("headSha", Json::text(&self.head_sha));
+        report.set("startedAt", Json::text(&self.started_at.iso()));
+        report.set("completedAt", Json::text(&self.completed_at.iso()));
+        report.set("completed", Json::Bool(self.is_completed));
+        report.set("verdict", Json::text(self.verdict()));
+        report.set("failures", list_of(&self.failures));
+        report.set("warnings", list_of(&self.warnings));
+        report.set("notes", list_of(&self.notes));
+        report.set("gaps", list_of(&self.gaps));
+        set_text(&mut report, "error", self.error.as_deref());
+        if let Some(cooldown) = &self.cooldown {
+            report.set("cooldown", cooldown.to_json());
+        }
+        format!("{}\n", Json::Object(report).pretty("  "))
+    }
+
+    /// What to print, with GitHub's workflow commands for `with_annotations`.
+    pub fn log_lines(&self, with_annotations: bool) -> Vec<String> {
+        let marked = |command: &str, mark: &str, text: &String| {
+            if with_annotations { format!("::{}::{}", command, escaped(text)) } else { format!("{} {}", mark, text) }
+        };
+        let mut lines: Vec<String> = self.failures.iter().chain(&self.error).map(|text| marked("error", "✗", text)).collect();
+        lines.extend(self.warnings.iter().map(|text| marked("warning", "!", text)));
+        lines.extend(self.gaps.iter().map(|gap| format!("? gap: {}", gap)));
+        lines.extend(self.notes.iter().map(|note| format!("· {}", note)));
+        let ending = if self.is_completed { "" } else { " (didn't complete)" };
+        lines.push(format!("supply-chain {}: {}{}", self.mode.name(), self.verdict(), ending));
+        lines
+    }
+
+    pub fn markdown(&self) -> String {
+        let outcome = match (self.is_completed, self.passes) {
+            (false, _) => "❌ didn't complete",
+            (true, true) => "✅ pass",
+            (true, false) => "❌ fail",
+        };
+        let against = self.base_sha.as_ref().map_or(String::new(), |base| format!(" against `{}`", short(base)));
+        let mut text = format!("## supply-chain {}: {}\n", self.mode.name(), outcome);
+        text.push_str(&format!("`{}`{}, advisories as of {}.\n", short(&self.head_sha), against, self.started_at.iso()));
+        if let Some(error) = &self.error {
+            text.push_str(&format!("\n**Error:** {}\n", error));
+        }
+        text.push_str(&section("Failures", &self.failures));
+        text.push_str(&section("Warnings", &self.warnings));
+        text.push_str(&section("Coverage gaps", &self.gaps));
+        text.push_str(&section("Notes", &self.notes));
+        if let Some(cooldown) = &self.cooldown {
+            text.push_str(&section(&format!("Held by the {}-day cooldown", cooldown.release_age_days), &cooldown.lines()));
+        }
+        text.push('\n');
+        text
+    }
+}
+
+fn set_text(record: &mut Object, key: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        record.set(key, Json::text(value));
+    }
+}
+
+fn section(title: &str, lines: &[String]) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let items: Vec<String> = lines.iter().map(|line| format!("- {}", line.replace("|", "\\|"))).collect();
+    format!("\n### {} ({})\n\n{}\n", title, lines.len(), items.join("\n"))
+}
+
+fn short(sha: &str) -> String {
+    sha.chars().take(12).collect()
+}
+
+/// A workflow command ends at its line's end, so the text's own line ends are written as codes.
+pub fn escaped(text: &str) -> String {
+    text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cooldown::tests::holding_one;
+    use crate::fake::texts;
+
+    fn report() -> Report {
+        Report {
+            mode: Mode::Compare,
+            tool_commit: None,
+            osv_scanner: Some("2.6.0".to_string()),
+            config_digest: config_digest(None),
+            base_sha: Some("b".repeat(40)),
+            head_sha: "a".repeat(40),
+            started_at: Moment::read("2026-10-10T00:00:00Z").unwrap(),
+            completed_at: Moment::read("2026-10-10T00:00:05Z").unwrap(),
+            is_completed: true,
+            passes: false,
+            failures: texts(&["a|b 100%\nmore"]),
+            warnings: texts(&["careful"]),
+            notes: texts(&["fixed: x"]),
+            gaps: Vec::new(),
+            error: None,
+            cooldown: Some(Cooldown { release_age_days: 7, held: Vec::new() }),
+        }
+    }
+
+    #[test]
+    fn writes_its_fields_in_order_without_the_absent_ones() {
+        let expected = format!(
+            r#"{{"schemaVersion":2,"mode":"compare","tool":{{"osvScanner":"2.6.0"}},"configDigest":"default","baseSha":"{}","headSha":"{}","startedAt":"2026-10-10T00:00:00.000Z","completedAt":"2026-10-10T00:00:05.000Z","completed":true,"verdict":"fail","failures":["a|b 100%\nmore"],"warnings":["careful"],"notes":["fixed: x"],"gaps":[],"cooldown":{{"evaluated":true,"releaseAgeDays":7,"held":[]}}}}"#,
+            "b".repeat(40),
+            "a".repeat(40)
+        );
+        let text = report().json_text();
+        assert_eq!(Json::parse(&text).unwrap().compact(), expected);
+        assert!(text.starts_with("{\n  \"schemaVersion\": 2,\n") && text.ends_with("}\n"));
+    }
+
+    #[test]
+    fn logs_for_people_or_for_github() {
+        let stopped = Report { is_completed: false, error: Some("no network".to_string()), gaps: texts(&["x"]), ..report() };
+        assert_eq!(stopped.log_lines(false).join("|"), "✗ a|b 100%\nmore|✗ no network|! careful|? gap: x|· fixed: x|supply-chain compare: fail (didn't complete)");
+        assert_eq!(stopped.log_lines(true)[..3].join(" "), "::error::a|b 100%25%0Amore ::error::no network ::warning::careful");
+    }
+
+    #[test]
+    fn summarizes_in_markdown() {
+        let expected = "## supply-chain compare: ❌ fail\n`aaaaaaaaaaaa` against `bbbbbbbbbbbb`, advisories as of 2026-10-10T00:00:00.000Z.\n\n### Failures (1)\n\n- a\\|b 100%\nmore\n\n### Warnings (1)\n\n- careful\n\n### Notes (1)\n\n- fixed: x\n\n";
+        assert_eq!(report().markdown(), expected);
+        let held = Report { cooldown: Some(holding_one()), passes: true, ..report() }.markdown();
+        assert!(held.starts_with("## supply-chain compare: ✅ pass\n") && held.contains("\n### Held by the 7-day cooldown (1)\n\n- npm vite@8.3.3: published"));
+        let stopped = Report { is_completed: false, error: Some("no".to_string()), base_sha: None, ..report() }.markdown();
+        assert!(stopped.starts_with("## supply-chain compare: ❌ didn't complete\n`aaaaaaaaaaaa`, advisories as of 2026-10-10T00:00:00.000Z.\n\n**Error:** no\n"));
+    }
+
+    #[test]
+    fn digests_the_configuration() {
+        assert_eq!(config_digest(Some("")), "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    }
+}

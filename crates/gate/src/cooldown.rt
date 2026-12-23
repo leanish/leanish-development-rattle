@@ -1,0 +1,290 @@
+//! The cooldown: every version that a change adds is held while it's younger than `releaseAgeDays`, whatever let it
+//! through (the security fix that the rule picks, a version that this fix requires, an exception). Needing a version
+//! doesn't make it safe: whoever controls a publisher can put malware in a real fix. The `supply-chain` verdict says
+//! whether the change is right; the separate `cooldown` check stays red while anything is held, so taking it earlier
+//! is a person's explicit decision.
+//!
+//! The policy that judges a pull request is the head's, like its exceptions.
+
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::moment::Moment;
+use versions::scheme::Ecosystem;
+
+use crate::package::PackageVersion;
+use crate::release_age::{HeldGroup, HeldTarget, HeldVersion, Justification};
+use crate::report::REPORT_SCHEMA_VERSION;
+use crate::shape::{list_of, texts};
+
+/// What a comparison holds.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Cooldown {
+    pub release_age_days: u64,
+    pub held: Vec<HeldVersion>,
+}
+
+impl Cooldown {
+    /// When the last version held has waited; nothing when none is.
+    pub fn until(&self) -> Option<Moment> {
+        self.held.iter().map(|held| held.eligible_at).max()
+    }
+
+    /// A line for each version held, for logs and annotations.
+    pub fn lines(&self) -> Vec<String> {
+        let line = |held: &HeldVersion| {
+            format!(
+                "{} {}: published {}, held until {} ({})",
+                held.version.ecosystem().name(),
+                held.version.label(),
+                held.published.iso(),
+                held.eligible_at.iso(),
+                why(held.justification)
+            )
+        };
+        self.held.iter().map(line).collect()
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::Object(Object::of(vec![
+            ("evaluated", Json::Bool(true)),
+            ("releaseAgeDays", Json::whole(self.release_age_days)),
+            ("held", Json::List(self.held.iter().map(held_json).collect())),
+        ]))
+    }
+}
+
+fn why(justification: Justification) -> &'static str {
+    match justification {
+        Justification::SecurityFix => "the security fix the version rule picks",
+        Justification::BundleFix => "the carrier version the rule picks for advisories in its bundle",
+        Justification::Required => "required by a security fix",
+        Justification::Exception => "a release-age exception",
+        Justification::Unjustified => "not justified (the supply-chain check fails too)",
+    }
+}
+
+fn held_json(held: &HeldVersion) -> Json {
+    let mut entry = Object::of(vec![
+        ("ecosystem", Json::text(held.version.ecosystem().name())),
+        ("name", Json::text(held.version.name())),
+        ("version", Json::text(&held.version.version)),
+        ("replaced", list_of(&held.replaced)),
+        ("published", Json::text(&held.published.iso())),
+        ("eligibleAt", Json::text(&held.eligible_at.iso())),
+        ("justification", Json::text(held.justification.name())),
+    ]);
+    if !held.targets.is_empty() {
+        entry.set("targets", Json::List(held.targets.iter().map(target_json).collect()));
+    }
+    Json::Object(entry)
+}
+
+fn target_json(target: &HeldTarget) -> Json {
+    let group = |group: &HeldGroup| Json::Object(Object::of(vec![("ids", list_of(&group.ids)), ("replaced", list_of(&group.replaced))]));
+    Json::Object(Object::of(vec![
+        ("name", Json::text(&target.name)),
+        ("bundled", Json::Bool(target.is_bundled)),
+        ("replaced", list_of(&target.replaced)),
+        ("proposed", list_of(&target.proposed)),
+        ("groups", Json::List(target.groups.iter().map(group).collect())),
+    ]))
+}
+
+/// The cooldown in the report of a comparison, which has to be complete, passing and of `expected_head`. A report
+/// without a cooldown is a failure: it never means that nothing is held.
+pub fn cooldown_of(report: &Json, expected_head: &str) -> Outcome<Cooldown> {
+    let Some(report) = report.as_object() else {
+        return fail("the report isn't a JSON object".to_string());
+    };
+    if report.get("schemaVersion").and_then(|version| version.as_whole()) != Some(REPORT_SCHEMA_VERSION as u64) {
+        return fail(format!("the report's schemaVersion isn't {}", REPORT_SCHEMA_VERSION));
+    }
+    if text(report, "mode") != Some("compare") {
+        return fail("the report isn't a comparison".to_string());
+    }
+    if text(report, "headSha") != Some(expected_head) {
+        return fail(format!("the report is for {}, not {}", shown(report.get("headSha")), expected_head));
+    }
+    if report.get("completed") != Some(&Json::Bool(true)) || text(report, "verdict") != Some("pass") {
+        return fail("the comparison didn't complete with a pass".to_string());
+    }
+    let Some(cooldown) = report.get("cooldown").and_then(|cooldown| cooldown.as_object()) else {
+        return fail("the report has no cooldown".to_string());
+    };
+    match cooldown.get("evaluated").and_then(|evaluated| evaluated.as_bool()) {
+        Some(true) => {}
+        Some(false) => return fail(format!("the cooldown wasn't evaluated: {}", shown(cooldown.get("reason")))),
+        None => return fail("the report's cooldown is malformed".to_string()),
+    }
+    let days = cooldown.get("releaseAgeDays").and_then(|days| days.as_whole());
+    let Some(release_age_days) = days else {
+        return fail("the report's cooldown has no valid releaseAgeDays".to_string());
+    };
+    let Some(held) = cooldown.get("held").and_then(|held| held.as_list()) else {
+        return fail("the report's cooldown has no held list".to_string());
+    };
+    Ok(Cooldown { release_age_days, held: held.iter().map(held_version).collect::<Outcome<Vec<HeldVersion>>>()? })
+}
+
+fn text<'j>(record: &'j Object, key: &str) -> Option<&'j str> {
+    record.get(key)?.as_text()
+}
+
+/// A field that isn't what it should be, for a message.
+fn shown(value: Option<&Json>) -> String {
+    match value {
+        None => "undefined".to_string(),
+        Some(Json::Text(text)) => text.clone(),
+        Some(other) => other.compact(),
+    }
+}
+
+/// A version held, as a report has it.
+pub fn held_version(raw: &Json) -> Outcome<HeldVersion> {
+    let Some(entry) = raw.as_object() else {
+        return fail("a held entry isn't an object".to_string());
+    };
+    let name = required(entry, "ecosystem")?;
+    let Some(ecosystem) = Ecosystem::named(name) else {
+        return fail(format!("a held entry has an unknown ecosystem {}", name));
+    };
+    let name = required(entry, "justification")?;
+    let Some(justification) = Justification::named(name) else {
+        return fail(format!("a held entry has an unknown justification {}", name));
+    };
+    let Some(replaced) = entry.get("replaced").and_then(texts) else {
+        return fail("a held entry has no replaced list".to_string());
+    };
+    let targets = match entry.get("targets") {
+        None => Vec::new(),
+        Some(Json::List(targets)) => targets.iter().map(held_target).collect::<Outcome<Vec<HeldTarget>>>()?,
+        Some(_) => return fail("a held entry's targets aren't a list".to_string()),
+    };
+    Ok(HeldVersion {
+        version: PackageVersion::new(ecosystem, required(entry, "name")?, required(entry, "version")?),
+        replaced,
+        published: instant(entry, "published")?,
+        eligible_at: instant(entry, "eligibleAt")?,
+        justification,
+        targets,
+    })
+}
+
+fn required<'j>(entry: &'j Object, key: &str) -> Outcome<&'j str> {
+    match text(entry, key) {
+        Some(value) if !value.is_empty() => Ok(value),
+        _ => fail(format!("a held entry has no {}", key)),
+    }
+}
+
+fn instant(entry: &Object, key: &str) -> Outcome<Moment> {
+    let value = required(entry, key)?;
+    match Moment::read(value) {
+        Some(moment) if moment.iso() == value => Ok(moment),
+        _ => fail(format!("a held entry's {} isn't an ISO instant", key)),
+    }
+}
+
+fn held_target(raw: &Json) -> Outcome<HeldTarget> {
+    let entry = raw.as_object();
+    let name = entry.and_then(|entry| text(entry, "name")).filter(|name| !name.is_empty());
+    let is_bundled = entry.and_then(|entry| entry.get("bundled")).and_then(|bundled| bundled.as_bool());
+    let (Some(entry), Some(name), Some(is_bundled)) = (entry, name, is_bundled) else {
+        return fail("a held target has no name or bundled flag".to_string());
+    };
+    let (Some(replaced), Some(proposed)) = (entry.get("replaced").and_then(texts), entry.get("proposed").and_then(texts)) else {
+        return fail(format!("held target {} has no version lists", name));
+    };
+    let groups = entry.get("groups").and_then(|groups| groups.as_list()).and_then(|groups| groups.iter().map(held_group).collect::<Option<Vec<HeldGroup>>>());
+    match groups {
+        Some(groups) => Ok(HeldTarget { name: name.to_string(), is_bundled, replaced, proposed, groups }),
+        None => fail(format!("held target {} has no advisory groups", name)),
+    }
+}
+
+fn held_group(raw: &Json) -> Option<HeldGroup> {
+    let ids = texts(raw.get("ids")?)?;
+    if ids.is_empty() {
+        return None;
+    }
+    Some(HeldGroup { ids, replaced: texts(raw.get("replaced")?)? })
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    const HEAD: &str = "aaaa";
+    const HELD: &str = r#"{"ecosystem":"npm","name":"vite","version":"8.3.3","replaced":["8.3.2"],"published":"2026-10-06T00:00:00.000Z","eligibleAt":"2026-10-13T00:00:00.000Z","justification":"security-fix"}"#;
+    const TARGETS: &str = r#""targets":[{"name":"vite","bundled":false,"replaced":["8.3.2"],"proposed":["8.3.3"],"groups":[{"ids":["CVE-1","GHSA-a"],"replaced":["8.3.2"]}]}]"#;
+
+    fn cooldown(held: &str) -> String {
+        format!(r#"{{"evaluated":true,"releaseAgeDays":7,"held":[{}]}}"#, held)
+    }
+
+    pub fn holding_one() -> Cooldown {
+        read(&cooldown(HELD)).unwrap()
+    }
+
+    fn read(cooldown: &str) -> Outcome<Cooldown> {
+        let report = format!(r#"{{"schemaVersion":2,"mode":"compare","headSha":"{}","completed":true,"verdict":"pass","cooldown":{}}}"#, HEAD, cooldown);
+        cooldown_of(&Json::parse(&report).unwrap(), HEAD)
+    }
+
+    fn problem(report: &str) -> String {
+        cooldown_of(&Json::parse(report).unwrap(), HEAD).err().unwrap().message().to_string()
+    }
+
+    #[test]
+    fn reads_what_it_writes() {
+        let targeted = format!("{},{}}}", HELD.trim_end_matches('}'), TARGETS);
+        let later = HELD.replace("10-13", "10-14");
+        for held in ["".to_string(), HELD.to_string(), targeted, format!("{},{}", HELD, later)] {
+            assert_eq!(read(&cooldown(&held)).unwrap().to_json().compact(), cooldown(&held));
+        }
+        let until = |held: &str| read(&cooldown(held)).unwrap().until().map(|until| until.day());
+        assert_eq!(until(&format!("{},{}", later, HELD)).as_deref(), Some("2026-10-14"));
+        assert_eq!(until(""), None);
+    }
+
+    #[test]
+    fn says_what_is_held() {
+        assert_eq!(
+            holding_one().lines().join("\n"),
+            "npm vite@8.3.3: published 2026-10-06T00:00:00.000Z, held until 2026-10-13T00:00:00.000Z (the security fix the version rule picks)"
+        );
+    }
+
+    #[test]
+    fn refuses_a_report_that_cant_be_trusted() {
+        let whole = |head: &str, schema: &str, rest: &str| format!(r#"{{"schemaVersion":{},"mode":"compare","headSha":{}{}}}"#, schema, head, rest);
+        assert_eq!(problem("[]"), "the report isn't a JSON object");
+        assert_eq!(problem(&whole("\"aaaa\"", "1", "")), "the report's schemaVersion isn't 2");
+        assert_eq!(problem(r#"{"schemaVersion":2,"mode":"scan"}"#), "the report isn't a comparison");
+        assert_eq!(problem(&whole("\"bbbb\"", "2", "")), "the report is for bbbb, not aaaa");
+        assert_eq!(problem(r#"{"schemaVersion":2,"mode":"compare"}"#), "the report is for undefined, not aaaa");
+        assert_eq!(problem(&whole("\"aaaa\"", "2", r#","completed":true,"verdict":"fail""#)), "the comparison didn't complete with a pass");
+        assert_eq!(problem(&whole("\"aaaa\"", "2", r#","completed":true,"verdict":"pass""#)), "the report has no cooldown");
+    }
+
+    #[test]
+    fn refuses_a_malformed_cooldown() {
+        let problem = |cooldown: &str| read(cooldown).err().unwrap().message().to_string();
+        assert_eq!(problem(r#"{"evaluated":false,"reason":"legacy report"}"#), "the cooldown wasn't evaluated: legacy report");
+        assert_eq!(problem("{}"), "the report's cooldown is malformed");
+        assert_eq!(problem(r#"{"evaluated":true,"releaseAgeDays":-1}"#), "the report's cooldown has no valid releaseAgeDays");
+        assert_eq!(problem(r#"{"evaluated":true,"releaseAgeDays":7}"#), "the report's cooldown has no held list");
+        let changed = |from: &str, to: &str| problem(&cooldown(&HELD.replace(from, to)));
+        assert_eq!(changed("2026-10-13T00:00:00.000Z", "soon"), "a held entry's eligibleAt isn't an ISO instant");
+        assert_eq!(changed("2026-10-13T00:00:00.000Z", "2026-10-13"), "a held entry's eligibleAt isn't an ISO instant");
+        assert_eq!(changed("security-fix", "trusted"), "a held entry has an unknown justification trusted");
+        assert_eq!(changed("\"npm\"", "\"pip\""), "a held entry has an unknown ecosystem pip");
+        assert_eq!(changed("\"8.3.3\"", "\"\""), "a held entry has no version");
+        assert_eq!(changed("[\"8.3.2\"]", "[1]"), "a held entry has no replaced list");
+        let with = |targets: &str| problem(&cooldown(&format!("{},{}}}", HELD.trim_end_matches('}'), targets)));
+        assert_eq!(with(r#""targets":{}"#), "a held entry's targets aren't a list");
+        assert_eq!(with(&TARGETS.replace("false", "0")), "a held target has no name or bundled flag");
+        assert_eq!(with(&TARGETS.replace("[\"8.3.3\"]", "1")), "held target vite has no version lists");
+        assert_eq!(with(&TARGETS.replace("\"CVE-1\",\"GHSA-a\"", "")), "held target vite has no advisory groups");
+    }
+}

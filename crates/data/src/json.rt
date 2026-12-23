@@ -29,6 +29,11 @@ impl Json {
         Json::Number(u32::try_from(value).expect("a count fits in 32 bits") as f64)
     }
 
+    /// The number nearest to `value`, by its text, since a cast can't be proved exact.
+    pub fn whole(value: u64) -> Json {
+        Json::Number(value.to_string().parse().unwrap_or(f64::MAX))
+    }
+
     pub fn as_text(&self) -> Option<&str> {
         match self {
             Json::Text(value) => Some(value.as_str()),

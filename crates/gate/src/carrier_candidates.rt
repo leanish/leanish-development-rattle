@@ -1,0 +1,458 @@
+//! Security fixes for bundled npm copies that fail. A bundled copy can't move by itself, so its advisories are the
+//! targets of a move of its carrier, the nearest locked ancestor that isn't bundled, which `carrier_fixes` chooses. A
+//! version of a carrier has one fix, whatever lockfiles and paths have it: for every failing copy that it bundles, and
+//! for its own failing advisories. Its bundle is read from its locked archive, and has to be what each lockfile says.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use data::failure::{fail, Outcome};
+use data::moment::Moment;
+use data::order::{by_code_units, sorted};
+use data::ordered::{distinct, Ordered};
+use pattern::Parts;
+use versions::scheme::Ecosystem;
+
+use crate::carrier_fixes::{choose_carrier, CarriedTarget, CarrierChoice, CarrierSearch, CarrierServices, RegistryBundles};
+use crate::changes::VersionCatalog;
+use crate::config::Config;
+use crate::findings::Finding;
+use crate::inventory::{npm_location, NpmLockfile};
+use crate::npm_bundles::{bundle_mismatches, BundleContents, BundleReader, BundledPackage};
+use crate::npm_lock::LockedPackage;
+use crate::npm_registry::NpmRegistry;
+use crate::package::Package;
+use crate::snapshot::Scanner;
+use crate::young_fixes::{compatible_line, fixes, moves_from, veto_note, Direction, RecordedVetoes};
+
+/// An npm copy and the lockfile that has it.
+#[derive(Clone, Copy)]
+pub struct CopyIn<'a> {
+    pub lockfile: &'a NpmLockfile,
+    pub copy: &'a LockedPackage,
+}
+
+impl CopyIn<'_> {
+    fn location(&self) -> String {
+        npm_location(&self.lockfile.path, &self.copy.path)
+    }
+}
+
+/// A bundled package with failing copies, each list without repeats.
+#[derive(Clone, Default, Drop)]
+pub struct Carried {
+    pub versions: Vec<String>,
+    pub locations: Vec<String>,
+    pub advisories: Vec<String>,
+}
+
+/// A version of a carrier that bundles failing copies.
+#[derive(Clone, Drop)]
+pub struct CarrierGroup<'a> {
+    pub carrier: Package,
+    pub version: String,
+    /// Where it is.
+    pub copies: Vec<CopyIn<'a>>,
+    /// By name.
+    pub carried: Ordered<Carried>,
+    pub is_malicious: bool,
+    pub severities: Vec<Option<String>>,
+}
+
+/// Each npm copy, by its location in the gate's messages.
+pub fn npm_copies(lockfiles: &[NpmLockfile]) -> BTreeMap<String, CopyIn<'_>> {
+    let copies = lockfiles.iter().flat_map(|lockfile| lockfile.packages.iter().map(move |copy| CopyIn { lockfile, copy }));
+    copies.map(|copy| (copy.location(), copy)).collect()
+}
+
+/// The copy whose archive ships the bundled one at `path`.
+pub fn carrier_of<'a>(lockfile: &'a NpmLockfile, path: &str) -> Outcome<&'a LockedPackage> {
+    let mut current = path;
+    while let Some(cut) = current.rfind("/node_modules/") {
+        current = current.part(0, cut);
+        match lockfile.packages.iter().find(|package| package.path == current) {
+            Some(parent) if !parent.is_bundled => return Ok(parent),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    fail(format!("{}: no locked package ships the bundled {}", lockfile.path, path))
+}
+
+/// The findings with the locations that an ordinary fix can move, and the bundled ones by carrier.
+#[derive(Drop)]
+pub struct SplitFindings<'a> {
+    pub rest: Vec<Finding>,
+    pub carriers: Vec<CarrierGroup<'a>>,
+}
+
+pub fn split_bundled<'a>(findings: &[Finding], lockfiles: &'a [NpmLockfile]) -> Outcome<SplitFindings<'a>> {
+    let copies = npm_copies(lockfiles);
+    let mut groups: Ordered<CarrierGroup<'a>> = Ordered::new();
+    let mut rest = Vec::new();
+    for finding in findings {
+        let mut left = Vec::new();
+        for location in &finding.locations {
+            let bundled = copies.get(location).filter(|found| finding.version.ecosystem() == Ecosystem::Npm && found.copy.is_bundled);
+            let Some(CopyIn { lockfile, copy }) = bundled.copied() else {
+                left.push(location.clone());
+                continue;
+            };
+            let carrier = carrier_of(lockfile, &copy.path)?;
+            let package = Package::new(Ecosystem::Npm, &carrier.name);
+            let group = groups.get_or_add(&package.at(&carrier.version).key(), || CarrierGroup {
+                carrier: package.clone(),
+                version: carrier.version.clone(),
+                copies: Vec::new(),
+                carried: Ordered::new(),
+                is_malicious: false,
+                severities: Vec::new(),
+            });
+            if !group.copies.iter().any(|own| own.lockfile.path == lockfile.path && own.copy.path == carrier.path) {
+                group.copies.push(CopyIn { lockfile, copy: carrier });
+            }
+            let carried = group.carried.get_or_add(&copy.name, || Carried::default());
+            add_once(&mut carried.versions, &copy.version);
+            add_once(&mut carried.locations, location);
+            add_once(&mut carried.advisories, &finding.advisory);
+            group.is_malicious |= finding.is_malicious;
+            group.severities.push(finding.severity.clone());
+        }
+        if !left.is_empty() {
+            rest.push(Finding { locations: left, ..finding.clone() });
+        }
+    }
+    Ok(SplitFindings { rest, carriers: groups.into_values() })
+}
+
+fn add_once(texts: &mut Vec<String>, text: &str) {
+    if !texts.iter().any(|own| own == text) {
+        texts.push(text.to_string());
+    }
+}
+
+/// A bundled package that a move of its carrier replaces. The lists are sorted.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct CarriedPackage {
+    pub name: String,
+    /// Its failing versions in the bundle.
+    pub from: Vec<String>,
+    pub locations: Vec<String>,
+    /// The advisory groups that the move removes from it.
+    pub advisories: Vec<String>,
+    /// Its versions in the chosen carrier: none when that ships none, or when there's no choice.
+    pub to: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct CarrierContext<'a> {
+    pub reader: &'a BundleReader<'a>,
+    pub registry: &'a NpmRegistry<'a>,
+    pub catalog: &'a dyn VersionCatalog,
+    pub config: &'a Config,
+    pub now: Moment,
+    pub scanner: &'a dyn Scanner,
+}
+
+#[derive(Drop)]
+pub struct CarrierDecision {
+    pub from: String,
+    pub locations: Vec<String>,
+    pub carries: Vec<CarriedPackage>,
+    /// The carrier's own advisories that no version fixes. They stay, as for any fix.
+    pub unfixable: Vec<String>,
+    pub outcome: CarrierOutcome,
+}
+
+#[derive(Drop)]
+pub enum CarrierOutcome {
+    /// Whether anything about the version's identity blocks it is the caller's to judge, since that depends on every
+    /// copy that is replaced along with it.
+    Move(CarrierMove),
+    /// The rule has no move.
+    Refused(String),
+    /// Something that the rule needs couldn't be read. It's a check that failed, and never a refusal.
+    Undecided(String),
+}
+
+#[derive(Drop)]
+pub struct CarrierMove {
+    pub version: String,
+    pub line: String,
+    /// Whether the gate wouldn't hold it.
+    pub has_waited: bool,
+    pub leaves_line: bool,
+    pub vetoes: RecordedVetoes,
+}
+
+/// The move for `group`, which also fixes the carrier's `own` failing advisories.
+#[unconfined]
+pub fn decide_carrier(group: &CarrierGroup, own: &[String], is_malicious: bool, context: &CarrierContext) -> Outcome<CarrierDecision> {
+    let decided = decide(group, own, is_malicious, context)?;
+    let carries = group.carried.entries().iter().map(|(name, carried)| CarriedPackage {
+        name: name.clone(),
+        from: sorted(carried.versions.clone()),
+        locations: sorted(carried.locations.clone()),
+        advisories: sorted(carried.advisories.clone()),
+        to: sorted(distinct(decided.bundle.iter().filter(|package| package.name == *name).map(|package| package.version.clone()).collect())),
+    });
+    let mut carries: Vec<CarriedPackage> = carries.collect();
+    carries.sort_by(|left, right| by_code_units(&left.name, &right.name));
+    Ok(CarrierDecision {
+        from: group.version.clone(),
+        locations: sorted(group.copies.iter().map(|copy| copy.location()).collect()),
+        carries,
+        unfixable: decided.unfixable,
+        outcome: decided.outcome,
+    })
+}
+
+#[derive(Drop)]
+struct Decided {
+    outcome: CarrierOutcome,
+    /// The chosen version's.
+    bundle: Vec<BundledPackage>,
+    unfixable: Vec<String>,
+}
+
+fn without_move(outcome: CarrierOutcome, unfixable: Vec<String>) -> Outcome<Decided> {
+    Ok(Decided { outcome, bundle: Vec::new(), unfixable })
+}
+
+#[unconfined]
+fn decide(group: &CarrierGroup, own: &[String], is_malicious: bool, context: &CarrierContext) -> Outcome<Decided> {
+    let (carrier, config) = (&group.carrier, context.config);
+    let label = carrier.at(&group.version).label();
+    let Some(first) = group.copies.first() else {
+        return fail(format!("{} is in no lockfile", label));
+    };
+    if group.copies.iter().any(|copy| copy.copy.integrity != first.copy.integrity) {
+        return without_move(CarrierOutcome::Refused(format!("the copies of {} lock different archives", label)), Vec::new());
+    }
+    let contents: Arc<BundleContents> = context.reader.read(&carrier.name, &group.version, first.copy.integrity.as_deref())?;
+    let from_bundle = match contents.as_ref() {
+        BundleContents::Complete(bundle) => bundle,
+        BundleContents::Unknown(reason) => return without_move(CarrierOutcome::Undecided(format!("{}'s bundle can't be read: {}", label, reason)), Vec::new()),
+    };
+    let mut mismatches = Vec::new();
+    for CopyIn { lockfile, copy } in &group.copies {
+        mismatches.extend(bundle_mismatches(&lockfile.packages, &copy.path, from_bundle).into_iter().map(|problem| format!("{}: {}", lockfile.path, problem)));
+    }
+    if !mismatches.is_empty() {
+        return without_move(CarrierOutcome::Refused(mismatches.join("; ")), Vec::new());
+    }
+    let Some(listed) = context.catalog.versions(carrier)? else {
+        return without_move(CarrierOutcome::Undecided(format!("the registry doesn't list {}'s versions completely, so the rule can't be applied", carrier.name)), Vec::new());
+    };
+    let direction = if is_malicious { Direction::Any } else { Direction::Above };
+    let versions = moves_from(carrier, &group.version, &listed, direction)?;
+    let (fixable, unfixable) = split_fixable(group, own, &versions, context)?;
+    let carried = group.carried.entries().iter().flat_map(|(name, carried)| {
+        carried.advisories.iter().map(move |advisory| CarriedTarget { name: name.clone(), advisory: advisory.clone() })
+    });
+    let carried: Vec<CarriedTarget> = carried.collect();
+    if !is_malicious && carried.is_empty() && fixable.is_empty() {
+        let targets = if own.is_empty() { "anything reviewed".to_string() } else { own.join(", ") };
+        return without_move(CarrierOutcome::Refused(format!("no version of {} fixes {}", carrier.name, targets)), unfixable);
+    }
+    let search = CarrierSearch { carrier: carrier.clone(), from: &group.version, from_bundle, carried, own: fixable, is_malicious, versions };
+    let bundles = RegistryBundles { name: &carrier.name, reader: context.reader, registry: context.registry };
+    let services = CarrierServices { bundles: &bundles, scanner: context.scanner, catalog: context.catalog, config, now: context.now };
+    let chosen = match choose_carrier(&search, &services)? {
+        CarrierChoice::Chosen(chosen) => chosen,
+        // The vetoes go last: a retry reads the reason without them.
+        CarrierChoice::None { reason, vetoed } => return without_move(CarrierOutcome::Refused(format!("{}{}", reason, veto_note(&vetoed))), unfixable),
+        CarrierChoice::Undecided(reason) => return without_move(CarrierOutcome::Undecided(reason), unfixable),
+    };
+    let leaves_line = chosen.line != compatible_line(config, carrier, &group.version)?;
+    let outcome = CarrierOutcome::Move(CarrierMove {
+        version: chosen.version,
+        line: chosen.line,
+        // The gate never holds a trusted package. Away from malware, the choice has waited anyway.
+        has_waited: chosen.has_waited || config.trusts(carrier),
+        leaves_line,
+        vetoes: chosen.vetoes,
+    });
+    Ok(Decided { outcome, bundle: chosen.bundle, unfixable })
+}
+
+/// The carrier's own advisories that some version fixes, and those that none does, which can't hold back the fix of a
+/// bundled one.
+fn split_fixable(group: &CarrierGroup, own: &[String], versions: &[String], context: &CarrierContext) -> Outcome<(Vec<String>, Vec<String>)> {
+    let (mut fixable, mut unfixable) = (Vec::new(), Vec::new());
+    if own.is_empty() {
+        return Ok((fixable, unfixable));
+    }
+    let mut covered = vec![group.carrier.at(&group.version)];
+    covered.extend(versions.iter().map(|version| group.carrier.at(version)));
+    let snapshot = context.scanner.scan(&covered, &[])?;
+    for advisory in own {
+        let target = [snapshot.group(advisory)];
+        let mut is_fixed = false;
+        for version in versions {
+            if fixes(&snapshot, &group.carrier, &group.version, &target, version, &[])? {
+                is_fixed = true;
+                break;
+            }
+        }
+        if is_fixed { fixable.push(advisory.clone()) } else { unfixable.push(advisory.clone()) }
+    }
+    Ok((fixable, unfixable))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archives::{registry_with, release_of, Release};
+    use crate::bundle_fix_proof::tests::FakeScanner;
+    use crate::catalogs::NpmCatalog;
+    use crate::fake::texts;
+    use crate::npm_bundles::BUNDLE_LIMITS;
+    use crate::npm_lock::locked_packages;
+    use crate::package::PackageVersion;
+    use crate::snapshot::tests::npm;
+    use crate::young_fixes::tests::now;
+    use data::json::Json;
+
+    fn lockfile(path: &str, entries: &str) -> NpmLockfile {
+        let lock = Json::parse(&format!(r#"{{"lockfileVersion":3,"packages":{{"":{{"name":"app"}},{}}}}}"#, entries)).unwrap();
+        NpmLockfile { path: path.to_string(), packages: locked_packages(&lock).unwrap(), bundle_problems: Vec::new() }
+    }
+
+    fn finding(version: PackageVersion, locations: &[&str]) -> Finding {
+        Finding {
+            version,
+            advisory: "GHSA-brace".to_string(),
+            ids: texts(&["GHSA-brace"]),
+            is_malicious: false,
+            is_reviewed: true,
+            is_repository_only: false,
+            summary: None,
+            severity: Some("HIGH".to_string()),
+            locations: texts(locations),
+        }
+    }
+
+    const CARRIER: &str = r#""node_modules/carrier":{"version":"1.0.0"},"node_modules/carrier/node_modules/brace":{"version":"5.0.9","inBundle":true}"#;
+
+    #[test]
+    fn groups_bundled_copies_by_carrier() {
+        let nested = r#""node_modules/carrier/node_modules/minimatch":{"version":"10.2.5","inBundle":true},"node_modules/carrier/node_modules/minimatch/node_modules/brace":{"version":"5.0.9","inBundle":true},"node_modules/brace":{"version":"5.0.9"}"#;
+        let lockfiles = [lockfile("package-lock.json", &format!("{},{}", CARRIER, nested)), lockfile("infra/package-lock.json", CARRIER)];
+        let bundled = ["node_modules/carrier/node_modules/brace", "node_modules/carrier/node_modules/minimatch/node_modules/brace", "infra/node_modules/carrier/node_modules/brace"];
+        let all: Vec<&str> = std::iter::once("node_modules/brace").chain(bundled).collect();
+        let split = split_bundled(&[finding(npm("brace@5.0.9"), &all)], &lockfiles).unwrap();
+        assert_eq!((split.rest.len(), split.rest[0].locations.join(" ")), (1, "node_modules/brace".to_string()));
+        assert_eq!(split.carriers.len(), 1);
+        let group = &split.carriers[0];
+        assert_eq!(group.carrier.at(&group.version).label(), "carrier@1.0.0");
+        assert_eq!(group.copies.iter().map(|copy| copy.location()).collect::<Vec<_>>().join(" "), "node_modules/carrier infra/node_modules/carrier");
+        let carried = group.carried.get("brace").unwrap();
+        assert_eq!((carried.locations.join(" "), carried.versions.len(), carried.advisories.len()), (bundled.join(" "), 1, 1));
+        assert_eq!((group.severities.len(), group.is_malicious), (3, false));
+    }
+
+    #[test]
+    fn leaves_other_ecosystems_alone() {
+        let maven = finding(PackageVersion::new(Ecosystem::Maven, "org:lib", "1.0"), &["node_modules/carrier/node_modules/brace"]);
+        let lockfiles = [lockfile("package-lock.json", CARRIER)];
+        let split = split_bundled(&[maven.clone()], &lockfiles).unwrap();
+        assert!(split.rest == [maven] && split.carriers.is_empty());
+    }
+
+    const OLD: &str = "2025-12-01";
+    const RELEASES: [Release; 2] = [("1.0.0", OLD, "brace@5.0.9"), ("1.1.0", "2025-12-20", "brace@5.0.12")];
+
+    /// A decision about the version 1.0.0 of `name`, which the lockfile says has `brace` at `locked`.
+    #[derive(Drop)]
+    struct Case {
+        name: &'static str,
+        releases: Vec<Release>,
+        locked: &'static str,
+        affecting: Vec<(&'static str, &'static str)>,
+        own: Vec<&'static str>,
+        config: &'static str,
+        carries_nothing: bool,
+    }
+
+    fn case() -> Case {
+        Case { name: "carrier", releases: RELEASES.to_vec(), locked: "5.0.9", affecting: vec![("brace@5.0.9", "GHSA-brace")], own: Vec::new(), config: "{}", carries_nothing: false }
+    }
+
+    fn decided(case: &Case) -> CarrierDecision {
+        let machine = registry_with(case.name, &case.releases);
+        let (_, integrity) = release_of(case.name, "1.0.0", case.releases[0].2);
+        let bundled = format!("node_modules/{}/node_modules/brace", case.name);
+        let entries = format!(r#""node_modules/{}":{{"version":"1.0.0","integrity":"{}"}},"{}":{{"version":"{}","inBundle":true}}"#, case.name, integrity, bundled, case.locked);
+        let lockfiles = [lockfile("package-lock.json", &entries)];
+        let split = split_bundled(&[finding(npm("brace@5.0.9"), &[&bundled])], &lockfiles).unwrap();
+        let mut group = split.carriers[0].clone();
+        if case.carries_nothing {
+            group.carried = Ordered::new();
+        }
+        let registry = NpmRegistry::new(&machine);
+        let context = CarrierContext {
+            reader: &BundleReader::new(&machine, BUNDLE_LIMITS),
+            registry: &registry,
+            catalog: &NpmCatalog { registry: &registry },
+            config: &Config::read(&Json::parse(case.config).unwrap()).unwrap(),
+            now: now(),
+            scanner: &FakeScanner { affecting: case.affecting.clone(), works: true },
+        };
+        decide_carrier(&group, &texts(&case.own), false, &context).unwrap()
+    }
+
+    fn shown(decision: &CarrierDecision) -> String {
+        match &decision.outcome {
+            CarrierOutcome::Move(to) => format!("{} (line {}){}{}", to.version, to.line, if to.has_waited { " waited" } else { "" }, if to.leaves_line { " leaves its line" } else { "" }),
+            CarrierOutcome::Refused(reason) => format!("refused: {}", reason),
+            CarrierOutcome::Undecided(reason) => format!("undecided: {}", reason),
+        }
+    }
+
+    #[test]
+    fn picks_the_version_whose_bundle_has_no_target() {
+        let decision = decided(&case());
+        assert_eq!(shown(&decision), "1.1.0 (line 1) waited");
+        assert_eq!((decision.from.as_str(), decision.locations.join(" "), decision.unfixable.len()), ("1.0.0", "node_modules/carrier".to_string(), 0));
+        assert_eq!(decision.carries, [CarriedPackage {
+            name: "brace".to_string(),
+            from: texts(&["5.0.9"]),
+            locations: texts(&["node_modules/carrier/node_modules/brace"]),
+            advisories: texts(&["GHSA-brace"]),
+            to: texts(&["5.0.12"]),
+        }]);
+        let beyond = Case { releases: vec![RELEASES[0], ("2.0.0", OLD, "brace@5.0.12")], ..case() };
+        assert_eq!(shown(&decided(&beyond)), "2.0.0 (line 2) waited leaves its line");
+    }
+
+    #[test]
+    fn refuses_with_the_reason() {
+        let vetoed = Case { affecting: vec![("brace@5.0.9", "GHSA-brace"), ("brace@5.0.12", "repo:GHSA-new")], ..case() };
+        let decision = decided(&vetoed);
+        assert_eq!(shown(&decision), "refused: no carrier version above 1.0.0 ships a bundle without brace GHSA-brace; advisories no reviewed source corroborates ruled out 1.1.0 (GHSA-new)");
+        assert!(decision.carries[0].to.is_empty());
+        assert_eq!(
+            shown(&decided(&Case { locked: "5.0.8", ..case() })),
+            "refused: package-lock.json: node_modules/carrier ships brace@5.0.9 at node_modules/brace, but the lockfile records brace@5.0.8"
+        );
+    }
+
+    #[test]
+    fn an_own_advisory_that_nothing_fixes_stays() {
+        let own = Case { own: vec!["GHSA-own", "GHSA-fixed"], affecting: vec![("brace@5.0.9", "GHSA-brace"), ("carrier@1.0.0", "GHSA-own"), ("carrier@1.1.0", "GHSA-own"), ("carrier@1.0.0", "GHSA-fixed")], ..case() };
+        let decision = decided(&own);
+        assert_eq!((shown(&decision), decision.unfixable.join(" ")), ("1.1.0 (line 1) waited".to_string(), "GHSA-own".to_string()));
+        let nothing = Case { own: vec!["GHSA-own"], affecting: vec![("carrier@1.0.0", "GHSA-own"), ("carrier@1.1.0", "GHSA-own")], carries_nothing: true, ..case() };
+        let decision = decided(&nothing);
+        assert_eq!((shown(&decision), decision.unfixable.join(" ")), ("refused: no version of carrier fixes GHSA-own".to_string(), "GHSA-own".to_string()));
+        assert_eq!(shown(&decided(&Case { carries_nothing: true, ..case() })), "refused: no version of carrier fixes anything reviewed");
+    }
+
+    #[test]
+    fn the_gate_never_holds_a_trusted_carrier() {
+        let young = || Case { name: "@trusted/carrier", releases: vec![RELEASES[0], ("1.1.0", "2026-01-29", "brace@5.0.12")], ..case() };
+        assert_eq!(shown(&decided(&young())), "1.1.0 (line 1)");
+        assert_eq!(shown(&decided(&Case { config: r#"{"trustedPackages":{"npm":{"scopes":["@trusted"]}}}"#, ..young() })), "1.1.0 (line 1) waited");
+    }
+}
