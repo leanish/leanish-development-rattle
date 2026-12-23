@@ -7,6 +7,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the proved program as a prerelease, for toolchain/PROGRAM to pin.
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -52,7 +57,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [pattern, data, codec, platform, versions, gate, probe]
+        crate: [pattern, data, codec, platform, versions, gate, probe, supply_chain]
     name: ${{ matrix.crate }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
@@ -88,3 +93,32 @@ jobs:
           bazel build --disk_cache="$HOME/bazel-disk" "//crates/$CRATE"
           # Bazel ends with 4 when there are no tests, which is so for a crate that has none.
           bazel test --disk_cache="$HOME/bazel-disk" "//crates/$CRATE/..." || [ $? -eq 4 ]
+
+      - name: Keep the program
+        if: matrix.crate == 'supply_chain'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: supply-chain-x86_64-linux
+          path: bazel-bin/crates/supply_chain/supply_chain
+          if-no-files-found: error
+
+  # Adopters run this file, so it's published only after every crate is proved.
+  publish:
+    needs: crate
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: supply-chain-x86_64-linux
+
+      - name: Publish the program
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mv supply_chain supply-chain-x86_64-linux
+          sha256sum supply-chain-x86_64-linux | tee -a "$GITHUB_STEP_SUMMARY"
+          gh release create "supply-chain-${GITHUB_SHA:0:12}" supply-chain-x86_64-linux --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "supply-chain ${GITHUB_SHA:0:12}" --notes "The gate's program, built from $GITHUB_SHA after its proofs and tests passed."
