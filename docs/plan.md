@@ -12,6 +12,8 @@ The goal is the same tools, in a language that can prove what it does. The rewri
 
 ## Decisions
 
+They describe the finished rewrite. Two parts don't exist yet: the recorded comparison (7), so for now [a probe](../tools/probe.mjs) compares chosen functions, and the Mac helper (8), so for now Docker on a Mac only proves, tests and builds.
+
 1. **Stay compatible with the original:** commands, exit codes, output, configuration files, PR and issue formats. Either implementation can read what the other wrote.
 2. **Port in order of value:** gate, tool-runtime, agent-runtime, bump-it, secure-it, setup. Rattle supports the gate's platform, the rest depend on the gate, and a stop at any point leaves something that works.
 3. **Five crates of our own below the gate** replace the npm dependencies. Each implements the subset the original uses, and fails with an error on anything else, never with a guess. Only `platform` calls C.
@@ -19,15 +21,15 @@ The goal is the same tools, in a language that can prove what it does. The rewri
    | Crate | What it has |
    | --- | --- |
    | `data` | JSON, TOML, YAML, XML |
-   | `versions` | npm's semver |
-   | `pattern` | A small backtracking regex engine with JavaScript's semantics |
-   | `codec` | SHA-256, SHA-512, HMAC, base64, gzip, tar |
+   | `versions` | Versions and ranges of npm, Maven and Gradle |
+   | `pattern` | A small backtracking regex engine with JavaScript's semantics, for whole characters |
+   | `codec` | SHA-256, SHA-512, HMAC, base64, gzip |
    | `platform` | Processes, HTTP through `curl`, temporary directories, concurrency |
 
    The reviewer preferred adapters around the existing JavaScript libraries. That would be less work and closer to the original, but the parts that decide would still be TypeScript's.
-4. **A regex engine instead of hand-translated patterns.** The original has several hundred regular expressions, some with lookaround. A pattern copied verbatim can be checked; one translated by hand can't. Backtracking on untrusted input can take exponential time, so there is a step limit: over it, the program stops, and never says "no match".
+4. **A regex engine instead of hand-translated patterns.** The original has several hundred regular expressions, some with lookaround. A pattern copied verbatim can be checked; one translated by hand can't. Backtracking on untrusted input can take exponential time, so there is a step limit for each position where a match can start: over it, the program stops, and never says "no match".
 5. **Native Rattle, not its Rust dialect,** because the owner wants the rewrite in Rattle itself. Nothing there checks overflow, indices or casts at run time, so each is either proved or written with a checked operation (`get`, `checked_add`). The build that counts is the proved one, without `--unproved`. Every crate so far follows this.
-6. **Build the compiler from source in CI, once,** and publish it as a prerelease of this repository. There is no official binary, and a stranger's build of a compiler isn't something to trust. Before the port grows, the bundle has to build several crates together and run one that calls C. Done.
+6. **Build the compiler from source in CI, once,** and publish it as a prerelease of this repository. There is no official binary, and a stranger's build of a compiler isn't something to trust. Before the port grows, the bundle has to build several crates together and run one that calls C. Done: [one workflow](../.github/workflows/toolchain.yml) builds the compiler and tries it on a small program, and [another](../.github/workflows/proofs.yml) builds every crate with it.
 7. **Compare against the original, not only against our own tests.** The original's CLI runs over fixed trees with its HTTP answers and OSV-Scanner output recorded, and the port replays them over the same trees. The JSON, the report text and the exit code must match, and a request with no recording is a failure. Only named volatile fields (times, temporary paths) are masked. Unit tests cover each crate, with cases taken from the original's tests.
 8. **Everything runs locally on a Mac.** This is a requirement.
    - The program runs in a minimal container and asks a small helper on the Mac to run each command (`security`, `git`, `npm`, `codex`, `claude`, `curl`), with the working folders mounted at the same paths. So the Keychain, the agents' logins, macOS's sandbox, the JDK and launchd schedules keep working as they do today.
