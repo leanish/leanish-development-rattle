@@ -28,8 +28,8 @@ pub struct PinWrite {
     pub commit: String,
 }
 
-/// The gate's own workflow, as those who adopt it call it.
-pub const GATE_REPOSITORY: &str = "leanish/leanish-development";
+/// Where the gate's own workflow comes from, for those who adopt it: this repository or the one it was ported from.
+pub const GATE_REPOSITORIES: [&str; 2] = ["leanish/leanish-development", "leanish/leanish-development-rattle"];
 pub const GATE_WORKFLOW: &str = ".github/workflows/supply-chain.yml";
 
 const MASK: &str = "<pinned>";

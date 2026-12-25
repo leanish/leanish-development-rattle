@@ -8,7 +8,7 @@ use gate::package::normalized_action;
 use gate::tree::{Tree, WorkingTree};
 use platform::files;
 use platform::paths;
-use tool_runtime::action_pins::{written, PinWrite, GATE_REPOSITORY, GATE_WORKFLOW};
+use tool_runtime::action_pins::{written, PinWrite, GATE_REPOSITORIES, GATE_WORKFLOW};
 use tool_runtime::command::ToolRun;
 use tool_runtime::edit_checks::is_policy_file;
 use tool_runtime::git_copies::{FileState, GitCopy};
@@ -217,12 +217,12 @@ pub fn kind_of(plan: &BumpPlan) -> &'static str {
 
 /// Whether it only moves the gate's own workflow, where nothing but the pin may change: the one major without an agent.
 fn is_only_the_gate(plan: &BumpPlan, base: &dyn Tree) -> Outcome<bool> {
-    let is_gate = |name: &str| normalized_action(name) == format!("{}/{}", GATE_REPOSITORY, GATE_WORKFLOW);
+    let is_gate = |name: &str| GATE_REPOSITORIES.iter().any(|repository| normalized_action(name) == format!("{}/{}", repository, GATE_WORKFLOW));
     if plan.moves.is_empty() || !plan.moves.iter().all(|planned| planned.direct.source.mechanism() == "action-pin" && is_gate(&planned.direct.name)) {
         return Ok(false);
     }
     let uses = actions_inventory::read(base)?.uses;
-    let own: Vec<_> = uses.iter().filter(|action| action.repository == GATE_REPOSITORY).collect();
+    let own: Vec<_> = uses.iter().filter(|action| GATE_REPOSITORIES.contains(&action.repository.as_str())).collect();
     Ok(!own.is_empty() && own.iter().all(|action| action.path.as_deref() == Some(GATE_WORKFLOW)))
 }
 
@@ -378,8 +378,8 @@ mod tests {
 
     #[test]
     fn only_the_gates_own_major_needs_no_agent() {
-        let gate = format!("{}/{}", GATE_REPOSITORY, GATE_WORKFLOW);
-        for (name, asked) in [(gate.as_str(), 0), ("acme/x", 1)] {
+        let gates = GATE_REPOSITORIES.map(|repository| format!("{}/{}", repository, GATE_WORKFLOW));
+        for (name, asked) in [(gates[0].as_str(), 0), (gates[1].as_str(), 0), ("acme/x", 1)] {
             editing(name, |editor, agent, base| {
                 let applied = done(editor.apply(&computed(true, vec![action(name)], &[]), base, Mode::Apply, &Details::default()));
                 assert_eq!(agent.inputs.lock().len(), asked);

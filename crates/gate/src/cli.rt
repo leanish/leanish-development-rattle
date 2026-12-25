@@ -28,6 +28,7 @@ use crate::npm_bundles::{BundleReader, BUNDLE_LIMITS};
 use crate::npm_signatures;
 use crate::planning::Planning;
 use crate::report::{config_digest, escaped, Mode, Report};
+use crate::scanner_install::PINNED;
 use crate::security_candidates;
 use crate::shape::parsed;
 use crate::tree::{Commit, Tree, WorkingTree, WORKING_TREE};
@@ -39,7 +40,8 @@ const USAGE: &str = "usage:
   supply-chain scan [--head <rev> | --head worktree] [--head-gradle <file>] [--repo <dir>] [--report <file>]
   supply-chain cooldown --report <file> --head <sha>
   supply-chain gradle-inventory --out <file> [--head worktree] [--repo <dir>] [--init-script <file> --define <key>=<value>]
-  supply-chain npm-signatures [--repo <dir>]";
+  supply-chain npm-signatures [--repo <dir>]
+  supply-chain install-scanner --out <dir>";
 
 const OPTIONS: [&str; 10] = ["base", "head", "repo", "report", "out", "base-gradle", "head-gradle", "rule", "init-script", "define"];
 
@@ -69,6 +71,7 @@ pub fn run(arguments: &[String], current: &str, machine: &dyn Machine, console: 
     let call = Call { options, root, current, machine, console };
     match arguments.first().map(|command| command.as_str()) {
         Some("gradle-inventory") if call.option("out").is_some() => call.finish(call.gradle_inventory(), INCOMPLETE),
+        Some("install-scanner") if call.option("out").is_some() => call.finish(call.install_scanner(), INCOMPLETE),
         Some("npm-signatures") => call.finish(call.npm_signatures(), FAILS),
         Some("cooldown") => call.cooldown(),
         Some("candidates") => call.candidates(),
@@ -369,6 +372,14 @@ impl Call<'_> {
         Ok(PASSES)
     }
 
+    /// Prints where it is.
+    #[unconfined]
+    fn install_scanner(&self) -> Outcome<i32> {
+        let folder = paths::resolve(self.current, self.option("out").unwrap_or_default());
+        self.console.print(&PINNED.for_machine(self.machine)?.install(self.machine, &folder)?);
+        Ok(PASSES)
+    }
+
     #[unconfined]
     fn npm_signatures(&self) -> Outcome<i32> {
         let mut said = Vec::new();
@@ -436,7 +447,7 @@ mod tests {
 
     #[test]
     fn explains_its_usage() {
-        for command in ["", "nothing", "compare", "compare --head x", "gradle-inventory"] {
+        for command in ["", "nothing", "compare", "compare --head x", "gradle-inventory", "install-scanner"] {
             assert_eq!(errors_of(command), USAGE, "{}", command);
         }
         for (command, problem) in [
