@@ -368,9 +368,10 @@ mod tests {
         assert!(units(&body) <= FRESH_HELD_LIMIT && units(&body) > FRESH_HELD_LIMIT - 400);
         assert!(body.contains(" of the table's 300 rows are left out"));
         // What doesn't fit with it at all goes without it, and says so.
+        let left_out = written(&"w".repeat(50_000), &holding(vec![hold("lib", read(30))]));
+        assert!(left_out.contains("`its evidence was left out: with it, this PR's body or plan would exceed its limit`"));
         let mut long = holding(vec![hold("lib", read(1))]);
         long.cooldown[0].signals = vec!["s".repeat(9_000)];
-        assert!(written(&"w".repeat(47_900), &long).contains("`its evidence was left out: with it, this PR's body or plan would exceed its limit`"));
         let words = "w".repeat(50_000);
         assert!(matches!(with_plan(&words, &long, &World::new()), Err(PlanFailure::TooLarge(message)) if message.contains("over the 61440 a held body is kept to")));
     }
