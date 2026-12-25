@@ -1,0 +1,584 @@
+//! Parents first, where npm would otherwise need an override. When a dependent's range excludes the target of a transitive
+//! copy, a version of the dependent that admits it is looked for, so that the parent moves and the copy is locked inside
+//! the parent's own range, instead of an override going against it.
+//!
+//! A parent's candidates are the versions of its compatible line above its own that have waited, admit at least one of the
+//! copies that it must admit, and still admit every copy whose target its range admits today. The one that admits the most
+//! wins, and among those that tie, the lowest; it must add no advisory, keep the publisher, and be able to move without an
+//! override itself. A parent with a fix of its own keeps that fix's version. A copy that the root's own override holds isn't
+//! searched for, since that override is raised anyway. A copy is locked when every dependent that excludes it moves to a
+//! version that admits it. When one can't, the copy gains nothing from the others, so they're searched again without it.
+
+use std::collections::BTreeMap;
+
+use data::failure::Outcome;
+use data::json::Object;
+use data::order::sorted;
+use data::ordered::distinct;
+use gate::age::has_aged;
+use gate::inventory::npm_location;
+use gate::npm_required::{required_path, requirement_spec, requirements};
+use gate::package::{Package, PackageVersion};
+use gate::planning::IdentityCheck;
+use gate::security_candidates::SecurityMove;
+use gate::young_fixes::{compatible_line, fixes, moves_from, Direction};
+use versions::scheme::Ecosystem;
+
+use crate::locks::{admits, folder_name, Dependent, Lock, Locks};
+use crate::plan::{FixWork, ParentMove};
+use crate::sources::Sources;
+
+/// A copy that a fix moves: its package's name, and its location.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Drop)]
+struct Copy {
+    name: String,
+    location: String,
+}
+
+/// What a parent has to admit.
+#[derive(Clone, Debug, PartialEq, Drop)]
+struct Obligation {
+    copy: Copy,
+    /// The copy's key in its lockfile.
+    place: String,
+    to: String,
+    /// Its range admits the target today: another version must go on admitting it, but moving gains nothing for it.
+    is_required: bool,
+    /// The root's override decides the version, so a parent only has to go on bringing the copy, whatever its range.
+    is_held: bool,
+}
+
+/// A parent whose range excludes the target of some copy.
+#[derive(Clone, Drop)]
+struct Occurrence<'a> {
+    lock: &'a Lock,
+    dependent: Dependent,
+    obligations: Vec<Obligation>,
+}
+
+/// The parents, and for each copy those that must all move for it to be locked.
+#[derive(Clone, Drop)]
+struct Obligations<'a> {
+    occurrences: Vec<Occurrence<'a>>,
+    blocked: Vec<(Copy, Vec<usize>)>,
+}
+
+#[derive(Clone, Drop)]
+struct Chosen {
+    from: PackageVersion,
+    to: String,
+    line: String,
+    location: String,
+    /// The copies that the version admits.
+    admitted: Vec<Copy>,
+    /// Those that some version that has waited admits, whatever came of the choice.
+    admissible: Vec<Copy>,
+}
+
+/// The move of a parent, or why it has none.
+type Found = Result<Chosen, String>;
+
+/// `work` with the parents of each npm fix whose override can be avoided, a note on each that keeps one, and the parents
+/// themselves as fixes without targets, so that they're tied to the copies before the units are split.
+#[unconfined]
+pub fn with_parents(work: Vec<FixWork>, locks: &Locks, sources: &Sources) -> Outcome<Vec<FixWork>> {
+    let Obligations { occurrences, blocked } = obligations_of(&work, locks)?;
+    let choices = choose_all(&occurrences, &blocked, &work, locks, sources);
+    let mut all = Vec::new();
+    for mut own in work {
+        for location in own.fix.locations.clone() {
+            let copy = Copy { name: own.name().to_string(), location };
+            let Some((_, keys)) = blocked.iter().find(|(other, _)| *other == copy) else { continue };
+            match choices.lost(&copy, keys, &blocked) {
+                Some(why) => {
+                    let to = own.fix.movement().map(|to| to.version.clone()).unwrap_or_default();
+                    own.fix.notes.push(format!("{}@{} at {} keeps an override: {}", copy.name, to, copy.location, why));
+                }
+                None => own.parents.extend(keys.iter().filter_map(|key| choices.movement(*key)).map(|chosen| ParentMove {
+                    from: chosen.from.clone(),
+                    to: chosen.to.clone(),
+                    line: chosen.line.clone(),
+                    location: chosen.location.clone(),
+                    unblocks: copy.location.clone(),
+                })),
+            }
+        }
+        all.push(own);
+    }
+    let parents = parent_fixes(&all);
+    all.extend(parents);
+    Ok(all)
+}
+
+// ---- What each parent must admit ----
+
+fn is_eligible(own: &FixWork) -> bool {
+    own.fix.from.ecosystem() == Ecosystem::Npm && own.fix.carries.is_none() && !own.fix.is_malicious
+}
+
+fn obligations_of<'a>(work: &[FixWork], locks: &'a Locks) -> Outcome<Obligations<'a>> {
+    let mut occurrences: Vec<Occurrence<'a>> = Vec::new();
+    let mut blocked: Vec<(Copy, Vec<usize>)> = Vec::new();
+    // Every copy that moves, with its target and who depends on it.
+    let mut copies = Vec::new();
+    for own in work.iter().filter(|own| is_eligible(own)) {
+        let Some(to) = own.fix.movement() else { continue };
+        for location in &own.fix.locations {
+            let copy = Copy { name: own.name().to_string(), location: location.clone() };
+            copies.push((copy, to.version.clone(), locks.dependents(location)?, locks.is_held_below(location, &to.version)?));
+        }
+    }
+    for (copy, to, dependents, is_held) in &copies {
+        if dependents.is_declared_by_workspace || *is_held {
+            continue;
+        }
+        let place = locks.lock_of(&copy.location)?;
+        let mut keys: Vec<usize> = Vec::new();
+        for dependent in dependents.installed.iter().filter(|dependent| !admits(&dependent.spec, to)) {
+            let known = occurrences.iter().position(|other| other.lock.path == place.0.path && other.dependent.path == dependent.path);
+            let key = known.unwrap_or(occurrences.len());
+            if known.is_none() {
+                occurrences.push(Occurrence { lock: place.0, dependent: dependent.clone(), obligations: Vec::new() });
+            }
+            let Some(occurrence) = occurrences.get_mut(key) else { continue };
+            let mut obligation = Obligation { copy: copy.clone(), place: place.1.clone(), to: to.clone(), is_required: false, is_held: false };
+            // The edge that counts today may be another one than the edge that excludes it: an optional one, for npm.
+            let packages = &place.0.graph.packages;
+            if let Some(current) = packages.get(&dependent.path).and_then(|entry| entry.as_object()) {
+                obligation.is_required = is_admitted(current, packages, &dependent.path, &obligation)?;
+            }
+            // One that admits it already needn't move for it, only go on admitting it.
+            if !obligation.is_required && !keys.contains(&key) {
+                keys.push(key);
+            }
+            if !occurrence.obligations.iter().any(|other| other.copy == *copy && other.to == *to) {
+                occurrence.obligations.push(obligation);
+            }
+        }
+        if !keys.is_empty() {
+            blocked.push((copy.clone(), keys));
+        }
+    }
+    // A parent must also go on admitting every other copy that it brings.
+    for occurrence in &mut occurrences {
+        for (copy, to, dependents, is_held) in &copies {
+            let place = locks.lock_of(&copy.location)?;
+            let is_brought = place.0.path == occurrence.lock.path && dependents.installed.iter().any(|dependent| dependent.path == occurrence.dependent.path);
+            if is_brought && !occurrence.obligations.iter().any(|other| other.copy == *copy && other.to == *to) {
+                occurrence.obligations.push(Obligation { copy: copy.clone(), place: place.1, to: to.clone(), is_required: true, is_held: *is_held });
+            }
+        }
+    }
+    Ok(Obligations { occurrences, blocked })
+}
+
+/// Whether a parent's manifest admits the target: every edge of it that would install that very copy does, and there's one.
+fn is_admitted(manifest: &Object, packages: &Object, parent: &str, obligation: &Obligation) -> Outcome<bool> {
+    let key = folder_name(&obligation.place);
+    let mut has_one = false;
+    for edge in requirements(manifest)? {
+        if edge.key != key || required_path(packages, parent, &edge.key, edge.is_peer).as_deref() != Some(obligation.place.as_str()) {
+            continue;
+        }
+        let (name, range) = requirement_spec(&edge.key, &edge.spec)?;
+        if name != obligation.copy.name || !(obligation.is_held || admits(&range, &obligation.to)) {
+            return Ok(false);
+        }
+        has_one = true;
+    }
+    Ok(has_one)
+}
+
+// ---- Choosing ----
+
+/// What each parent takes, by its place among the occurrences: nothing when no copy wants it to move.
+#[derive(Clone, Drop)]
+struct Choices {
+    found: Vec<Option<Found>>,
+    /// The copies that some parent can't admit in any version, or whose parent can't move, each with why.
+    hopeless: BTreeMap<Copy, String>,
+}
+
+impl Choices {
+    fn at(&self, key: usize) -> Option<&Found> {
+        self.found.get(key).and_then(|found| found.as_ref())
+    }
+
+    fn movement(&self, key: usize) -> Option<&Chosen> {
+        self.at(key).and_then(|found| found.as_ref().ok())
+    }
+
+    fn is_unblocked(&self, copy: &Copy, keys: &[usize]) -> bool {
+        !self.hopeless.contains_key(copy) && keys.iter().all(|key| match self.at(*key) {
+            None => true,
+            Some(Ok(chosen)) => chosen.admitted.contains(copy),
+            Some(Err(_)) => false,
+        })
+    }
+
+    /// Why the copy keeps its override, when it does.
+    fn lost(&self, copy: &Copy, keys: &[usize], blocked: &[(Copy, Vec<usize>)]) -> Option<String> {
+        if self.is_unblocked(copy, keys) {
+            return None;
+        }
+        if let Some(why) = self.hopeless.get(copy) {
+            return Some(why.clone());
+        }
+        keys.iter().find_map(|key| match self.at(*key)? {
+            Err(why) => Some(why.clone()),
+            Ok(chosen) if chosen.admitted.contains(copy) => None,
+            Ok(chosen) => {
+                let is_moving = blocked.iter().any(|(other, keys)| keys.contains(key) && self.is_unblocked(other, keys));
+                Some(if is_moving {
+                    format!("{} moves to {}, the version admitting the most of the copies it must, which doesn't admit it", chosen.from.name(), chosen.to)
+                } else {
+                    format!("{}'s version admitting the most of the copies it must ({}) doesn't admit it, and none of those can be locked", chosen.from.name(), chosen.to)
+                })
+            }
+        })
+    }
+}
+
+/// Searches every parent, and again without the copies that turn out hopeless, until no more do. Those only grow, so it
+/// ends. A copy that a choice merely ranked out stays wanted, since a later search may admit it.
+#[unconfined]
+fn choose_all(occurrences: &[Occurrence], blocked: &[(Copy, Vec<usize>)], work: &[FixWork], locks: &Locks, sources: &Sources) -> Choices {
+    let mut searched: BTreeMap<(usize, Vec<Copy>), Found> = BTreeMap::new();
+    let mut choices = Choices { found: Vec::new(), hopeless: BTreeMap::new() };
+    loop {
+        let mut all = Vec::new();
+        for (key, occurrence) in occurrences.iter().enumerate() {
+            let wanted: Vec<&Obligation> = occurrence.obligations.iter().filter(|own| !own.is_required && !choices.hopeless.contains_key(&own.copy)).collect();
+            if wanted.is_empty() {
+                all.push(None);
+                continue;
+            }
+            let asked = (key, wanted.iter().map(|own| own.copy.clone()).collect::<Vec<Copy>>());
+            let found = match searched.get(&asked) {
+                Some(found) => found.clone(),
+                None => {
+                    // A search that can't end leaves the override.
+                    let name = &occurrence.dependent.name;
+                    let found = search(occurrence, &wanted, work, locks, sources).unwrap_or_else(|failure| Err(format!("searching {} failed: {}", name, failure.message())));
+                    searched.insert(asked, found.clone());
+                    found
+                }
+            };
+            all.push(Some(found));
+        }
+        choices.found = all;
+        let mut newly = Vec::new();
+        for (copy, keys) in blocked.iter().filter(|(copy, _)| !choices.hopeless.contains_key(copy)) {
+            let why = keys.iter().find_map(|key| match choices.at(*key)? {
+                Err(why) => Some(why.clone()),
+                Ok(chosen) if chosen.admissible.contains(copy) => None,
+                Ok(chosen) => Some(format!("no {} version in its line past the wait admits it, keeping what its range admits today", chosen.from.name())),
+            });
+            newly.extend(why.map(|why| (copy.clone(), why)));
+        }
+        if newly.is_empty() {
+            return choices;
+        }
+        choices.hopeless.extend(newly);
+    }
+}
+
+/// The best move of a parent for the copies that want it, or why it has none.
+#[unconfined]
+fn search(occurrence: &Occurrence, wanted: &[&Obligation], work: &[FixWork], locks: &Locks, sources: &Sources) -> Outcome<Found> {
+    let Occurrence { lock, dependent, obligations } = occurrence;
+    let name = dependent.name.as_str();
+    if dependent.is_bundled {
+        return Ok(Err(format!("{} at {} is bundled in its parent's tarball", name, dependent.path)));
+    }
+    let Some(version) = &dependent.version else {
+        return Ok(Err(format!("{} at {} has no locked version", name, dependent.path)));
+    };
+    let parent = Package::new(Ecosystem::Npm, name);
+    let from = parent.at(version);
+    let Some(listed) = sources.catalog.versions(&parent)? else {
+        return Ok(Err(format!("the registry doesn't list {}'s versions", name)));
+    };
+    let location = npm_location(&lock.path, &dependent.path);
+    // The version of the parent's own security fix, which stays.
+    let pinned = work.iter().find(|own| own.fix.from.package == parent && own.fix.movement().is_some() && own.fix.locations.contains(&location));
+    let pinned = pinned.and_then(|own| own.fix.movement()).map(|to| to.version.clone());
+    let line = compatible_line(sources.config, &parent, version)?;
+    let versions = match &pinned {
+        Some(pinned) => vec![pinned.clone()],
+        None => moves_from(&parent, version, &listed, Direction::Above)?,
+    };
+    let packument = sources.registry.packument(name)?;
+    let packages = &lock.graph.packages;
+    let required: Vec<&Obligation> = obligations.iter().filter(|own| own.is_required).collect();
+    let label = |own: &&Obligation| format!("{}@{}", own.copy.name, own.to);
+    let described = wanted.iter().map(label).collect::<Vec<String>>().join(", ");
+    let (one, any) = if wanted.len() == 1 { ("it", described.clone()) } else { ("any of them", format!("any of {}", described)) };
+    // The cheap checks go first, so that only what passes them is scanned.
+    let mut ranked: Vec<(String, Vec<Copy>)> = Vec::new();
+    let mut dropped: Vec<String> = Vec::new();
+    let mut admissible: Vec<Copy> = Vec::new();
+    for version in versions {
+        if pinned.is_none() {
+            if compatible_line(sources.config, &parent, &version)? != line {
+                continue;
+            }
+            if !sources.config.trusts(&parent) && !sources.catalog.published(&parent.at(&version))?.is_some_and(|published| has_aged(published, sources.config.release_age_days, sources.now)) {
+                continue;
+            }
+        }
+        let Some(manifest) = packument.versions.get(&version).and_then(|manifest| manifest.as_object()) else { continue };
+        let mut admitted = Vec::new();
+        for own in wanted {
+            if is_admitted(manifest, packages, &dependent.path, own)? {
+                admitted.push(own.copy.clone());
+            }
+        }
+        if admitted.is_empty() {
+            continue;
+        }
+        let mut lost = Vec::new();
+        for own in &required {
+            if !is_admitted(manifest, packages, &dependent.path, own)? {
+                lost.push(label(own));
+            }
+        }
+        if lost.is_empty() {
+            admissible.extend(admitted.iter().cloned());
+            ranked.push((version, admitted));
+        }
+        dropped.extend(lost);
+    }
+    if ranked.is_empty() {
+        let dropped = sorted(distinct(dropped)).join(", ");
+        return Ok(Err(match (&pinned, dropped.is_empty()) {
+            (Some(pinned), true) => format!("{}'s own security fix {} doesn't admit {}", name, pinned, any),
+            (Some(pinned), false) => format!("{}'s own security fix {} would drop {}, which its range admits today", name, pinned, dropped),
+            (None, true) => format!("no {} version in its line past the wait requires {} in a range admitting {}", name, described, one),
+            (None, false) => format!("every {} version in its line past the wait admitting {} drops {}, which its range admits today", name, any, dropped),
+        }));
+    }
+    // The sort is stable, and the versions go up.
+    ranked.sort_by_key(|(_, admitted)| std::cmp::Reverse(admitted.len()));
+    let candidates: Vec<PackageVersion> = ranked.iter().map(|(version, _)| parent.at(version)).collect();
+    let snapshot = sources.scanner.scan(&[from.clone()], &candidates)?;
+    let today = sources.now.day();
+    let identity = IdentityCheck { registry: sources.registry, lockfiles: sources.lockfiles, exceptions: sources.exceptions, today: &today };
+    let holders = locks.dependents(&location)?;
+    let (mut unsafe_ones, mut others, mut held) = (Vec::new(), Vec::new(), Vec::new());
+    let mut detail = None;
+    for (version, admitted) in ranked {
+        if pinned.is_none() && !fixes(&snapshot, &parent, &from.version, &[], &version, &[])? {
+            unsafe_ones.push(version);
+            continue;
+        }
+        if let Some(problem) = identity.problems(&from, &version, None)?.into_iter().next() {
+            detail = detail.or(Some(problem));
+            others.push(version);
+            continue;
+        }
+        if !holders.is_declared_by_workspace && (!holders.all_admit(&version) || locks.is_held_below(&location, &version)?) {
+            held.push(version);
+            continue;
+        }
+        let line = compatible_line(sources.config, &parent, &version)?;
+        return Ok(Ok(Chosen { from, to: version, line, location, admitted, admissible }));
+    }
+    let detail = detail.unwrap_or_default();
+    let reasons = [
+        failing(&unsafe_ones, "brings new advisories", "bring new advisories"),
+        failing(&others, &format!("fails the identity check ({})", detail), &format!("fail the identity check ({})", detail)),
+        failing(&held, "would need an override itself", "would need an override themselves"),
+    ];
+    let reasons: Vec<String> = reasons.into_iter().flatten().collect();
+    Ok(Err(format!("no {} version admitting {} can move: {}", name, any, reasons.join("; "))))
+}
+
+fn failing(versions: &[String], one: &str, many: &str) -> Option<String> {
+    match versions.len() {
+        0 => None,
+        1 => Some(format!("{} {}", versions.join(", "), one)),
+        _ => Some(format!("{} {}", versions.join(", "), many)),
+    }
+}
+
+/// The parents that no fix already moves, one for each move. The same parent can go from and to different versions in
+/// different lockfiles.
+fn parent_fixes(work: &[FixWork]) -> Vec<FixWork> {
+    let mut found: Vec<FixWork> = Vec::new();
+    for own in work {
+        for parent in &own.parents {
+            let moves_it = |other: &FixWork| other.fix.from.package == parent.from.package && other.fix.movement().is_some_and(|to| to.version == parent.to);
+            if work.iter().any(|other| moves_it(other) && other.fix.locations.contains(&parent.location)) {
+                continue;
+            }
+            match found.iter_mut().find(|other| other.fix.from == parent.from && moves_it(other)) {
+                Some(known) => {
+                    known.fix.locations.push(parent.location.clone());
+                    known.fix.locations = sorted(distinct(known.fix.locations.clone()));
+                }
+                None => {
+                    let to = SecurityMove { version: parent.to.clone(), line: parent.line.clone(), has_waited: true, leaves_line: false, blockers: Vec::new() };
+                    found.push(FixWork::companion(parent.from.clone(), vec![parent.location.clone()], to, own.fix.severity.clone()));
+                }
+            }
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, fix, texts, World};
+    use crate::mechanisms::{plan_for, PlanInputs};
+    use crate::plan::PlanKind;
+    use crate::selection::SecurityUnit;
+
+    /// Each version with its dependencies, as `1.2.0~ brace:^1.2.4 x:~1.0.0`.
+    fn publishing(world: World, name: &str, versions: &[&str]) -> World {
+        let listed: Vec<&str> = versions.iter().map(|own| own.split(' ').next().unwrap()).collect();
+        versions.iter().fold(world.publishes(name, &listed.join(" ")), |world, own| {
+            let mut words = own.split(' ');
+            let version = words.next().unwrap().trim_end_matches(['~', '+']);
+            let needs: Vec<String> = words.map(|word| word.split_once(':').unwrap()).map(|(key, range)| format!(r#""{}":"{}""#, key, range)).collect();
+            world.needs(&format!("{}@{}", name, version), &needs.join(","))
+        })
+    }
+
+    /// The moves as `name to mechanism`, and the notes.
+    fn run(world: &World, lock: &str, work: Vec<FixWork>) -> (Vec<String>, Vec<String>) {
+        world.plan(&[("package-lock.json", lock)], |sources, locks| {
+            let work = done(with_parents(work, locks, sources));
+            let unit = SecurityUnit { kind: PlanKind::Routine, topic: "security".to_string(), work, coupled: Vec::new(), is_young: false };
+            let plan = done(plan_for(&unit, &PlanInputs { locks, gradle: None }, |_: &str, _: &str| Ok(None)));
+            (sorted(plan.moves.iter().map(|own| format!("{} {} {}", own.name(), own.to, own.mechanism.name())).collect()), plan.notes)
+        })
+    }
+
+    const PARENT: [&str; 5] = ["1.0.0 brace:~1.1.0", "1.0.1 brace:~1.1.0", "1.2.0 brace:^1.2.4", "1.3.0 brace:^1.2.4", "2.0.0 brace:^2.0.0"];
+    const LOCK: &str = r#"{"":{"dependencies":{"parent":"^1.0.0"}},"node_modules/parent":{"version":"1.0.0","resolved":"https://registry.npmjs.org/parent/-/parent-1.0.0.tgz","dependencies":{"brace":"~1.1.0"}},"node_modules/brace":{"version":"1.1.0"}}"#;
+
+    fn brace() -> Vec<FixWork> {
+        vec![fix("brace", "1.1.0", "1.2.4")]
+    }
+
+    fn keeps_override(world: &World, lock: &str, reason: &str) {
+        let (moves, notes) = run(world, lock, brace());
+        assert_eq!(moves, texts(&["brace 1.2.4 npm-override"]));
+        if !notes.concat().contains(reason) {
+            eprintln!("{} isn't in {}", reason, notes.concat());
+        }
+        assert!(notes.len() == 1 && notes.concat().contains(reason));
+    }
+
+    #[test]
+    fn moves_the_parent() {
+        let world = publishing(World::new(), "parent", &PARENT);
+        assert_eq!(run(&world, LOCK, brace()), (texts(&["brace 1.2.4 npm-lock", "parent 1.2.0 npm-direct"]), Vec::new()));
+        // The next one, when the lowest has an advisory.
+        let world = world.affected("parent@1.2.0", "GHSA-p");
+        assert_eq!(run(&world, LOCK, brace()).0, texts(&["brace 1.2.4 npm-lock", "parent 1.3.0 npm-direct"]));
+    }
+
+    #[test]
+    fn says_why_an_override_stays() {
+        let all = || publishing(World::new(), "parent", &PARENT);
+        keeps_override(&publishing(World::new(), "parent", &["1.0.0 brace:~1.1.0", "1.2.0~ brace:^1.2.4", "2.0.0 brace:^1.2.4"]), LOCK, "no parent version in its line past the wait requires brace@1.2.4 in a range admitting it");
+        keeps_override(&all().affected("parent@1.2.0", "GHSA-p").affected("parent@1.3.0", "GHSA-p"), LOCK, "no parent version admitting brace@1.2.4 can move: 1.2.0, 1.3.0 bring new advisories");
+        let stranger = publishing(World::new(), "parent", &["1.0.0 brace:~1.1.0", "1.2.0 brace:^1.2.4", "1.3.0+ brace:^1.2.4"]).affected("parent@1.2.0", "GHSA-p").manifest("parent@1.3.0", r#""_npmUser":{"name":"stranger"}"#);
+        keeps_override(&stranger, LOCK, "can move: 1.2.0 brings new advisories; 1.3.0 fails the identity check (parent@1.3.0 has no provenance and its publisher stranger");
+        keeps_override(&World::new(), LOCK, "parent");
+        let bundled = r#"{"":{"dependencies":{"carrier":"^1.0.0"}},"node_modules/carrier":{"version":"1.0.0"},"node_modules/carrier/node_modules/parent":{"version":"1.0.0","dependencies":{"brace":"~1.1.0"},"inBundle":true},"node_modules/brace":{"version":"1.1.0"}}"#;
+        keeps_override(&all(), bundled, "is bundled in its parent's tarball");
+        let held = LOCK.replace(r#"{"":{"dependencies":{"parent":"^1.0.0"}}"#, r#"{"":{"dependencies":{"top":"^1.0.0"}},"node_modules/top":{"version":"1.0.0","dependencies":{"parent":"~1.0.0"}}"#);
+        keeps_override(&all(), &held, "1.2.0, 1.3.0 would need an override themselves");
+        let mut overriding = all();
+        overriding.overrides = r#"{"parent":"1.0.0"}"#.to_string();
+        keeps_override(&overriding, &held.replace("~1.0.0", "^1.0.0"), "1.2.0, 1.3.0 would need an override themselves");
+    }
+
+    #[test]
+    fn searches_nothing_for_what_the_root_overrides() {
+        let mut world = publishing(World::new(), "parent", &PARENT);
+        world.overrides = r#"{"brace":"1.1.0"}"#.to_string();
+        assert_eq!(run(&world, LOCK, brace()), (texts(&["brace 1.2.4 npm-override"]), Vec::new()));
+    }
+
+    /// The app declares `parent`, and `other` when it's published, which bring x, y and z.
+    fn some(other: &str) -> String {
+        let (declared, installed) = if other.is_empty() { (String::new(), String::new()) } else { (r#","other":"^1.0.0""#.to_string(), format!(r#""node_modules/other":{{"version":"1.0.0","dependencies":{{"x":"{}"}}}},"#, other)) };
+        format!(
+            r#"{{"":{{"dependencies":{{"parent":"^1.0.0"{}}}}},"node_modules/parent":{{"version":"1.0.0","dependencies":{{"x":"~1.0.0","y":"~1.0.0","z":"~1.0.0"}}}},{}"node_modules/x":{{"version":"1.0.0"}},"node_modules/y":{{"version":"1.0.0"}},"node_modules/z":{{"version":"1.0.0"}}}}"#,
+            declared, installed
+        )
+    }
+
+    fn fixing(names: &[&str]) -> Vec<FixWork> {
+        names.iter().map(|name| fix(name, "1.0.0", "1.1.0")).collect()
+    }
+
+    const BASE: &str = "1.0.0 x:~1.0.0 y:~1.0.0 z:~1.0.0";
+
+    #[test]
+    fn takes_the_version_that_admits_the_most() {
+        let of = |versions: &[&str]| publishing(World::new(), "parent", versions);
+        let only_x = texts(&["parent 1.1.0 npm-direct", "x 1.1.0 npm-lock", "y 1.1.0 npm-override"]);
+        let (moves, notes) = run(&of(&[BASE, "1.1.0 x:^1.1.0 y:~1.0.0 z:~1.0.0"]), &some(""), fixing(&["x", "y"]));
+        assert_eq!((moves, notes), (only_x.clone(), texts(&["y@1.1.0 at node_modules/y keeps an override: no parent version in its line past the wait admits it, keeping what its range admits today"])));
+        // The lowest of those that tie.
+        assert_eq!(run(&of(&[BASE, "1.1.0 x:^1.1.0 y:~1.0.0 z:~1.0.0", "1.2.0 x:~1.0.0 y:^1.1.0 z:~1.0.0"]), &some(""), fixing(&["x", "y"])).0, only_x);
+        // One that admits fewer, when the best fails a check.
+        let failing = of(&[BASE, "1.1.0 x:^1.1.0 y:~1.0.0 z:~1.0.0", "1.2.0 x:^1.1.0 y:^1.1.0 z:~1.0.0"]).affected("parent@1.2.0", "GHSA-p");
+        assert_eq!(run(&failing, &some(""), fixing(&["x", "y"])).0, only_x);
+    }
+
+    #[test]
+    fn keeps_what_a_range_admits_today() {
+        let world = publishing(World::new(), "parent", &[BASE, "1.1.0 x:^1.1.0 y:~1.0.0 z:~1.0.0", "1.2.0 x:^1.1.0 y:^1.1.0 z:~0.9.0"]);
+        let mut work = fixing(&["x", "y"]);
+        work.push(fix("z", "1.0.0", "1.0.5"));
+        assert_eq!(run(&world, &some(""), work).0, texts(&["parent 1.1.0 npm-direct", "x 1.1.0 npm-lock", "y 1.1.0 npm-override", "z 1.0.5 npm-lock"]));
+        // A copy that an override holds only has to go on being brought.
+        let mut held = publishing(World::new(), "parent", &[BASE, "1.1.0 y:^1.1.0 z:~1.0.0", "1.2.0 x:~1.0.0 y:^1.1.0 z:~1.0.0"]);
+        held.overrides = r#"{"x":"1.0.0"}"#.to_string();
+        assert_eq!(run(&held, &some(""), fixing(&["x", "y"])).0, texts(&["parent 1.2.0 npm-direct", "x 1.1.0 npm-override", "y 1.1.0 npm-lock"]));
+    }
+
+    #[test]
+    fn searches_again_without_a_hopeless_copy() {
+        let of = |versions: &[&str]| publishing(publishing(World::new(), "parent", versions), "other", &["1.0.0 x:~1.0.0"]);
+        let (moves, notes) = run(&of(&[BASE, "1.1.0 x:~1.0.0 y:^1.1.0 z:~1.0.0", "1.2.0 x:^1.1.0 y:^1.1.0 z:~1.0.0"]), &some("~1.0.0"), fixing(&["x", "y"]));
+        assert_eq!(moves, texts(&["parent 1.1.0 npm-direct", "x 1.1.0 npm-override", "y 1.1.0 npm-lock"]));
+        assert!(notes.len() == 1 && notes[0].starts_with("x@1.1.0 at node_modules/x keeps an override: no other version in its line past the wait"));
+        // 1.2.0 admits the most, but x is lost to `other`; then 1.1.0 and 1.2.0 tie for y and z.
+        let (moves, notes) = run(&of(&[BASE, "1.1.0 x:~1.0.0 y:^1.1.0 z:~1.0.0", "1.2.0 x:^1.1.0 y:~1.0.0 z:^1.1.0"]), &some("~1.0.0"), fixing(&["x", "y", "z"]));
+        assert_eq!(moves, texts(&["parent 1.1.0 npm-direct", "x 1.1.0 npm-override", "y 1.1.0 npm-lock", "z 1.1.0 npm-override"]));
+        assert_eq!(notes[1], "z@1.1.0 at node_modules/z keeps an override: parent moves to 1.1.0, the version admitting the most of the copies it must, which doesn't admit it");
+        // No parent moves when nothing would be locked.
+        assert_eq!(run(&of(&[BASE, "1.1.0 x:^1.1.0 y:~1.0.0 z:~1.0.0"]), &some("~1.0.0"), fixing(&["x"])).0, texts(&["x 1.1.0 npm-override"]));
+    }
+
+    #[test]
+    fn stays_with_the_parents_own_fix() {
+        let world = publishing(World::new(), "parent", &PARENT);
+        let with = |to: &str| run(&world, LOCK, vec![fix("brace", "1.1.0", "1.2.4"), fix("parent", "1.0.0", to)]);
+        assert_eq!(with("1.3.0"), (texts(&["brace 1.2.4 npm-lock", "parent 1.3.0 npm-direct"]), Vec::new()));
+        let (moves, notes) = with("1.0.1");
+        assert_eq!(moves, texts(&["brace 1.2.4 npm-override", "parent 1.0.1 npm-direct"]));
+        assert_eq!(notes, texts(&["brace@1.2.4 at node_modules/brace keeps an override: parent's own security fix 1.0.1 doesn't admit brace@1.2.4"]));
+    }
+
+    #[test]
+    fn makes_a_fix_for_each_move_of_a_parent() {
+        let world = publishing(World::new(), "parent", &PARENT);
+        let other = LOCK.replace(r#""version":"1.0.0""#, r#""version":"1.0.1""#);
+        world.plan(&[("package-lock.json", LOCK), ("tools/package-lock.json", &other), ("web/package-lock.json", LOCK)], |sources, locks| {
+            let brace = fix("brace", "1.1.0", "1.2.4").at(&["node_modules/brace", "tools/node_modules/brace", "web/node_modules/brace"]);
+            let work = done(with_parents(vec![brace], locks, sources));
+            let shown: Vec<String> = work[1..].iter().map(|own| format!("{} {}", own.fix.from.label(), own.fix.locations.join(","))).collect();
+            assert_eq!(shown, texts(&["parent@1.0.0 node_modules/parent,web/node_modules/parent", "parent@1.0.1 tools/node_modules/parent"]));
+            assert_eq!(work[0].parents.len(), 3);
+        });
+    }
+}

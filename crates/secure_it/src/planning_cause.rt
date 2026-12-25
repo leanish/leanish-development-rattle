@@ -1,0 +1,55 @@
+//! Why a planning failed, as a public issue can say it.
+
+use pattern::pattern;
+
+pattern!(LINE_END, r"[\r\n\u2028\u2029]", "");
+pattern!(URL, r#"https?://[^\s<>"'`]+"#, "i");
+pattern!(URL_PARTS, r"^(https?)://(?:[^/?#]*@)?([a-z0-9.-]+(?::\d+)?|\[[0-9a-f:.]+\](?::\d+)?)([^?#]*)", "i");
+pattern!(AUTHORIZATION, r"\bAuthorization[ \t]*:.*", "i");
+pattern!(BEARER, r"\bBearer[ \t]+[^\s,;]+", "i");
+pattern!(TOKEN, r"\b(?:ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|npm_)[A-Za-z0-9_-]+", "i");
+
+/// The first line, without the credentials and queries of its URLs, or anything that looks like a token.
+pub fn planning_cause(message: &str) -> String {
+    let line = LINE_END.split(message).into_iter().next().unwrap_or_default();
+    let line = URL.replace_all(&line, |url| public_url(url.whole()));
+    let line = AUTHORIZATION.replace_all(&line, |_| "Authorization: [redacted]".to_string());
+    let line = BEARER.replace_all(&line, |_| "Bearer [redacted]".to_string());
+    TOKEN.replace_all(&line, |_| "[redacted]".to_string())
+}
+
+fn public_url(url: &str) -> String {
+    match URL_PARTS.exec(url) {
+        Some(parts) => {
+            let path = parts.group_or_empty(3);
+            let address = format!("{}://{}", parts.group_or_empty(1), parts.group_or_empty(2)).to_lowercase();
+            // Anything else after the host isn't a URL that was understood.
+            if path.is_empty() || path.starts_with('/') { format!("{}{}", address, if path.is_empty() { "/" } else { path }) } else { "[redacted URL]".to_string() }
+        }
+        None => "[redacted URL]".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts() {
+        let cases = [
+            ("registry 502 from https://reader:password@registry.example/pkg?token=query-secret#private-fragment", "registry 502 from https://registry.example/pkg"),
+            ("registry 502 from https://reader:password@%", "registry 502 from [redacted URL]"),
+            ("from https://registry.example:4873", "from https://registry.example:4873/"),
+            ("from https://a:p@ss@registry.example/x", "from https://registry.example/x"),
+            ("502, credential=ghp_fake123; retry later", "502, credential=[redacted]; retry later"),
+            ("502, credential=github_pat_fake123; retry later", "502, credential=[redacted]; retry later"),
+            ("502, credential=npm_fake123; retry later", "502, credential=[redacted]; retry later"),
+            ("502, bearer fake-secret", "502, Bearer [redacted]"),
+            ("502, Authorization: Basic fake-secret", "502, Authorization: [redacted]"),
+            ("502\r\nprivate file contents: some-secret", "502"),
+        ];
+        for (message, expected) in cases {
+            assert_eq!(planning_cause(message), expected);
+        }
+    }
+}

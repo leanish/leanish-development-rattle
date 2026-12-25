@@ -5,6 +5,9 @@ use std::time::Duration;
 use data::failure::{fail, Outcome};
 use data::json::{Json, Object};
 use data::moment::Moment;
+use data::ordered::Ordered;
+use gate::advisory_evidence::{AdvisoryEvidence, EvidenceSource, GroupEvidence, Lookup, SourceEvidence, TargetEvidence};
+use gate::advisory_records::{RangeVerdict, Record};
 use gate::carrier_candidates::CarriedPackage;
 use gate::changes::VersionCatalog;
 use gate::config::Config;
@@ -16,6 +19,7 @@ use gate::npm_lock::locked_packages;
 use gate::npm_registry::NpmRegistry;
 use gate::npm_required::{RequiredNode, RequiredTarget};
 use gate::package::{Package, PackageVersion};
+use gate::release_age::{HeldGroup, HeldTarget, HeldVersion, Justification};
 use gate::security_candidates::{FixOutcome, SecurityFix, SecurityMove};
 use gate::snapshot::{Advisory, Gathered, Scanner, Snapshot, Source};
 use gate::source_repos::npm_package_url;
@@ -26,9 +30,9 @@ use platform::machine::Machine;
 use platform::process::{Command, Environment, Finished};
 use versions::scheme::Ecosystem;
 
-use crate::locks::Locks;
+use crate::locks::{Lock, Locks};
 use crate::npm_required_plan::PlannedRequirement;
-use crate::plan::{ChangePlan, FixWork, Mechanism, PlanKind, PlannedMove};
+use crate::plan::{ChangePlan, FixWork, HoldEvidence, Mechanism, PlanKind, PlannedHold, PlannedMove};
 use crate::sources::Sources;
 
 /// What `outcome` holds; the test fails with the message otherwise.
@@ -194,11 +198,62 @@ pub fn required(root: &str, name: &str, reason: &str) -> PlannedRequirement {
     PlannedRequirement { target, lockfile: "package-lock.json".to_string(), root }
 }
 
+// ---- Holds ----
+
+/// `name@1.0.1`, in place of 1.0.0, held for five more days on 2026-10-07.
+pub fn hold(name: &str, evidence: HoldEvidence) -> PlannedHold {
+    let group = HeldGroup { ids: texts(&["GHSA-a"]), replaced: texts(&["1.0.0"]) };
+    let target = HeldTarget { name: name.to_string(), is_bundled: false, replaced: texts(&["1.0.0"]), proposed: texts(&["1.0.1"]), groups: vec![group] };
+    PlannedHold {
+        held: HeldVersion {
+            version: npm(name).at("1.0.1"),
+            replaced: texts(&["1.0.0"]),
+            published: Moment::read("2026-10-05T00:00:00Z").unwrap(),
+            eligible_at: Moment::read("2026-10-12T00:00:00Z").unwrap(),
+            justification: Justification::SecurityFix,
+            targets: vec![target],
+        },
+        signals: texts(&["has provenance"]),
+        evidence,
+    }
+}
+
+/// What OSV says of `GHSA-a` on 1.0.0, with nothing in the other sources.
+pub fn evidence(name: &str, records: Vec<Record>) -> HoldEvidence {
+    let source = |source: EvidenceSource, lookup: Lookup, reason: Option<&str>, records: Vec<Record>| SourceEvidence { source, lookup, reason: reason.map(|reason| reason.to_string()), repository: None, records };
+    let sources = vec![
+        source(EvidenceSource::Repository, Lookup::NotQueried, Some("none declared"), Vec::new()),
+        source(EvidenceSource::GitHub, Lookup::Checked, None, Vec::new()),
+        source(EvidenceSource::Osv, Lookup::Checked, None, records),
+    ];
+    let group = GroupEvidence { ids: texts(&["GHSA-a"]), replaced: texts(&["1.0.0"]), sources };
+    let target = TargetEvidence { package: npm(name), is_bundled: false, replaced: texts(&["1.0.0"]), proposed: texts(&["1.0.1"]), groups: vec![group] };
+    HoldEvidence::Read(AdvisoryEvidence { collected_at: "2026-10-07T12:30:00.000Z".to_string(), targets: vec![target] })
+}
+
+/// One that backs the fix.
+pub fn osv_record(id: &str) -> Record {
+    let mut verdicts = Ordered::new();
+    verdicts.set("1.0.0", RangeVerdict::Affected);
+    verdicts.set("1.0.1", RangeVerdict::NotAffected);
+    Record { id: id.to_string(), aliases: Vec::new(), is_withdrawn: false, is_reviewed: None, names_package: true, declared_fixes: texts(&["1.0.1"]), verdicts }
+}
+
 // ---- Repositories ----
 
 /// Each lockfile's path and its `packages`.
 pub fn locks(files: &[(&str, &str)]) -> Locks {
-    done(Locks::new(&documents(files)))
+    overriding(files, "{}")
+}
+
+/// The same, where every root's `overrides` are those.
+pub fn overriding(files: &[(&str, &str)], overrides: &str) -> Locks {
+    locks_of(documents(files), overrides)
+}
+
+fn locks_of(documents: Vec<(String, Json)>, overrides: &str) -> Locks {
+    let manifest = Json::parse(&format!(r#"{{"overrides":{}}}"#, overrides)).unwrap();
+    Locks::new(documents.into_iter().map(|(path, document)| done(Lock::new(path, document, &manifest))).collect())
 }
 
 fn documents(files: &[(&str, &str)]) -> Vec<(String, Json)> {
@@ -280,20 +335,22 @@ pub struct World {
     packages: Vec<(String, Vec<Published>)>,
     affected: Vec<(String, String)>,
     pub config: Config,
+    /// Those of every root.
+    pub overrides: String,
     environment: Environment,
 }
 
 impl World {
     pub fn new() -> World {
-        World { packages: Vec::new(), affected: Vec::new(), config: Config::default_one(), environment: Environment::new() }
+        World { packages: Vec::new(), affected: Vec::new(), config: Config::default_one(), overrides: "{}".to_string(), environment: Environment::new() }
     }
 
-    /// `1.0.0 1.0.1~`: the second was published yesterday.
+    /// `1.0.0 1.0.1~`: the second was published yesterday. A `+` is for one that has waited, but is later than the others.
     pub fn publishes(mut self, name: &str, versions: &str) -> World {
         let version = |word: &str| {
-            let day = if word.ends_with('~') { "2026-01-30" } else { "2025-12-01" };
+            let day = if word.ends_with('~') { "2026-01-30" } else if word.ends_with('+') { "2026-01-10" } else { "2025-12-01" };
             let manifest = Json::parse(r#"{"_npmUser":{"name":"maintainer"},"dist":{}}"#).unwrap().as_object().unwrap().clone();
-            Published { version: word.trim_end_matches('~').to_string(), day, manifest }
+            Published { version: word.trim_end_matches(['~', '+']).to_string(), day, manifest }
         };
         self.packages.push((name.to_string(), versions.split(' ').map(version).collect()));
         self
@@ -331,7 +388,7 @@ impl World {
         let lockfiles: Vec<NpmLockfile> = documents.iter().map(|(path, lock)| NpmLockfile { path: path.clone(), packages: done(locked_packages(lock)), bundle_problems: Vec::new() }).collect();
         let (registry, exceptions) = (NpmRegistry::new(self), Exceptions::default());
         let sources = Sources { registry: &registry, catalog: self, scanner: self, config: &self.config, exceptions: &exceptions, lockfiles: &lockfiles, now: self.now() };
-        use_it(&sources, &done(Locks::new(&documents)))
+        use_it(&sources, &locks_of(documents, &self.overrides))
     }
 }
 
@@ -341,6 +398,10 @@ impl Machine for World {
     }
 
     fn run(&self, command: &Command) -> Outcome<Finished> {
+        if command.program == "node" {
+            // Whatever compresses a plan, only its size matters here.
+            return Ok(Finished { code: 0, output: b"compressed".to_vec(), errors: Vec::new() });
+        }
         fail(format!("{} isn't here", command.program))
     }
 

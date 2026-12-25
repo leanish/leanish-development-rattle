@@ -1,0 +1,525 @@
+//! Parents first, where Gradle would otherwise get a floor. For a vulnerable module that no declaration of the
+//! repository's files holds, a declared dependency that brings it in every vulnerable configuration is looked for, and a
+//! version of that dependency that brings a fixed one.
+//!
+//! The roots are the declarations, with a version, that the files name and whose resolved node reaches the module along
+//! dependency edges. One that's a failing fix itself goes first, and then those declared in the fewest configurations. A
+//! root's candidates are the versions of its compatible line above the declared one that have waited and that fix its own
+//! targets without adding advisories. Gradle proves each, the lowest first: it resolves the base with the root moved
+//! everywhere it's declared, and the module must have none of its targets wherever it still is. All the roots of a module
+//! share a budget of those runs. Anything that fails or isn't known leaves the floor, with a note.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use data::failure::Outcome;
+use data::order::sorted;
+use data::ordered::distinct;
+use gate::age::has_aged;
+use gate::carrier_candidates::CarriedPackage;
+use gate::gradle::{self, Configuration, GradleInventory, StrictPins};
+use gate::package::{Package, PackageVersion};
+use gate::security_candidates::{severity_rank, FixOutcome, SecurityMove};
+use gate::tree::Tree;
+use gate::young_fixes::{compatible_line, fixes, moves_from, targets_of, Direction, RecordedVetoes};
+use tool_runtime::gradle_reference::{declared_at, reference_problems, reference_transform, resolved_at, ReferenceMove, UNVERSIONED};
+use tool_runtime::inventories::Inventories;
+use versions::scheme::Ecosystem;
+
+use crate::mechanisms::GradleBase;
+use crate::plan::{FixWork, Mechanism};
+use crate::sources::Sources;
+
+/// The runs of Gradle that a vulnerable module may cost.
+const PROBES: usize = 6;
+
+#[derive(Clone, Copy)]
+pub struct GradleParents<'a> {
+    pub base: &'a dyn Tree,
+    pub gradle: GradleBase<'a>,
+    pub inventories: &'a dyn Inventories,
+    pub sources: &'a Sources<'a>,
+}
+
+/// The move of a root that carries the module.
+#[derive(Clone, Drop)]
+struct Parent {
+    from: PackageVersion,
+    to: String,
+    line: String,
+    locations: Vec<String>,
+    /// All that it carries, proved together: what it did already, and the module.
+    carries: Vec<CarriedPackage>,
+    /// What Gradle resolved with it that the base didn't have.
+    induced: Vec<PackageVersion>,
+}
+
+type Found = Result<Parent, String>;
+
+/// `work`, which is every fix of the run, with each Gradle fix that a parent can carry folded into the parent's move, and a
+/// note on each that gets its floor.
+#[unconfined]
+pub fn with_gradle_parents(work: Vec<FixWork>, inputs: &GradleParents) -> Outcome<Vec<FixWork>> {
+    let mut now = work.clone();
+    for own in &work {
+        if own.fix.from.ecosystem() != Ecosystem::Maven || own.fix.movement().is_none() || own.fix.is_malicious || own.fix.carries.is_some() {
+            continue;
+        }
+        let mut floored = Vec::new();
+        for location in &own.fix.locations {
+            if inputs.gradle.mechanism(own.name(), location)? == Mechanism::GradleFloor {
+                floored.push(location.clone());
+            }
+        }
+        if floored.is_empty() {
+            continue;
+        }
+        let found = search(own, &floored, &now, inputs).unwrap_or_else(|failure| Err(format!("searching its parents failed: {}", failure.message())));
+        match found {
+            Ok(parent) => now = folded(now, own, &floored, parent),
+            Err(why) => {
+                for entry in now.iter_mut().filter(|entry| *entry == own) {
+                    entry.fix.notes.push(format!("{} gets a floor: {}", own.fix.from.label(), why));
+                }
+            }
+        }
+    }
+    Ok(now)
+}
+
+/// `work` with the parent carrying the module where it was going to have a floor.
+fn folded(work: Vec<FixWork>, own: &FixWork, floored: &[String], parent: Parent) -> Vec<FixWork> {
+    let Parent { from, to, line, locations, carries, induced } = parent;
+    let to = SecurityMove { version: to, line, has_waited: true, leaves_line: false, blockers: Vec::new() };
+    let is_parent = |entry: &FixWork| entry.fix.from.package == from.package;
+    let mut carrier = match work.iter().find(|entry| is_parent(entry)) {
+        Some(known) => {
+            let mut known = known.clone();
+            known.fix.locations = distinct(known.fix.locations.iter().chain(&locations).cloned().collect());
+            known.fix.outcome = FixOutcome::Move(to);
+            // They were recorded for the version that it had chosen.
+            known.fix.vetoes = RecordedVetoes::default();
+            known
+        }
+        None => FixWork::companion(from.clone(), locations, to, own.fix.severity.clone()),
+    };
+    carrier.fix.carries = Some(carries);
+    // All of it was resolved again, so what an earlier parent recorded doesn't count.
+    carrier.induced = induced;
+    let mut all = Vec::new();
+    let mut is_there = false;
+    for mut entry in work {
+        if entry == *own {
+            entry.fix.locations.retain(|location| !floored.contains(location));
+            if !entry.fix.locations.is_empty() {
+                all.push(entry);
+            }
+        } else if entry.fix.from.package == carrier.fix.from.package {
+            if !is_there {
+                all.push(carrier.clone());
+            }
+            is_there = true;
+        } else {
+            all.push(entry);
+        }
+    }
+    if !is_there {
+        all.push(carrier);
+    }
+    all
+}
+
+#[unconfined]
+fn search(own: &FixWork, floored: &[String], work: &[FixWork], inputs: &GradleParents) -> Outcome<Found> {
+    let inventory = inputs.gradle.inventory;
+    let mut vulnerable = Vec::new();
+    for location in floored {
+        match configuration_at(inventory, location) {
+            Some(configuration) => vulnerable.push(configuration),
+            None => return Ok(Err("a vulnerable configuration isn't in the inventory".to_string())),
+        }
+    }
+    let mut roots: Vec<(u8, Vec<String>, String)> = Vec::new();
+    for name in roots_of(own.name(), &vulnerable, inputs) {
+        let failing = work.iter().find(|entry| is_maven(entry, &name) && !entry.fix.targets.is_empty());
+        roots.push((severity_rank(failing.and_then(|entry| entry.fix.severity.as_deref())), reach_of(inventory, &name), name));
+    }
+    if roots.is_empty() {
+        return Ok(Err(format!("no declared dependency brings it in every vulnerable configuration ({})", floored.join(", "))));
+    }
+    // One that's a failing fix itself goes first, since its move fixes more. The names are in order already.
+    roots.sort_by_key(|(severity, reach, _)| (std::cmp::Reverse(*severity), reach.len()));
+    let mut budget = PROBES;
+    let mut reasons = Vec::new();
+    for (_, reach, name) in roots {
+        match try_root(own, floored, &name, &reach, work, inputs, &mut budget)? {
+            Ok(parent) => return Ok(Ok(parent)),
+            Err(why) => reasons.push(format!("{}: {}", name, why)),
+        }
+        if budget == 0 {
+            break;
+        }
+    }
+    Ok(Err(reasons.join("; ")))
+}
+
+fn is_maven(entry: &FixWork, name: &str) -> bool {
+    entry.fix.from.ecosystem() == Ecosystem::Maven && entry.name() == name
+}
+
+#[unconfined]
+fn try_root(own: &FixWork, floored: &[String], name: &str, reach: &[String], work: &[FixWork], inputs: &GradleParents, budget: &mut usize) -> Outcome<Found> {
+    let inventory = inputs.gradle.inventory;
+    let sources = inputs.sources;
+    // The root's own fix, whether or not it can be made: its targets that can be fixed must be fixed by this move too.
+    let roots_own = work.iter().find(|entry| is_maven(entry, name));
+    // Its locations join the move's, so a pin in them counts.
+    let everywhere: Vec<String> = reach.iter().chain(roots_own.iter().flat_map(|entry| &entry.fix.locations)).cloned().collect();
+    let pinned = StrictPins::of(Some(inventory)).among(name, &everywhere);
+    if !pinned.is_empty() {
+        return Ok(Err(gradle::strict_pin_note(name, &pinned)));
+    }
+    let declared = distinct(reach.iter().flat_map(|location| declared_at(Some(inventory), location, name)).filter(|version| version != UNVERSIONED).collect());
+    let [from] = declared.as_slice() else {
+        let declared = if declared.is_empty() { "no version".to_string() } else { sorted(declared).join(", ") };
+        return Ok(Err(format!("declared at {}, not one version to move", declared)));
+    };
+    let parent = Package::new(Ecosystem::Maven, name);
+    let mut claims: Vec<CarriedPackage> = roots_own.and_then(|entry| entry.fix.carries.clone()).unwrap_or_default();
+    claims.push(CarriedPackage {
+        name: own.name().to_string(),
+        from: vec![own.fix.from.version.clone()],
+        locations: sorted(floored.to_vec()),
+        advisories: own.fixed_targets(),
+        to: Vec::new(),
+    });
+    let Some(listed) = sources.catalog.versions(&parent)? else {
+        return Ok(Err("its versions can't be listed".to_string()));
+    };
+    let line = compatible_line(sources.config, &parent, from)?;
+    // No lower than what its own fix chose.
+    let least = roots_own.filter(|entry| entry.fix.carries.is_none()).and_then(|entry| entry.fix.movement()).map(|to| to.version.clone());
+    let mut waited = Vec::new();
+    for version in moves_from(&parent, from, &listed, Direction::Above)? {
+        let is_low = match &least {
+            Some(least) => Ecosystem::Maven.compare(&version, least)?.is_lt(),
+            None => false,
+        };
+        if is_low || compatible_line(sources.config, &parent, &version)? != line {
+            continue;
+        }
+        if sources.catalog.published(&parent.at(&version))?.is_some_and(|published| has_aged(published, sources.config.release_age_days, sources.now)) {
+            waited.push(version);
+        }
+    }
+    if waited.is_empty() {
+        return Ok(Err(format!("no version in its line past the wait{}", least.map(|least| format!(" from {}", least)).unwrap_or_default())));
+    }
+    let own_targets = roots_own.map(|entry| entry.fixed_targets()).unwrap_or_default();
+    let candidates: Vec<PackageVersion> = waited.iter().map(|version| parent.at(version)).collect();
+    let snapshot = sources.scanner.scan(&[parent.at(from)], &candidates)?;
+    let mut clean = Vec::new();
+    for version in waited {
+        if fixes(&snapshot, &parent, from, &own_targets, &version, &[])? {
+            clean.push(version);
+        }
+    }
+    if clean.is_empty() {
+        return Ok(Err("every version past the wait brings an advisory of its own or leaves its own".to_string()));
+    }
+    for version in clean {
+        let Some(left) = budget.checked_sub(1) else {
+            return Ok(Err("the probe budget is spent".to_string()));
+        };
+        *budget = left;
+        let moves = [ReferenceMove { name: name.to_string(), from: from.clone(), to: version.clone(), locations: reach.to_vec() }];
+        let reference = inputs.inventories.of_commit(inputs.base, Some(&reference_transform(&moves, &[])), &[])?;
+        let problems = reference_problems(Some(inventory), reference.as_ref(), &moves, &[]);
+        let Some(reference) = reference.filter(|_| problems.is_empty()) else {
+            let problems = if problems.is_empty() { "no inventory".to_string() } else { problems.join("; ") };
+            return Ok(Err(format!("{} can't be applied faithfully: {}", version, problems)));
+        };
+        // That it isn't there only counts where everything was resolved.
+        let is_whole = reach.iter().chain(claims.iter().flat_map(|claim| &claim.locations)).all(|location| {
+            configuration_at(&reference, location).is_some_and(|configuration| configuration.unresolved.is_empty() && configuration.error.is_none())
+        });
+        if !is_whole {
+            continue;
+        }
+        if let Some(carries) = proved(&claims, &reference, sources)? {
+            let line = compatible_line(sources.config, &parent, &version)?;
+            let induced = induced_by(inventory, &reference, name);
+            return Ok(Ok(Parent { from: parent.at(from), to: version, line, locations: reach.to_vec(), carries, induced }));
+        }
+    }
+    let names: Vec<&str> = claims.iter().map(|claim| claim.name.as_str()).collect();
+    let advisories: Vec<String> = claims.iter().flat_map(|claim| claim.advisories.iter().cloned()).collect();
+    Ok(Err(format!("no version past the wait brings {} without {}", names.join(", "), advisories.join(", "))))
+}
+
+/// The claims with what's resolved for each, when none of their targets is left there.
+#[unconfined]
+fn proved(claims: &[CarriedPackage], reference: &GradleInventory, sources: &Sources) -> Outcome<Option<Vec<CarriedPackage>>> {
+    let mut all = Vec::new();
+    let mut versions = Vec::new();
+    for claim in claims {
+        let to = sorted(distinct(claim.locations.iter().filter_map(|location| resolved_at(Some(reference), location, &claim.name)).collect()));
+        versions.extend(claim.from.iter().chain(&to).map(|version| PackageVersion::new(Ecosystem::Maven, &claim.name, version)));
+        all.push(CarriedPackage { to, ..claim.clone() });
+    }
+    let snapshot = sources.scanner.scan(&versions, &[])?;
+    for claim in &all {
+        let targets: BTreeSet<String> = claim.advisories.iter().map(|advisory| snapshot.group(advisory)).collect();
+        for version in &claim.to {
+            if targets_of(&snapshot, &PackageVersion::new(Ecosystem::Maven, &claim.name, version))?.iter().any(|group| targets.contains(group)) {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(all))
+}
+
+/// The versions that some configuration resolves and didn't in the base, without those of the root that moved. One that
+/// another configuration had already still runs anew where it arrives.
+fn induced_by(base: &GradleInventory, reference: &GradleInventory, root: &str) -> Vec<PackageVersion> {
+    let of = |configuration: &Configuration| -> BTreeSet<(String, String)> { configuration.resolved.iter().map(|module| (format!("{}:{}", module.group, module.name), module.version.clone())).collect() };
+    let before: BTreeMap<String, BTreeSet<(String, String)>> = gradle::configurations(base).into_iter().map(|(build, configuration)| (gradle::location(build, &configuration.id), of(configuration))).collect();
+    let mut found = BTreeSet::new();
+    for (build, configuration) in gradle::configurations(reference) {
+        let known = before.get(&gradle::location(build, &configuration.id)).cloned().unwrap_or_default();
+        found.extend(of(configuration).into_iter().filter(|module| module.0 != root && !known.contains(module)));
+    }
+    found.into_iter().map(|(name, version)| PackageVersion::new(Ecosystem::Maven, &name, &version)).collect()
+}
+
+/// The declarations, with a version, that the files name and that reach the module in every one of the configurations.
+fn roots_of(name: &str, configurations: &[&Configuration], inputs: &GradleParents) -> Vec<String> {
+    let mut common: Option<BTreeSet<String>> = None;
+    for configuration in configurations {
+        let mut reaching = BTreeSet::new();
+        for declared in &configuration.declared {
+            let constraint = &declared.constraint;
+            let coordinates = constraint.coordinates();
+            if coordinates == name || constraint.version.is_none() || !inputs.gradle.sources.names(&constraint.group, &constraint.name) {
+                continue;
+            }
+            let resolved = configuration.resolved.iter().find(|module| module.group == constraint.group && module.name == constraint.name);
+            if resolved.is_some_and(|resolved| reaches(configuration, &format!("{}:{}", coordinates, resolved.version), name)) {
+                reaching.insert(coordinates);
+            }
+        }
+        common = Some(match common {
+            Some(common) => common.into_iter().filter(|root| reaching.contains(root)).collect(),
+            None => reaching,
+        });
+    }
+    common.unwrap_or_default().into_iter().collect()
+}
+
+/// Whether `start` reaches any version of the module along the edges that aren't constraints.
+fn reaches(configuration: &Configuration, start: &str, name: &str) -> bool {
+    let module = format!("{}:", name);
+    let mut seen: BTreeSet<&str> = BTreeSet::from([start]);
+    let mut pending = vec![start];
+    while let Some(node) = pending.pop() {
+        for edge in configuration.edges.iter().filter(|edge| !edge.is_constraint && edge.from == node) {
+            if edge.to.starts_with(&module) {
+                return true;
+            }
+            if seen.insert(&edge.to) {
+                pending.push(&edge.to);
+            }
+        }
+    }
+    false
+}
+
+/// Where a move of the declaration reaches: every configuration that has it with a version.
+fn reach_of(inventory: &GradleInventory, name: &str) -> Vec<String> {
+    let has_it = |configuration: &Configuration| configuration.declared.iter().any(|declared| declared.constraint.coordinates() == name && declared.constraint.version.is_some());
+    sorted(gradle::configurations(inventory).into_iter().filter(|(_, configuration)| has_it(configuration)).map(|(build, configuration)| gradle::location(build, &configuration.id)).collect())
+}
+
+fn configuration_at<'g>(inventory: &'g GradleInventory, place: &str) -> Option<&'g Configuration> {
+    gradle::configurations(inventory).into_iter().find(|(build, configuration)| gradle::location(build, &configuration.id) == place).map(|(_, configuration)| configuration)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use data::failure::fail;
+    use gate::gradle::{Coordinates, Unresolved};
+    use gate::young_fixes::Veto;
+    use tool_runtime::gradle_reference::GradleTransform;
+    use tool_runtime::inventories::OverlayFile;
+
+    use super::*;
+    use crate::fake::{done, fix, inventory, sources, texts, Files, World};
+
+    /// okhttp's versions, with the okio that each brings.
+    const BRINGS: [(&str, &str); 6] = [("4.9.1", "2.8.0"), ("4.9.2", "2.8.0"), ("4.9.3", "2.8.0"), ("4.10.0", "3.0.0"), ("4.11.0", "3.2.0"), ("4.12.0", "3.6.0")];
+    const PLACES: [&str; 2] = [":compileClasspath", ":runtimeClasspath"];
+
+    /// Both configurations declare okhttp, which brings okio.
+    fn resolving(okhttp: &str) -> GradleInventory {
+        let okio = BRINGS.iter().find(|(version, _)| *version == okhttp).unwrap().1;
+        let declared = format!("sq:okhttp:{}", okhttp);
+        let resolved = format!("{} {}>sq:okio:{}", declared, declared, okio);
+        inventory(&PLACES.map(|place| (place, declared.as_str(), resolved.as_str())))
+    }
+
+    /// Resolves the base with okhttp where the transform moves it, and records it.
+    #[derive(Drop)]
+    struct Probes {
+        probed: Mutex<Vec<String>>,
+        /// These are gone from what's resolved.
+        unresolved: Vec<&'static str>,
+        is_broken: bool,
+    }
+
+    impl Inventories for Probes {
+        fn of_commit(&self, _tree: &dyn Tree, transform: Option<&GradleTransform>, _overlay: &[OverlayFile]) -> Outcome<Option<GradleInventory>> {
+            if self.is_broken {
+                return fail("the sandboxed Gradle inventory failed".to_string());
+            }
+            let moves = transform.unwrap().content.iter().find(|(name, _)| *name == "moves").unwrap().1.clone();
+            let to = moves.as_list().unwrap()[0].get("to").unwrap().as_text().unwrap().to_string();
+            let mut found = resolving(&to);
+            for configuration in &mut found.builds[0].configurations {
+                for declared in &mut configuration.declared {
+                    declared.is_moved = true;
+                }
+                if self.unresolved.contains(&to.as_str()) {
+                    configuration.resolved.retain(|module: &Coordinates| module.name != "okio");
+                    configuration.unresolved.push(Unresolved { requested: "sq:okio:1".to_string(), failure: "gone".to_string() });
+                }
+            }
+            self.probed.lock().push(to);
+            Ok(Some(found))
+        }
+
+        fn of_working_tree(&self, _tree: &dyn Tree) -> Outcome<Option<GradleInventory>> {
+            fail("no one asks for it".to_string())
+        }
+    }
+
+    fn probes() -> Probes {
+        Probes { probed: Mutex::new(Vec::new()), unresolved: Vec::new(), is_broken: false }
+    }
+
+    fn world(versions: &str) -> World {
+        let world = World::new().publishes("sq:okhttp", versions).affected("sq:okhttp@4.9.1", "GHSA-okhttp");
+        world.affected("sq:okio@2.8.0", "GHSA-okio").affected("sq:okio@3.0.0", "GHSA-okio").affected("sq:okio@3.2.0", "GHSA-okio")
+    }
+
+    const ALL: &str = "4.9.1 4.9.2 4.9.3 4.10.0 4.11.0 4.12.0 5.0.0";
+
+    fn search_from(base: &GradleInventory, world: &World, probes: &Probes, work: Vec<FixWork>) -> Vec<FixWork> {
+        let named = sources("implementation(\"sq:okhttp:4\") implementation(\"sq:other:1\")");
+        world.plan(&[], |sources, _| {
+            let inputs = GradleParents { base: &Files::of(&[]), gradle: GradleBase { inventory: base, sources: &named }, inventories: probes, sources };
+            done(with_gradle_parents(work, &inputs))
+        })
+    }
+
+    fn okio() -> FixWork {
+        let mut own = fix("sq:okio", "2.8.0", "3.6.0").maven().at(&PLACES);
+        own.fix.targets = texts(&["GHSA-okio"]);
+        own
+    }
+
+    fn okhttp(to: &str) -> FixWork {
+        let mut own = fix("sq:okhttp", "4.9.1", to).maven().at(&PLACES);
+        own.fix.targets = texts(&["GHSA-okhttp"]);
+        own
+    }
+
+    fn keeps_floor(work: &[FixWork], reason: &str) {
+        let own = work.iter().find(|own| own.name() == "sq:okio").unwrap();
+        let notes = own.fix.notes.concat();
+        if !notes.contains(reason) {
+            eprintln!("{} isn't in {}", reason, notes);
+        }
+        assert!(notes.contains(reason) && notes.starts_with("sq:okio@2.8.0 gets a floor: "));
+    }
+
+    #[test]
+    fn moves_the_parent_that_brings_a_fix() {
+        let probes = probes();
+        let work = search_from(&resolving("4.9.3"), &world(ALL), &probes, vec![okio()]);
+        assert_eq!(*probes.probed.lock(), texts(&["4.10.0", "4.11.0", "4.12.0"]));
+        assert_eq!((work.len(), work[0].fix.from.label(), work[0].fix.movement().unwrap().version.clone()), (1, "sq:okhttp@4.9.3".to_string(), "4.12.0".to_string()));
+        assert_eq!(work[0].fix.locations, texts(&PLACES));
+        let carried = CarriedPackage { name: "sq:okio".to_string(), from: texts(&["2.8.0"]), to: texts(&["3.6.0"]), locations: texts(&PLACES), advisories: texts(&["GHSA-okio"]) };
+        assert_eq!(work[0].fix.carries, Some(vec![carried]));
+        assert_eq!(work[0].induced, vec![PackageVersion::new(Ecosystem::Maven, "sq:okio", "3.6.0")]);
+    }
+
+    #[test]
+    fn fixes_the_parent_with_the_same_move() {
+        let probes = probes();
+        let mut own = okhttp("4.9.2");
+        own.fix.vetoes = RecordedVetoes { vetoed: vec![Veto { version: "4.9.1.1".to_string(), advisories: texts(&["GHSA-repo"]) }], left_out: 2 };
+        let work = search_from(&resolving("4.9.1"), &world(ALL), &probes, vec![own, okio()]);
+        assert_eq!(probes.probed.lock()[0], "4.9.2");
+        assert_eq!(work.len(), 1);
+        assert_eq!((work[0].fix.targets.clone(), work[0].fix.movement().unwrap().version.as_str()), (texts(&["GHSA-okhttp"]), "4.12.0"));
+        assert_eq!(work[0].fix.vetoes, RecordedVetoes::default());
+        assert!(work[0].fix.carries.is_some());
+    }
+
+    #[test]
+    fn leaves_the_floor_when_no_version_will_do() {
+        let base = resolving("4.9.3");
+        let young = probes();
+        let work = search_from(&base, &world("4.9.3 4.10.0 4.11.0 4.12.0~"), &young, vec![okio()]);
+        assert_eq!(*young.probed.lock(), texts(&["4.10.0", "4.11.0"]));
+        keeps_floor(&work, "no version past the wait brings sq:okio without GHSA-okio");
+        keeps_floor(&search_from(&base, &world("4.9.3 4.12.0~"), &probes(), vec![okio()]), "sq:okhttp: no version in its line past the wait");
+        keeps_floor(&search_from(&base, &world("4.9.3 4.12.0").affected("sq:okhttp@4.12.0", "GHSA-new"), &probes(), vec![okio()]), "every version past the wait brings an advisory");
+        keeps_floor(&search_from(&base, &World::new(), &probes(), vec![okio()]), "its versions can't be listed");
+        let broken = Probes { is_broken: true, ..probes() };
+        keeps_floor(&search_from(&base, &world(ALL), &broken, vec![okio()]), "searching its parents failed: the sandboxed Gradle inventory failed");
+        // What isn't resolved isn't gone.
+        let unresolved = Probes { unresolved: vec!["4.10.0", "4.11.0", "4.12.0"], ..probes() };
+        keeps_floor(&search_from(&base, &world(ALL), &unresolved, vec![okio()]), "no version past the wait brings");
+    }
+
+    #[test]
+    fn leaves_the_floor_without_a_root() {
+        let one = inventory(&[(PLACES[0], "sq:okhttp:4.9.3", "sq:okhttp:4.9.3 sq:okhttp:4.9.3>sq:okio:2.8.0"), (PLACES[1], "", "sq:okio:2.8.0")]);
+        keeps_floor(&search_from(&one, &world(ALL), &probes(), vec![okio()]), "no declared dependency brings it in every vulnerable configuration (:compileClasspath, :runtimeClasspath)");
+        let two = inventory(&[(PLACES[0], "sq:okhttp:4.9.3", "sq:okhttp:4.9.3 sq:okhttp:4.9.3>sq:okio:2.8.0"), (PLACES[1], "sq:okhttp:4.9.2", "sq:okhttp:4.9.2 sq:okhttp:4.9.2>sq:okio:2.8.0")]);
+        keeps_floor(&search_from(&two, &world(ALL), &probes(), vec![okio()]), "declared at 4.9.2, 4.9.3, not one version to move");
+        let mut pinned = resolving("4.9.3");
+        pinned.builds[0].configurations[1].declared[0].is_strict = true;
+        let probes = probes();
+        keeps_floor(&search_from(&pinned, &world(ALL), &probes, vec![okio()]), "strictly");
+        assert!(probes.probed.lock().is_empty());
+    }
+
+    #[test]
+    fn stops_at_its_budget() {
+        let probes = probes();
+        // Every one of them is applied, and brings the same okio.
+        let versions = "4.9.1 4.9.2 4.9.3 4.10.0 4.11.0 4.12.0";
+        let world = world(versions).affected("sq:okio@3.6.0", "GHSA-okio");
+        let work = search_from(&resolving("4.9.1"), &world, &probes, vec![okio()]);
+        assert_eq!(probes.probed.lock().len(), 5);
+        keeps_floor(&work, "no version past the wait brings");
+    }
+
+    #[test]
+    fn proves_again_what_it_carries() {
+        let probes = probes();
+        let mut own = okhttp("4.9.2");
+        own.fix.carries = Some(vec![CarriedPackage { name: "sq:okio".to_string(), from: texts(&["2.8.0"]), locations: texts(&PLACES), advisories: texts(&["GHSA-okio"]), to: texts(&["2.8.0"]) }]);
+        own.induced = vec![PackageVersion::new(Ecosystem::Maven, "sq:earlier", "1")];
+        let mut other = okio();
+        other.fix.targets = Vec::new();
+        let work = search_from(&resolving("4.9.1"), &world(ALL), &probes, vec![own, other]);
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0].fix.carries.as_ref().unwrap().iter().map(|claim| claim.to.concat()).collect::<Vec<String>>(), texts(&["3.6.0", "3.6.0"]));
+        assert_eq!(work[0].induced, vec![PackageVersion::new(Ecosystem::Maven, "sq:okio", "3.6.0")]);
+    }
+}

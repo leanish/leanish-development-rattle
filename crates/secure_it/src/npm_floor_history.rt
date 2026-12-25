@@ -1,0 +1,72 @@
+//! npm floors computed again keep what the pull request had recorded of them, and every floor that isn't npm's stays as the
+//! clean merge has it.
+
+use data::failure::Outcome;
+use data::json::{Json, Object};
+use gate::floors::{self, Floor, Selector};
+use tool_runtime::manifests::formatted;
+
+/// The floors' file with the npm floors of `computed`, in the format of `merged`.
+pub fn reconciled(computed: &str, merged: &str) -> Outcome<String> {
+    let known = entries(merged)?;
+    let mut all = Vec::new();
+    for (floor, mut record) in entries(computed)?.into_iter().filter(|(floor, _)| is_npm(floor)) {
+        if let Some((previous, _)) = known.iter().find(|(previous, _)| floor.is_for_security() && is_same(&floor, previous)) {
+            record.set("added", Json::text(&previous.added));
+            record.set("reason", Json::text(&previous.reason));
+        }
+        all.push(Json::Object(record));
+    }
+    all.extend(known.into_iter().filter(|(floor, _)| !is_npm(floor)).map(|(_, record)| Json::Object(record)));
+    let whole = Json::Object(Object::of(vec![("floors", Json::List(all))]));
+    floors::read(&whole)?;
+    Ok(formatted(merged, &whole))
+}
+
+/// Each floor with its record.
+fn entries(text: &str) -> Outcome<Vec<(Floor, Object)>> {
+    let raw = Json::parse(text)?;
+    let records = raw.get("floors").and_then(|floors| floors.as_list()).cloned().unwrap_or_default();
+    Ok(floors::read(&raw)?.into_iter().zip(records.iter().filter_map(|record| record.as_object().cloned())).collect())
+}
+
+fn is_npm(floor: &Floor) -> bool {
+    matches!(floor.selector, Selector::Overrides(_))
+}
+
+fn is_same(one: &Floor, other: &Floor) -> bool {
+    let bare = |floor: &Floor| Floor { added: String::new(), reason: String::new(), ..floor.clone() };
+    bare(one) == bare(other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::done;
+
+    fn npm(package: &str, version: &str, added: &str, reason: &str) -> String {
+        format!(
+            r#"{{"ecosystem":"npm","package":"{}","version":"{}","declaredIn":"package.json","selector":[["{}"]],"purpose":"security","advisories":["CVE-2026-1000"],"reason":"{}","added":"{}"}}"#,
+            package, version, package, reason, added
+        )
+    }
+
+    fn maven(version: &str) -> String {
+        format!(r#"{{"ecosystem":"Maven","package":"g:a","version":"{}","declaredIn":"build.gradle","selector":[":runtimeClasspath"],"purpose":"security","advisories":["CVE-2026-1000"],"reason":"r","added":"2026-01-01"}}"#, version)
+    }
+
+    fn file(floors: &[String]) -> String {
+        format!("{{\"floors\":[{}]}}", floors.join(","))
+    }
+
+    #[test]
+    fn keeps_the_history() {
+        let merged = file(&[maven("2"), npm("lib", "1.0.1", "2026-01-01", "first"), npm("old", "1.0.0", "2026-01-01", "gone")]);
+        let computed = file(&[npm("lib", "1.0.1", "2026-10-01", "again"), maven("1"), npm("new", "1.0.0", "2026-10-01", "new")]);
+        let expected = file(&[npm("lib", "1.0.1", "2026-01-01", "first"), npm("new", "1.0.0", "2026-10-01", "new"), maven("2")]);
+        assert_eq!(done(reconciled(&computed, &merged)), expected);
+        let moved = file(&[npm("lib", "1.0.2", "2026-10-01", "again")]);
+        assert_eq!(done(reconciled(&moved, &merged)), file(&[npm("lib", "1.0.2", "2026-10-01", "again"), maven("2")]));
+        assert!(reconciled("{}", &merged).is_err());
+    }
+}

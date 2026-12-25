@@ -63,7 +63,8 @@ fn why(justification: Justification) -> &'static str {
     }
 }
 
-fn held_json(held: &HeldVersion) -> Json {
+/// A version held, as a report has it. `held_version` reads it.
+pub fn held_json(held: &HeldVersion) -> Json {
     let mut entry = Object::of(vec![
         ("ecosystem", Json::text(held.version.ecosystem().name())),
         ("name", Json::text(held.version.name())),

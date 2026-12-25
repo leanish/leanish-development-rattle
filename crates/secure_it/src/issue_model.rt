@@ -99,6 +99,8 @@ pub struct YoungVersion {
     pub version: PackageVersion,
     /// Nothing when its date can't be read.
     pub eligible_at: Option<Moment>,
+    /// The gate would refuse it early without a `releaseAge` exception that the repository doesn't have.
+    pub needs_exception: bool,
 }
 
 impl YoungVersion {
@@ -144,9 +146,11 @@ pub struct SubjectAssessment {
     pub status: SubjectStatus,
 }
 
-/// What a run established about the default branch.
+/// What a run established about its base branch.
 #[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Assessment {
+    /// Only its own issues are read against this.
+    pub base: String,
     pub sha: String,
     /// When the young versions shown are confirmed as shown. Each round of writing sets it.
     pub at: Moment,
@@ -250,6 +254,9 @@ pub const SHOWN_PENDING: &str = "pending";
 /// What an issue records.
 #[derive(Clone, Debug, PartialEq, Drop)]
 pub struct IssueRecord {
+    /// The branch that it was opened for. Two branches can share a decision while only one of them has it fixed, so no other
+    /// branch's run reads its history, or changes it.
+    pub base: String,
     pub subject: Subject,
     /// The commit that it was opened at.
     pub opened_at: String,
@@ -262,11 +269,13 @@ pub struct IssueRecord {
     pub shown: Option<Shown>,
 }
 
-const RECORD_VERSION: u64 = 1;
+/// 2 since records name their branch.
+const RECORD_VERSION: u64 = 2;
+const BRANCHLESS_VERSION: u64 = 1;
 
 impl IssueRecord {
-    pub fn new(subject: Subject, opened_at: &str, findings: Vec<FindingKey>) -> IssueRecord {
-        IssueRecord { subject, opened_at: opened_at.to_string(), findings, absences: Vec::new(), grant: None, attempts: Vec::new(), pending_close: None, shown: None }
+    pub fn new(base: &str, subject: Subject, opened_at: &str, findings: Vec<FindingKey>) -> IssueRecord {
+        IssueRecord { base: base.to_string(), subject, opened_at: opened_at.to_string(), findings, absences: Vec::new(), grant: None, attempts: Vec::new(), pending_close: None, shown: None }
     }
 
     pub fn write(&self) -> Json {
@@ -276,6 +285,7 @@ impl IssueRecord {
         };
         object(vec![
             ("version", Some(Json::whole(RECORD_VERSION))),
+            ("base", said(&self.base)),
             ("subject", Some(subject)),
             ("openedAt", said(&self.opened_at)),
             ("findings", Some(list(&self.findings, finding_json))),
@@ -293,6 +303,7 @@ impl IssueRecord {
             return None;
         }
         Some(IssueRecord {
+            base: text(raw, "base")?,
             subject: read_subject(raw.get("subject")?)?,
             opened_at: text(raw, "openedAt")?,
             findings: all(raw, "findings", read_finding)?,
@@ -303,6 +314,18 @@ impl IssueRecord {
             shown: optional(raw, "shown", |shown: &Json| Some(Shown { young: all(shown, "young", read_version)?, since: text(shown, "since")? }))?,
         })
     }
+}
+
+/// Whether it's a whole record from before they named their branch.
+pub fn is_branchless(raw: &Json) -> bool {
+    let Json::Object(record) = raw else { return false };
+    if raw.get("version").and_then(|version| version.as_whole()) != Some(BRANCHLESS_VERSION) {
+        return false;
+    }
+    let mut named = record.clone();
+    named.set("version", Json::whole(RECORD_VERSION));
+    named.set("base", Json::text("unknown"));
+    IssueRecord::read(&Json::Object(named)).is_some()
 }
 
 // ---- Writing it ----
@@ -463,7 +486,7 @@ mod tests {
             attempts: vec![Attempt { id: "a1".to_string(), grant_event_id: 5, branch: "b".to_string(), started_at: "t".to_string(), pull_request: Some(9), outcome: Some(AttemptOutcome::PrClosed) }],
             pending_close: Some(PendingClose { id: "c".to_string(), reason: CloseReason::Superseded, successors: vec![12], at: "abc".to_string(), after_event: Some(0) }),
             shown: Some(Shown { young: vec![npm("lib").at("1.0.1")], since: SHOWN_PENDING.to_string() }),
-            ..IssueRecord::new(decision(&[("lib", "1.0.0", "1.0.1")]), "abc", vec![finding])
+            ..IssueRecord::new("main", decision(&[("lib", "1.0.0", "1.0.1")]), "abc", vec![finding])
         }
     }
 
@@ -488,7 +511,7 @@ mod tests {
     #[test]
     fn reads_what_it_writes() {
         assert_eq!(IssueRecord::read(&record().write()), Some(record()));
-        let plain = IssueRecord::new(Subject::Package(npm("lib")), "abc", Vec::new());
+        let plain = IssueRecord::new("main", Subject::Package(npm("lib")), "abc", Vec::new());
         assert_eq!(IssueRecord::read(&plain.write()), Some(plain));
     }
 
@@ -499,7 +522,7 @@ mod tests {
             assert!(text.contains(from));
             IssueRecord::read(&Json::parse(&text.replace(from, to)).unwrap())
         };
-        assert!(changed("\"version\":1", "\"version\":2").is_none());
+        assert!(changed("\"version\":2", "\"version\":1").is_none());
         assert!(changed("\"npm\"", "\"cargo\"").is_none());
         assert!(changed("\"labelEventId\":5", "\"labelEventId\":0").is_none());
         assert!(changed("pr-closed", "gone").is_none());
@@ -509,9 +532,18 @@ mod tests {
     }
 
     #[test]
+    fn tells_a_record_without_a_branch() {
+        let text = record().write().compact();
+        let of = |from: &str, to: &str| is_branchless(&Json::parse(&text.replace(from, to)).unwrap());
+        assert!(of("\"version\":2,\"base\":\"main\"", "\"version\":1"));
+        assert!(!of("", ""));
+        assert!(!of("\"version\":2,\"base\":\"main\",\"subject\"", "\"version\":1,\"about\""));
+    }
+
+    #[test]
     fn ages_at_the_very_moment() {
         let at = |text: &str| Moment::read(text).unwrap();
-        let young = YoungVersion { version: npm("a").at("1"), eligible_at: Some(at("2026-10-08T00:00:00Z")) };
+        let young = YoungVersion { version: npm("a").at("1"), eligible_at: Some(at("2026-10-08T00:00:00Z")), needs_exception: false };
         assert!(young.is_young(at("2026-10-07T23:59:59Z")) && !young.is_young(at("2026-10-08T00:00:00Z")));
         assert!(YoungVersion { eligible_at: None, ..young }.is_young(at("2030-01-01T00:00:00Z")));
     }

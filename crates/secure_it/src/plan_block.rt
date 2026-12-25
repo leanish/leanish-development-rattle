@@ -1,0 +1,387 @@
+//! A plan in its pull request's body: a table for people, and the plan itself, so that a later run can tell whether its own
+//! is the same and a review can apply it again exactly. One that holds young versions also opens the body with a warning,
+//! kept in step with the plan.
+
+use data::failure::Outcome;
+use data::text::units;
+use gate::release_age::Justification;
+use pattern::{trim_start, Parts};
+use platform::machine::Machine;
+use tool_runtime::own_pr::{has_state, Tool, MARKER_ROOM};
+use tool_runtime::plan_blocks::{defused, plan_in, with_plan_section, PlanFailure, PlanSection, BODY_LIMIT};
+use tool_runtime::pr_text::{literal, literal_in_table};
+use versions::scheme::Ecosystem;
+
+use crate::advisory_notice::{advisory_notice, minute, row_count, EVIDENCE_LEFT_OUT};
+use crate::floor_removal::{ecosystem_of, FloorRemoval};
+use crate::issue_model::YoungVersion;
+use crate::plan::{ChangePlan, HoldEvidence, PlannedHold, PlannedMove};
+
+const HEADING: &str = "### What secure-it moved";
+/// What a held body is kept to while it's the agent's text: cleaning it and its marker need room.
+pub const FRESH_HELD_LIMIT: usize = 61_440;
+/// The same for a body that has its marker already.
+pub const PUBLISHED_HELD_LIMIT: usize = BODY_LIMIT - MARKER_ROOM;
+const WARNING_START: &str = "<!-- secure-it cooldown warning -->";
+const WARNING_END: &str = "<!-- /secure-it cooldown warning -->";
+
+/// The plan that a pull request's body records. Nothing without one, or when any of it isn't as the tool writes it.
+#[unconfined]
+pub fn plan_of(body: &str, machine: &dyn Machine) -> Outcome<Option<ChangePlan>> {
+    Ok(plan_in(body, machine)?.and_then(|plan| ChangePlan::read(&plan)))
+}
+
+/// `body` with the plan's section in place of the one that it has, or at its end, and with the warning on top while the plan
+/// holds something. The evidence about its advisories is for people and never changes a verdict, so when the body doesn't
+/// fit with it, it's the evidence that gives way and not the fix. It fails when any of this would change which issue the
+/// body tracks: those lines are written elsewhere.
+#[unconfined]
+pub fn with_plan(body: &str, plan: &ChangePlan, machine: &dyn Machine) -> Result<String, PlanFailure> {
+    let limit = if has_state(body) { PUBLISHED_HELD_LIMIT } else { FRESH_HELD_LIMIT };
+    let result = match composed(body, plan, limit, machine) {
+        Err(PlanFailure::TooLarge(message)) => match without_evidence(plan) {
+            Some(lighter) => composed(body, &lighter, limit, machine).map_err(|retried| match retried {
+                PlanFailure::TooLarge(_) => PlanFailure::TooLarge(message),
+                other => other,
+            }),
+            None => Err(PlanFailure::TooLarge(message)),
+        },
+        other => other,
+    }?;
+    if Tool::SecureIt.machine_lines(&result) != Tool::SecureIt.machine_lines(body) {
+        return Err(PlanFailure::Other("composing the PR's plan section would change its Tracks lines; a person needs to fix its description".to_string()));
+    }
+    Ok(result)
+}
+
+/// Nothing when no hold has any.
+fn without_evidence(plan: &ChangePlan) -> Option<ChangePlan> {
+    let has_some = |hold: &PlannedHold| matches!(hold.evidence, HoldEvidence::Read(_));
+    if !plan.cooldown.iter().any(has_some) {
+        return None;
+    }
+    let mut lighter = plan.clone();
+    for hold in lighter.cooldown.iter_mut().filter(|hold| has_some(hold)) {
+        hold.evidence = HoldEvidence::Failed(EVIDENCE_LEFT_OUT.to_string());
+    }
+    Some(lighter)
+}
+
+#[unconfined]
+fn composed(body: &str, plan: &ChangePlan, limit: usize, machine: &dyn Machine) -> Result<String, PlanFailure> {
+    let rest = with_plan_section(without_warning(body).as_str(), HEADING, &section(plan, machine)?)?;
+    let all_rows = row_count(&plan.cooldown);
+    let Some(full) = cooldown_warning(plan, all_rows).map(|warning| format!("{}\n\n{}", warning, rest)) else {
+        return Ok(rest);
+    };
+    if units(&full) <= limit {
+        return Ok(full);
+    }
+    // Only the last rows of the evidence's table give way, and the plan's block has them all. One row fewer never makes the
+    // body longer, so the most that fit is found by halving.
+    let warned = |rows: usize| cooldown_warning(plan, rows).map(|warning| format!("{}\n\n{}", warning, rest)).unwrap_or_default();
+    let mut most = warned(0);
+    if units(&most) > limit {
+        return Err(PlanFailure::TooLarge(format!("the PR body would be {} characters, over the {} a held body is kept to", units(&most), limit)));
+    }
+    let (mut fitting, mut over) = (0usize, all_rows);
+    while over.saturating_sub(fitting) > 1 {
+        let middle = fitting.midpoint(over);
+        let text = warned(middle);
+        if units(&text) <= limit {
+            fitting = middle;
+            most = text;
+        } else {
+            over = middle;
+        }
+    }
+    Ok(most)
+}
+
+fn without_warning(body: &str) -> String {
+    match (body.find(WARNING_START), body.find(WARNING_END)) {
+        (Some(start), Some(end)) if start <= end => trim_start(&format!("{}{}", body.part(0, start), body.rest(end.saturating_add(WARNING_END.len())))).to_string(),
+        _ => body.to_string(),
+    }
+}
+
+// ---- The section ----
+
+#[unconfined]
+fn section(plan: &ChangePlan, machine: &dyn Machine) -> Result<String, PlanFailure> {
+    let (people, footer, name) = match &plan.floor_removal {
+        Some(removal) => (removed_floors(removal), "Compatibility floors are preserved. compare judges every version in the published tree before publication.", "floor-removal plan"),
+        None => (moves_table(plan), "Security targets are the versions the supply-chain gate's rule picks (`supply-chain candidates --rule security`); code chose any required direct-peer companions at their lowest safe compatible versions. The gate verified the change before it was published.", "security plan"),
+    };
+    PlanSection { heading: HEADING.to_string(), people, footer: Some(footer.to_string()), plan: plan.write(), name: name.to_string() }.text(machine)
+}
+
+fn moves_table(plan: &ChangePlan) -> String {
+    let mut lines = vec!["| Ecosystem | Package | Version | How | Fixes | Where |".to_string(), "|---|---|---|---|---|---|".to_string()];
+    lines.extend(plan.moves.iter().map(|own| {
+        let major = if own.is_major { " (major)" } else { "" };
+        let locations: Vec<String> = own.locations.iter().map(|location| cell(location)).collect();
+        format!("| {} | {} | {} → {}{} | {} | {} | {} |", own.from.ecosystem().name(), cell(own.name()), cell(&own.from.version), cell(&own.to), major, own.mechanism.name(), fixes_text(plan, own), locations.join(", "))
+    }));
+    if !plan.left_out.is_empty() {
+        lines.extend(["", "#### Left out after verification failed", ""].iter().map(|line| line.to_string()));
+        for left in &plan.left_out {
+            lines.extend(left.moves.iter().map(|own| format!("- {} {} {} → {}: omitted from this batch's explicit moves.", own.from.ecosystem().name(), literal(own.name()), literal(&own.from.version), literal(&own.to))));
+            lines.extend(left.problems.iter().map(|problem| format!("  - {}", literal(problem))));
+        }
+        lines.push(String::new());
+        lines.push("The remaining batch was re-applied from the base and verified. npm may still induce transitive changes; omitted explicit moves are not claimed as completed.".to_string());
+    }
+    for own in &plan.moves {
+        lines.extend(own.vetoes.vetoed.iter().map(|veto| {
+            format!("- {} {} was ruled out by {}, not corroborated by the sources this decision used.", literal(own.name()), literal(&veto.version), literal(&veto.advisories.join(", ")))
+        }));
+        if own.vetoes.left_out > 0 {
+            lines.push(format!("- {}: {} more candidates were ruled out the same way, by advisories not corroborated by the sources this decision used.", literal(own.name()), own.vetoes.left_out));
+        }
+    }
+    lines.extend(plan.notes.iter().map(|note| format!("- {}", literal(note))));
+    lines.join("\n")
+}
+
+/// What a move is for. A companion says so, and never claims to fix an advisory itself.
+fn fixes_text(plan: &ChangePlan, own: &PlannedMove) -> String {
+    let advisories = cell(&own.advisories.join(", "));
+    if let Some(carried) = &own.carries {
+        let (place, brought) = if own.from.ecosystem() == Ecosystem::Npm { ("in bundled", "") } else { ("in the", " it brings") };
+        let mut parts: Vec<String> = Vec::new();
+        if !own.advisories.is_empty() {
+            parts.push(advisories);
+        }
+        parts.extend(carried.iter().map(|inside| {
+            let to = if inside.to.is_empty() { "removed".to_string() } else { cell(&inside.to.join(", ")) };
+            format!("{} {} {}{} {} → {}", cell(&inside.advisories.join(", ")), place, cell(&inside.name), brought, cell(&inside.from.join(", ")), to)
+        }));
+        return parts.join("; ");
+    }
+    if !own.advisories.is_empty() || plan.is_malware() {
+        return advisories;
+    }
+    if !own.unblocks.is_empty() {
+        return format!("a range admitting the fix at {}", own.unblocks.iter().map(|location| cell(location)).collect::<Vec<String>>().join(", "));
+    }
+    if plan.required_npm.iter().any(|required| required.target.node.name == own.name() && required.target.node.version == own.to) {
+        return "required dependency compatibility".to_string();
+    }
+    let is_coupled = plan.coupled.iter().any(|set| set.contains(&own.key()));
+    if is_coupled { "direct peer compatibility".to_string() } else { String::new() }
+}
+
+fn removed_floors(removal: &FloorRemoval) -> String {
+    let mut lines = vec![
+        "Security floors removed: resolving without all of them (npm on the base's lockfile and without it, Gradle unlocked) kept every recorded advisory fixed.".to_string(),
+        String::new(),
+        "| Ecosystem | Package | Floor | Declaration | Advisories |".to_string(),
+        "|---|---|---|---|---|".to_string(),
+    ];
+    lines.extend(removal.floors.iter().map(|floor| format!("| {} | {} | {} | {} | {} |", ecosystem_of(floor).name(), cell(&floor.package), cell(&floor.version), cell(&floor.declared_in), cell(&floor.advisories.join(", ")))));
+    lines.push(String::new());
+    lines.extend(removal.notes.iter().map(|note| format!("- {}", literal(note))));
+    lines.join("\n")
+}
+
+fn cell(text: &str) -> String {
+    literal_in_table(text)
+}
+
+// ---- The warning ----
+
+/// What a held pull request opens with: what came early, why, what to check, and how the hold ends. The versions that a
+/// grant covers have rows too: the gate doesn't hold those, so its `cooldown` check can be green with nothing else held.
+pub fn cooldown_warning(plan: &ChangePlan, rows: usize) -> Option<String> {
+    let (holds, granted) = (&plan.cooldown, &plan.granted);
+    let until = plan.held_until();
+    if until.is_none() && granted.is_empty() {
+        return None;
+    }
+    let opening = if until.is_some() { "This PR takes" } else { "This PR remains under a `take-early` grant covering" };
+    let undated = if granted.iter().any(|young| young.eligible_at.is_none()) { ", or whose publication date couldn't be read" } else { "" };
+    let notice = advisory_notice(holds, rows);
+    let mut lines = vec![format!(
+        "**Release-age cooldown bypassed.** {} versions published less than the release-age wait ago{}. Needing them for a security fix, and passing every check, doesn't rule out malware: whoever controls a publisher can ship it inside a real fix, whatever the advisory's severity.",
+        opening, undated
+    ), String::new()];
+    for paragraph in notice.paragraphs {
+        lines.push(paragraph);
+        lines.push(String::new());
+    }
+    lines.push("| Package | Version | Published (UTC) | Held until (UTC) | Why | Signals |".to_string());
+    lines.push("|---|---|---|---|---|---|".to_string());
+    lines.extend(holds.iter().map(hold_row));
+    lines.extend(granted.iter().map(granted_row));
+    lines.push(String::new());
+    if !notice.details.is_empty() {
+        lines.extend(notice.details);
+        lines.push(String::new());
+    }
+    match until {
+        Some(until) => {
+            let which = if granted.is_empty() { "" } else { " for the versions it holds (not the rows its grant covers)" };
+            lines.push(format!("The supply-chain gate's `cooldown` check stays red until {} UTC{}. secure-it keeps a PR taken early a draft until every version its issue's `take-early` grant covers is past the wait (the issue lists them; that can be after the gate's date); then it closes it, and its next run opens a freshly verified PR (held again only if something in it is still young).", minute(until), which));
+            lines.push(String::new());
+            lines.push("To take it earlier, a person decides: every other check green, the reason written in a PR comment, then an admin merge past the red `cooldown` check (where no ruleset enforces it, a merge with the same written reason).".to_string());
+        }
+        None => {
+            lines.push("The supply-chain gate's `cooldown` check doesn't hold these versions, so it can be green. secure-it keeps this PR a draft until every version its issue's `take-early` grant covers is past the wait (the issue lists them); then it closes it, and its next run opens a freshly verified PR.".to_string());
+            lines.push(String::new());
+            lines.push("To take it earlier, a person still decides: every check green, the reason written in a PR comment, then marking it ready and merging it.".to_string());
+        }
+    }
+    let quoted: Vec<String> = lines.iter().map(|line| if line.is_empty() { ">".to_string() } else { format!("> {}", line) }).collect();
+    // It's above the plan's section, whose block must stay the body's first, and some of its text comes from elsewhere.
+    Some(defused(&format!("{}\n> [!WARNING]\n{}\n{}", WARNING_START, quoted.join("\n"), WARNING_END)))
+}
+
+fn hold_row(hold: &PlannedHold) -> String {
+    let held = &hold.held;
+    let why = match held.justification {
+        Justification::SecurityFix => "the security fix the version rule picks",
+        Justification::BundleFix => "the carrier version the rule picks for advisories in its bundle",
+        Justification::Required => "required by a security fix",
+        Justification::Exception => "a release-age exception",
+        Justification::Unjustified => "not justified: the gate fails it",
+    };
+    let replaced = if held.replaced.is_empty() { "new".to_string() } else { cell(&held.replaced.join(", ")) };
+    let signals = if hold.signals.is_empty() { "—".to_string() } else { cell(&hold.signals.join("; ")) };
+    format!("| {} {} | {} → {} | {} | {} | {} | {} |", held.version.ecosystem().name(), cell(held.version.name()), replaced, cell(&held.version.version), minute(held.published), minute(held.eligible_at), why, signals)
+}
+
+fn granted_row(young: &YoungVersion) -> String {
+    let until = young.eligible_at.map(minute).unwrap_or_else(|| "unknown: its date couldn't be read".to_string());
+    format!("| {} {} | {} | — | {} | the issue's `take-early` grant covers it as taken (a later rebase may have dropped it); the gate's comparison doesn't hold it | — |", young.version.ecosystem().name(), cell(young.version.name()), cell(&young.version.version), until)
+}
+
+#[cfg(test)]
+mod tests {
+    use gate::advisory_evidence::AdvisoryEvidence;
+    use gate::floors::{Floor, Selector};
+
+    use super::*;
+    use crate::fake::{carried, done, evidence, hold, maven_move, npm, npm_move, osv_record, plan_with, required, texts, World};
+    use crate::floor_removal::WrittenFile;
+    use crate::plan::{OmittedMoves, PlanKind};
+
+    fn written(body: &str, plan: &ChangePlan) -> String {
+        done(with_plan(body, plan, &World::new()).map_err(|failure| failure.into()))
+    }
+
+    #[test]
+    fn records_the_plan() {
+        let plan = plan_with(vec![npm_move("lib")]);
+        let body = written("Words.", &plan);
+        assert!(body.starts_with("Words.\n\n### What secure-it moved\n\n| Ecosystem | Package | Version | How | Fixes | Where |\n|---|---|---|---|---|---|\n| npm | `lib` | `1.0.0` → `1.0.1` | npm-lock | `GHSA-a` | `node_modules/lib` |\n\nSecurity targets are"));
+        assert_eq!(done(plan_of(&body, &World::new())), Some(plan));
+        let other = plan_with(vec![maven_move("g:a")]);
+        assert_eq!(done(plan_of(&written(&body, &other), &World::new())), Some(other));
+        assert_eq!(done(plan_of("Words.", &World::new())), None);
+    }
+
+    #[test]
+    fn says_what_each_move_is_for() {
+        let none = |name: &str| PlannedMove { advisories: Vec::new(), ..npm_move(name) };
+        let mut plan = plan_with(vec![
+            PlannedMove { unblocks: texts(&["node_modules/x"]), ..none("parent") },
+            PlannedMove { carries: Some(vec![carried("brace")]), ..none("carrier") },
+            PlannedMove { carries: Some(vec![CarriedPackageOf::gone("g:b")]), ..maven_move("g:a") },
+            PlannedMove { to: "2.0.0".to_string(), ..none("tool") },
+            none("peer"),
+            none("alone"),
+        ]);
+        plan.required_npm = vec![required("lib", "tool", "needed")];
+        plan.coupled = vec![texts(&["npm|peer", "npm|lib"])];
+        plan.left_out = vec![OmittedMoves { moves: vec![npm_move("left")], problems: texts(&["it failed"]) }];
+        plan.notes = texts(&["a note"]);
+        let fixes: Vec<String> = plan.moves.iter().map(|own| fixes_text(&plan, own)).collect();
+        assert_eq!(fixes, texts(&[
+            "a range admitting the fix at `node_modules/x`",
+            "`GHSA-brace` in bundled `brace` `5.0.9` → `5.0.12`",
+            "`GHSA-a`; `GHSA-g:b` in the `g:b` it brings `5.0.9` → removed",
+            "required dependency compatibility",
+            "direct peer compatibility",
+            "",
+        ]));
+        let body = written("", &plan);
+        assert!(body.contains("#### Left out after verification failed\n\n- npm `left` `1.0.0` → `1.0.1`: omitted from this batch's explicit moves.\n  - `it failed`\n\nThe remaining batch"));
+        assert!(body.contains("\n- `a note`\n"));
+    }
+
+    #[derive(Drop)]
+    struct CarriedPackageOf;
+
+    impl CarriedPackageOf {
+        fn gone(name: &str) -> gate::carrier_candidates::CarriedPackage {
+            gate::carrier_candidates::CarriedPackage { to: Vec::new(), ..carried(name) }
+        }
+    }
+
+    fn holding(holds: Vec<PlannedHold>) -> ChangePlan {
+        ChangePlan { cooldown: holds, ..plan_with(vec![npm_move("lib")]) }
+    }
+
+    #[test]
+    fn warns_while_it_holds() {
+        let plan = holding(vec![hold("lib", evidence("lib", vec![osv_record("GHSA-a")]))]);
+        let body = written("Words.", &plan);
+        assert!(body.starts_with("<!-- secure-it cooldown warning -->\n> [!WARNING]\n> **Release-age cooldown bypassed.** This PR takes versions"));
+        assert!(body.contains("\n> | npm `lib` | `1.0.0` → `1.0.1` | 2026-10-05 00:00 | 2026-10-12 00:00 | the security fix the version rule picks | `has provenance` |\n>\n> **Where the advisories"));
+        assert!(body.contains("check stays red until 2026-10-12 00:00 UTC. secure-it") && body.contains("<!-- /secure-it cooldown warning -->\n\nWords.\n\n### What"));
+        assert_eq!(done(plan_of(&body, &World::new())), Some(plan));
+        // Written again, there's still one, and none once it holds nothing.
+        assert_eq!(written(&body, &holding(vec![hold("lib", evidence("lib", vec![osv_record("GHSA-a")]))])), body);
+        assert!(written(&body, &holding(Vec::new())).starts_with("Words.\n\n### What"));
+    }
+
+    #[test]
+    fn warns_of_what_a_grant_covers() {
+        let mut plan = holding(Vec::new());
+        plan.granted = vec![YoungVersion { version: npm("lib").at("1.0.1"), eligible_at: None, needs_exception: false }];
+        let warning = cooldown_warning(&plan, 0).unwrap();
+        assert!(warning.contains("remains under a `take-early` grant covering versions published less than the release-age wait ago, or whose publication date couldn't be read."));
+        assert!(warning.contains("| unknown: its date couldn't be read | the issue's `take-early` grant covers it") && warning.contains("doesn't hold these versions, so it can be green"));
+        plan.cooldown = vec![hold("lib", HoldEvidence::Absent)];
+        assert!(cooldown_warning(&plan, 0).unwrap().contains("UTC for the versions it holds (not the rows its grant covers). secure-it"));
+    }
+
+    #[test]
+    fn refuses_to_change_what_it_tracks() {
+        let plan = plan_with(vec![npm_move("lib")]);
+        assert!(written("Words.\n\nTracks #9.", &plan).contains("\n\nTracks #9.\n\n### What"));
+        let joined = "Tracks #9, <!-- secure-it cooldown warning --><!-- /secure-it cooldown warning -->taken early.";
+        assert_eq!(with_plan(joined, &plan, &World::new()), Err(PlanFailure::Other("composing the PR's plan section would change its Tracks lines; a person needs to fix its description".to_string())));
+    }
+
+    #[test]
+    fn cuts_the_evidence_to_fit() {
+        let read = |records: usize| {
+            let HoldEvidence::Read(own) = evidence("lib", vec![osv_record("GHSA-a")]) else { panic!("it's read") };
+            let mut target = own.targets[0].clone();
+            target.groups = vec![target.groups[0].clone(); records];
+            HoldEvidence::Read(AdvisoryEvidence { targets: vec![target], ..own })
+        };
+        let plan = holding(vec![hold("lib", read(300))]);
+        let body = written(&"w".repeat(20_000), &plan);
+        assert!(units(&body) <= FRESH_HELD_LIMIT && units(&body) > FRESH_HELD_LIMIT - 400);
+        assert!(body.contains(" of the table's 300 rows are left out"));
+        // What doesn't fit with it at all goes without it, and says so.
+        let mut long = holding(vec![hold("lib", read(1))]);
+        long.cooldown[0].signals = vec!["s".repeat(9_000)];
+        assert!(written(&"w".repeat(47_900), &long).contains("`its evidence was left out: with it, this PR's body or plan would exceed its limit`"));
+        let words = "w".repeat(50_000);
+        assert!(matches!(with_plan(&words, &long, &World::new()), Err(PlanFailure::TooLarge(message)) if message.contains("over the 61440 a held body is kept to")));
+    }
+
+    #[test]
+    fn records_a_removal() {
+        let floor = Floor { package: "lib".to_string(), version: "1.0.1".to_string(), declared_in: "package.json".to_string(), selector: Selector::Overrides(vec![texts(&["lib"])]), advisories: texts(&["CVE-2026-1000"]), reason: "r".to_string(), added: "2026-01-01".to_string() };
+        let removal = FloorRemoval { floors: vec![floor], files: vec![WrittenFile { path: gate::floors::FLOORS_PATH.to_string(), sha256: "a".repeat(64) }], notes: texts(&["a note"]) };
+        let plan = ChangePlan { kind: PlanKind::FloorRemoval, topic: "floor-removal".to_string(), floor_removal: Some(removal), ..plan_with(Vec::new()) };
+        let body = written("Words.", &plan);
+        assert!(body.contains("| npm | `lib` | `1.0.1` | `package.json` | `CVE-2026-1000` |\n\n- `a note`\n\nCompatibility floors are preserved."));
+        assert_eq!(done(plan_of(&body, &World::new())), Some(plan));
+    }
+}

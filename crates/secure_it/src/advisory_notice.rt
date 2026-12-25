@@ -1,0 +1,260 @@
+//! What a held pull request says of the advisories behind its young versions: where each appears, as read after the
+//! verification, and what's wrong with them. It only reports problems, so that a gap in it shows less, and never says that
+//! all is well when it isn't. The tool writes all of it.
+//!
+//! What a held fix targets was reviewed when it was proposed, or an exception names it. This reads it again: a record backs
+//! a fix when it has the replaced versions as affected and none of the proposed ones.
+
+use data::moment::Moment;
+use gate::advisory_evidence::{backs_fix, EvidenceSource, GroupEvidence, Lookup, SourceEvidence, TargetEvidence};
+use gate::advisory_records::{RangeVerdict, Record};
+use pattern::{pattern, Parts};
+use tool_runtime::pr_text::{literal, literal_in_table};
+
+use crate::plan::{HoldEvidence, PlannedHold};
+
+pub const EVIDENCE_DIFFERS: &str = "**Some advisories recorded for these held fixes are not backed by reviewed records as read now.** For the advisories marked ⚠ in the table below (the plan's block keeps every row, should the table be cut), no reviewed record (OSV, or GitHub's reviewed advisory database) lists the replaced versions as affected and the proposed one as not, or one was withdrawn or couldn't be read. The comparison's verdict stands; check them before taking this early.";
+
+pub const INCOMPLETE: &str = "**Some of these fixes couldn't be checked**, as listed below. The comparison's verdict stands; check those before taking this early.";
+
+pub const NOT_RECORDED: &str = "not recorded for this plan";
+
+/// When the pull request couldn't be written with it.
+pub const EVIDENCE_LEFT_OUT: &str = "its evidence was left out: with it, this PR's body or plan would exceed its limit";
+
+const MOST_LISTED: usize = 10;
+/// In characters.
+const REASON_LIMIT: usize = 300;
+const NAME_LIMIT: usize = 120;
+const VERSION_LIMIT: usize = 40;
+
+const COLUMNS: [EvidenceSource; 3] = [EvidenceSource::Repository, EvidenceSource::GitHub, EvidenceSource::Osv];
+
+pattern!(SPACES, r"\s+", "");
+
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
+pub struct AdvisoryNotice {
+    /// For the top.
+    pub paragraphs: Vec<String>,
+    /// The lines of its table and of what couldn't be checked, for after the holds.
+    pub details: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct Row<'a> {
+    hold: &'a PlannedHold,
+    target: &'a TargetEvidence,
+    group: &'a GroupEvidence,
+    is_backed: bool,
+}
+
+/// The table's rows, one for each advisory. Those that nothing backs go first, so that a cut leaves out others before them.
+fn rows_of(holds: &[PlannedHold]) -> Vec<Row<'_>> {
+    let mut rows = Vec::new();
+    for hold in holds.iter().filter(|hold| fixes_something(hold)) {
+        let HoldEvidence::Read(evidence) = &hold.evidence else { continue };
+        for target in &evidence.targets {
+            rows.extend(target.groups.iter().map(|group| Row { hold, target, group, is_backed: is_backed(target, group) }));
+        }
+    }
+    rows.sort_by_key(|row| row.is_backed);
+    rows
+}
+
+pub fn row_count(holds: &[PlannedHold]) -> usize {
+    rows_of(holds).len()
+}
+
+fn fixes_something(hold: &PlannedHold) -> bool {
+    !hold.held.targets.is_empty()
+}
+
+/// The notice, with only that many rows in its table.
+pub fn advisory_notice(holds: &[PlannedHold], most_rows: usize) -> AdvisoryNotice {
+    let fixes: Vec<&PlannedHold> = holds.iter().filter(|hold| fixes_something(hold)).collect();
+    let rows = rows_of(holds);
+    let shown = rows.len().min(most_rows);
+    let mut unchecked = Vec::new();
+    for hold in &fixes {
+        let label = format!("{}@{}", bounded(hold.held.version.name(), NAME_LIMIT), bounded(&hold.held.version.version, VERSION_LIMIT));
+        unchecked.extend(unchecked_of(hold).iter().map(|reason| format!("- {}: {}", label, bounded(reason, REASON_LIMIT))));
+    }
+    let mut notice = AdvisoryNotice::default();
+    if rows.iter().any(|row| !row.is_backed) {
+        notice.paragraphs.push(EVIDENCE_DIFFERS.to_string());
+    }
+    if !unchecked.is_empty() {
+        notice.paragraphs.push(INCOMPLETE.to_string());
+    }
+    let mut parts: Vec<Vec<String>> = Vec::new();
+    if shown > 0 {
+        let collected = fixes.iter().filter_map(|hold| match &hold.evidence {
+            HoldEvidence::Read(evidence) => Moment::read(&evidence.collected_at),
+            _ => None,
+        });
+        let mut lines = vec![
+            format!("**Where the advisories behind these versions appear**, as read during this verification ({} UTC), each source as it says:", collected.min().map(minute).unwrap_or_default()),
+            String::new(),
+            "| Advisory | Package | Project's repository | GitHub database | OSV |".to_string(),
+            "|---|---|---|---|---|".to_string(),
+        ];
+        lines.extend(rows.iter().take(shown).map(table_row));
+        parts.push(lines);
+    }
+    let hidden = rows.len().saturating_sub(shown);
+    if hidden > 0 {
+        parts.push(vec![format!("{} of the table's {} rows are left out: with them, this PR's body would exceed GitHub's limit. The plan's block keeps all of it.", hidden, rows.len())]);
+    }
+    if !unchecked.is_empty() {
+        let more = unchecked.len().saturating_sub(MOST_LISTED);
+        let mut lines = vec!["These fixes couldn't be checked:".to_string()];
+        lines.extend(unchecked.into_iter().take(MOST_LISTED));
+        if more > 0 {
+            lines.push(format!("- and {} more", more));
+        }
+        parts.push(lines);
+    }
+    for part in parts {
+        if !notice.details.is_empty() {
+            notice.details.push(String::new());
+        }
+        notice.details.extend(part);
+    }
+    notice
+}
+
+/// `2026-10-07 12:30`
+pub fn minute(moment: Moment) -> String {
+    let iso = moment.iso();
+    format!("{} {}", iso.part(0, 10), iso.part(11, 16))
+}
+
+/// Why the evidence doesn't cover the fix: there's none, or no advisory for some target.
+fn unchecked_of(hold: &PlannedHold) -> Vec<String> {
+    match &hold.evidence {
+        HoldEvidence::Failed(reason) => vec![reason.clone()],
+        HoldEvidence::Absent => vec![NOT_RECORDED.to_string()],
+        HoldEvidence::Read(evidence) if evidence.targets.is_empty() => vec!["no advisory recorded for it".to_string()],
+        HoldEvidence::Read(evidence) => evidence.targets.iter().filter(|target| target.groups.is_empty()).map(|target| format!("no advisory recorded for {}", target.package.name)).collect(),
+    }
+}
+
+/// `text` as it is, cut before it's escaped.
+fn bounded(text: &str, limit: usize) -> String {
+    let text = SPACES.replace_all(text, |_| " ".to_string());
+    let cut: String = text.chars().take(limit).collect();
+    if cut.len() == text.len() { literal(&text) } else { format!("{}…", literal(&cut)) }
+}
+
+fn is_backed(target: &TargetEvidence, group: &GroupEvidence) -> bool {
+    let reviewed = group.sources.iter().filter(|source| source.source != EvidenceSource::Repository);
+    reviewed.flat_map(|source| &source.records).any(|record| record.is_reviewed != Some(false) && backs_fix(record, group, target))
+}
+
+fn table_row(row: &Row) -> String {
+    let Row { hold, target, group, is_backed } = row;
+    let mark = if *is_backed { "" } else { "⚠ " };
+    let to = if target.proposed.is_empty() { "removed".to_string() } else { cell(&target.proposed.join(", ")) };
+    let place = if target.is_bundled { format!(" (bundled in {} {})", cell(hold.held.version.name()), cell(&hold.held.version.version)) } else { String::new() };
+    let sources: Vec<String> = COLUMNS.iter().map(|column| source_cell(group.sources.iter().find(|source| source.source == *column), group, target)).collect();
+    format!("| {}{} | {} {} → {}{} | {} |", mark, cell(&group.ids.join(", ")), cell(&target.package.name), cell(&group.replaced.join(", ")), to, place, sources.join(" | "))
+}
+
+fn source_cell(source: Option<&SourceEvidence>, group: &GroupEvidence, target: &TargetEvidence) -> String {
+    let Some(source) = source else {
+        return "not checked".to_string();
+    };
+    let mut parts: Vec<String> = source.records.iter().map(|record| format!("{}: {}", cell(&record.id), record_text(record, group, target))).collect();
+    match source.lookup {
+        Lookup::NotQueried => return format!("not checked{}", source.reason.as_ref().map(|reason| format!(": {}", cell(reason))).unwrap_or_default()),
+        Lookup::Incomplete => parts.push(format!("couldn't be fully checked: {}", cell(source.reason.as_deref().unwrap_or("unknown")))),
+        Lookup::Checked if parts.is_empty() => return "not found".to_string(),
+        Lookup::Checked => {}
+    }
+    parts.join("; ")
+}
+
+fn record_text(record: &Record, group: &GroupEvidence, target: &TargetEvidence) -> String {
+    if record.is_withdrawn {
+        return "withdrawn".to_string();
+    }
+    if !record.names_package {
+        return "doesn't name this package".to_string();
+    }
+    let mut parts = Vec::new();
+    if record.is_reviewed == Some(false) {
+        parts.push("unreviewed".to_string());
+    }
+    parts.push(if record.declared_fixes.is_empty() {
+        "no fixed version declared".to_string()
+    } else {
+        format!("declares the fix {}", record.declared_fixes.iter().map(|fix| cell(fix)).collect::<Vec<String>>().join(", "))
+    });
+    parts.extend(group.replaced.iter().chain(&target.proposed).map(|version| {
+        let verdict = match record.verdict(version) {
+            RangeVerdict::Affected => "affected",
+            RangeVerdict::NotAffected => "not affected",
+            RangeVerdict::Unknown => "unknown",
+        };
+        format!("{} {}", cell(version), verdict)
+    }));
+    parts.join(", ")
+}
+
+fn cell(text: &str) -> String {
+    literal_in_table(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{evidence, hold, osv_record, texts};
+
+    #[test]
+    fn says_nothing_of_a_backed_fix_but_where_it_appears() {
+        let notice = advisory_notice(&[hold("lib", evidence("lib", vec![osv_record("GHSA-a")]))], usize::MAX);
+        assert!(notice.paragraphs.is_empty());
+        assert_eq!(notice.details, texts(&[
+            "**Where the advisories behind these versions appear**, as read during this verification (2026-10-07 12:30 UTC), each source as it says:",
+            "",
+            "| Advisory | Package | Project's repository | GitHub database | OSV |",
+            "|---|---|---|---|---|",
+            "| `GHSA-a` | `lib` `1.0.0` → `1.0.1` | not checked: `none declared` | not found | `GHSA-a`: declares the fix `1.0.1`, `1.0.0` affected, `1.0.1` not affected |",
+        ]));
+        assert_eq!(advisory_notice(&[], usize::MAX), AdvisoryNotice::default());
+    }
+
+    #[test]
+    fn marks_what_nothing_backs() {
+        let withdrawn = Record { is_withdrawn: true, ..osv_record("GHSA-b") };
+        let nameless = Record { names_package: false, ..osv_record("GHSA-b") };
+        let unreviewed = Record { is_reviewed: Some(false), ..osv_record("GHSA-b") };
+        for (record, text) in [(withdrawn, "`GHSA-b`: withdrawn |"), (nameless, "`GHSA-b`: doesn't name this package |"), (unreviewed, "`GHSA-b`: unreviewed, declares the fix")] {
+            let holds = [hold("lib", evidence("lib", vec![osv_record("GHSA-a")])), hold("other", evidence("other", vec![record]))];
+            let notice = advisory_notice(&holds, usize::MAX);
+            assert_eq!(notice.paragraphs, texts(&[EVIDENCE_DIFFERS]));
+            assert!(notice.details[4].starts_with("| ⚠ `GHSA-a` | `other` ") && notice.details[4].contains(text));
+            let cut = advisory_notice(&holds, 1);
+            assert!(cut.details[4].contains("`other`"));
+            assert_eq!(cut.details[6], "1 of the table's 2 rows are left out: with them, this PR's body would exceed GitHub's limit. The plan's block keeps all of it.");
+            assert_eq!(advisory_notice(&holds, 0).details.len(), 1);
+        }
+        assert_eq!(row_count(&[hold("lib", evidence("lib", vec![osv_record("GHSA-a")]))]), 1);
+    }
+
+    #[test]
+    fn lists_what_couldnt_be_checked() {
+        let failed = |name: &str| hold(name, HoldEvidence::Failed("no\n answer".to_string()));
+        let notice = advisory_notice(&[failed("lib"), hold("other", HoldEvidence::Absent)], usize::MAX);
+        assert_eq!(notice.paragraphs, texts(&[INCOMPLETE]));
+        assert_eq!(notice.details, texts(&["These fixes couldn't be checked:", "- `lib`@`1.0.1`: `no answer`", "- `other`@`1.0.1`: `not recorded for this plan`"]));
+        let many = advisory_notice(&vec![failed("lib"); 12], usize::MAX);
+        assert_eq!((many.details.len(), many.details[11].as_str()), (12, "- and 2 more"));
+        let long = advisory_notice(&[hold("lib", HoldEvidence::Failed("é".repeat(301)))], usize::MAX);
+        assert!(long.details[1].ends_with(&format!("`{}`…", "é".repeat(300))));
+        // One that fixes nothing isn't a fix that couldn't be checked.
+        let mut other = failed("lib");
+        other.held.targets.clear();
+        assert_eq!(advisory_notice(&[other], usize::MAX), AdvisoryNotice::default());
+    }
+}

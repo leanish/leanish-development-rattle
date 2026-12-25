@@ -1,5 +1,5 @@
 //! How each fix is made where it is, and the plan of a unit: npm locks a transitive copy when every dependent's range
-//! allows the target, and overrides it otherwise; Gradle moves a declaration that the repository's own files name, and adds
+//! allows the target and the root doesn't override it below, and overrides it otherwise; Gradle moves a declaration that the repository's own files name, and adds
 //! a floor for anything else, since no file holds what a plugin declares.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,7 +49,7 @@ fn npm_mechanism(locks: &Locks, name: &str, location: &str, to: &str) -> Outcome
     let dependents = locks.dependents(location)?;
     let mechanism = if dependents.is_declared_by_workspace {
         Mechanism::NpmDirect
-    } else if dependents.all_admit(to) {
+    } else if dependents.all_admit(to) && !locks.is_held_below(location, to)? {
         Mechanism::NpmLock
     } else {
         Mechanism::NpmOverride
@@ -112,7 +112,7 @@ fn moves_of<C: Fn(&str, &str) -> Outcome<Option<String>> + Drop + Unconditional>
             (_, Some(gradle)) => (gradle.mechanism(name, location)?, None),
             (_, None) => return fail(format!("a Maven move for {} at {} without a Gradle inventory and its source index", name, location)),
         };
-        if mechanism == Mechanism::NpmOverride && is_unblocked(own, unit, location) {
+        if mechanism == Mechanism::NpmOverride && is_unblocked(own, unit, location) && !inputs.locks.is_held_below(location, &to.version)? {
             mechanism = Mechanism::NpmLock;
         }
         by_mechanism.entry((mechanism, declared_as)).or_default().push(location.clone());

@@ -3,8 +3,11 @@
 
 use data::failure::{fail, Outcome};
 use data::json::Json;
+use gate::tree::Tree;
 use platform::paths;
+use tool_runtime::edit_checks::lockfiles_of;
 use tool_runtime::npm_graph::{range_of, NpmGraph};
+use tool_runtime::npm_overrides::RepositoryOverrides;
 use versions::npm;
 
 const MODULES: &str = "node_modules/";
@@ -14,6 +17,8 @@ pub struct Lock {
     pub path: String,
     pub document: Json,
     pub graph: NpmGraph,
+    /// Those of the `package.json` beside it.
+    pub overrides: RepositoryOverrides,
 }
 
 #[derive(Clone, Drop)]
@@ -58,14 +63,30 @@ pub fn admits(spec: &str, version: &str) -> bool {
     range_of(spec).is_some_and(|range| npm::satisfies(version, &range))
 }
 
+impl Lock {
+    pub fn new(path: String, document: Json, manifest: &Json) -> Outcome<Lock> {
+        let graph = NpmGraph::new(&document).map_err(|failure| failure.within(&path))?;
+        Ok(Lock { path, document, graph, overrides: RepositoryOverrides::read(manifest) })
+    }
+}
+
 impl Locks {
-    pub fn new(documents: &[(String, Json)]) -> Outcome<Locks> {
+    /// The lockfiles that the tree's settings list, with the overrides that go with each.
+    pub fn read(tree: &dyn Tree) -> Outcome<Locks> {
         let mut locks = Vec::new();
-        for (path, document) in documents {
-            let graph = NpmGraph::new(document).map_err(|failure| failure.within(path))?;
-            locks.push(Lock { path: path.clone(), document: document.clone(), graph });
+        for (path, document) in lockfiles_of(tree)?.into_entries() {
+            let manifest = paths::join(&[&paths::parent(&path), "package.json"]);
+            let manifest = match tree.read(&manifest)? {
+                Some(text) => Json::parse(&text).map_err(|failure| failure.within(&manifest))?,
+                None => Json::Null,
+            };
+            locks.push(Lock::new(path, document, &manifest)?);
         }
         Ok(Locks(locks))
+    }
+
+    pub fn new(locks: Vec<Lock>) -> Locks {
+        Locks(locks)
     }
 
     pub fn all(&self) -> &[Lock] {
@@ -92,6 +113,24 @@ impl Locks {
             Some((_, place)) => Ok(place),
             None => fail(format!("no checked lockfile holds {}", location)),
         }
+    }
+
+    /// The location's lockfile, and its key there. Unlike `at`'s, the key outlives `location`.
+    pub fn lock_of(&self, location: &str) -> Outcome<(&Lock, String)> {
+        let place = self.at(location)?;
+        let path = place.lock.path.clone();
+        let key = place.key.to_string();
+        match self.0.iter().find(|lock| lock.path == path) {
+            Some(lock) => Ok((lock, key)),
+            None => fail(format!("no checked lockfile holds {}", location)),
+        }
+    }
+
+    /// Whether the root's plain override of that copy excludes `version`. npm applies it over any dependent's range, so only
+    /// raising it lands the version. Scoped and keyed overrides aren't judged.
+    pub fn is_held_below(&self, location: &str, version: &str) -> Outcome<bool> {
+        let place = self.at(location)?;
+        Ok(place.lock.overrides.range_for(folder_name(place.key)).is_some_and(|range| !admits(range, version)))
     }
 
     /// Everyone whose nearest copy is the one at `location`.
@@ -124,7 +163,7 @@ pub fn folder_name(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{done, locks};
+    use crate::fake::{done, locks, Files};
 
     #[test]
     fn reads_the_deepest_lockfile() {
@@ -141,7 +180,18 @@ mod tests {
         assert!(done(locks.dependents("t/node_modules/lib")).installed.is_empty());
         assert!(!done(locks.dependents("t/node_modules/lib")).all_admit("1.0.0"));
         assert!(done(locks.dependents("t/node_modules/tool")).is_declared_by_workspace);
-        assert!(done(Locks::new(&[])).at("node_modules/lib").is_err());
+        assert!(Locks::new(Vec::new()).at("node_modules/lib").is_err());
+    }
+
+    #[test]
+    fn reads_what_the_root_overrides() {
+        let lock = r#"{"lockfileVersion":3,"packages":{"node_modules/lib":{"version":"1.0.0"},"node_modules/other":{"version":"1.0.0"}}}"#;
+        let tree = Files::of(&[("package-lock.json", lock), ("package.json", r#"{"overrides":{"lib":"~1.0.0","other":{".":"1.0.0"}}}"#)]);
+        let locks = done(Locks::read(&tree));
+        assert!(done(locks.is_held_below("node_modules/lib", "1.1.0")) && !done(locks.is_held_below("node_modules/lib", "1.0.5")));
+        assert!(!done(locks.is_held_below("node_modules/other", "1.1.0")));
+        let broken = Files::of(&[("package-lock.json", lock), ("package.json", "{")]);
+        assert!(Locks::read(&broken).err().unwrap().message().starts_with("package.json: "));
     }
 
     #[test]

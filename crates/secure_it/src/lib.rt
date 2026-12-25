@@ -1,12 +1,20 @@
 #![targets("x86_64-linux")]
 //! secure-it, which fixes a repository's vulnerable dependencies in pull requests, and tracks in issues what has to wait.
 
+pub mod advisory_notice;
 pub mod floor_removal;
+pub mod gradle_parents;
 pub mod issue_model;
 pub mod locks;
 pub mod mechanisms;
+pub mod npm_floor_history;
+pub mod npm_parents;
 pub mod npm_required_plan;
+pub mod npm_window;
 pub mod plan;
+pub mod plan_block;
+pub mod plan_record;
+pub mod planning_cause;
 pub mod retry;
 pub mod selection;
 pub mod sources;

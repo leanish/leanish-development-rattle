@@ -52,7 +52,7 @@ impl Tool {
     }
 
     /// The lines of a body that the tool acts on, besides its plan.
-    fn machine_lines(self, body: &str) -> Vec<String> {
+    pub fn machine_lines(self, body: &str) -> Vec<String> {
         match self {
             Tool::SecureIt => TRACKS.all(body).iter().map(|line| line.whole().to_string()).collect(),
             Tool::BumpIt => Vec::new(),
@@ -93,6 +93,11 @@ impl Tool {
     pub fn is_labelled(self, pull_request: &PullRequest) -> bool {
         pull_request.labels.iter().any(|label| is_same_name(label, &self.label()))
     }
+}
+
+/// Whether a tool published it: it has a state, valid or not.
+pub fn has_state(body: &str) -> bool {
+    STATE.test(body)
 }
 
 fn is_same_name(left: &str, right: &str) -> bool {

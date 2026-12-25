@@ -112,16 +112,16 @@ impl Scanner for Planning<'_> {
 /// The check of the npm publisher that `compare` makes, before the change exists: in each lockfile that ships the
 /// replaced version from the registry, against the copies there that go. No lockfile lends another its copies.
 #[derive(Drop)]
-struct IdentityCheck<'a> {
-    registry: &'a NpmRegistry<'a>,
-    lockfiles: &'a [NpmLockfile],
-    exceptions: &'a Exceptions,
-    today: &'a str,
+pub struct IdentityCheck<'a> {
+    pub registry: &'a NpmRegistry<'a>,
+    pub lockfiles: &'a [NpmLockfile],
+    pub exceptions: &'a Exceptions,
+    pub today: &'a str,
 }
 
 impl IdentityCheck<'_> {
     #[unconfined]
-    fn problems(&self, from: &PackageVersion, to: &str, replaced: Option<&[String]>) -> Outcome<Vec<String>> {
+    pub fn problems(&self, from: &PackageVersion, to: &str, replaced: Option<&[String]>) -> Outcome<Vec<String>> {
         if from.ecosystem() != Ecosystem::Npm {
             return Ok(Vec::new());
         }
