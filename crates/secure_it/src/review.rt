@@ -374,3 +374,175 @@ impl<W: Work + Drop> Steps for Review<'_, '_, W> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::texts;
+    use crate::issue_model::AttemptOutcome;
+    use crate::floor_removal::ComputedRemoval;
+    use crate::site::{aged, removal, same, starts, Site};
+
+    /// Its pull requests are open, and the base has moved since when `is_behind`.
+    fn site(work: Vec<FixWork>, is_behind: bool) -> Site {
+        let site = Site::new(work);
+        site.units();
+        settle(&site, is_behind);
+        site
+    }
+
+    /// Publishes every one again, as it would have been on that base.
+    fn settle(site: &Site, is_behind: bool) {
+        if is_behind {
+            site.hub.age_pull_requests();
+        }
+        site.asked();
+        site.hub.done();
+    }
+
+    #[test]
+    fn marks_a_green_one_ready_unless_the_gate_changed_its_mind() {
+        let mut site = site(vec![aged("lib")], false);
+        site.stale = texts(&["lib@1.0.1: GHSA-b"]);
+        same(site.reviewed(), &["100 held an exception expired and the gate now rejects the PR: lib@1.0.1: GHSA-b"]);
+        site.stale = Vec::new();
+        same(site.reviewed(), &["100 marked-ready"]);
+        assert!(!site.hub.pull_request_at(100).is_draft);
+    }
+
+    #[test]
+    fn has_the_agent_adapt_a_red_one() {
+        let mut site = site(vec![aged("lib")], false);
+        site.hub.fail_ci();
+        same(site.reviewed(), &["100 adapted attempt 1 of 2"]);
+        same(site.asked(), &["adapt lib (check)"]);
+        assert!(site.hub.pull_request_at(100).body.contains("Tracks #1"));
+        *site.refusals.lock() = texts(&["no way"]);
+        same(site.reviewed(), &["100 adaptation-unchanged attempt 2 of 2"]);
+        same(site.reviewed(), &["100 closed CI failed after 2 adaptation(s)"]);
+        site.agent_failure = Some("no quota".to_string());
+        same(site.units(), &["security deferred the coding agent already failed in this run (no quota)"]);
+    }
+
+    #[test]
+    fn an_adaptation_that_fails_is_retried_only_without_what_fails() {
+        let site = site(vec![aged("lib"), aged("old")], false);
+        site.hub.fail_ci();
+        *site.problems.lock() = vec![texts(&["old@1.0.1 fails"])];
+        same(site.reviewed(), &["100 adapted attempt 1 of 2"]);
+        same(site.asked(), &["adapt lib+old (check)", "start over", "apply lib"]);
+        *site.problems.lock() = vec![texts(&["all of it fails"])];
+        same(site.reviewed(), &["100 error the adaptation doesn't verify: all of it fails"]);
+    }
+
+    #[test]
+    fn writes_the_same_plan_on_the_new_base() {
+        let site = site(vec![aged("lib")], true);
+        starts(&site.reviewed()[0], "100 rebased base moved from bbbbbbbbbbbb");
+        same(site.asked(), &["plan security", "write again"]);
+        settle(&site, true);
+        site.hub.conflict(&["package-lock.json", "src/a.ts"]);
+        starts(&site.reviewed()[0], "100 rebased");
+        same(site.asked(), &["plan security", "restore package-lock.json", "resolve lib (src/a.ts)"]);
+        assert!(site.hub.pull_request_at(100).body.starts_with("why"));
+    }
+
+    #[test]
+    fn leaves_another_decision_to_the_next_run() {
+        let mut site = site(vec![aged("lib")], true);
+        site.found.fixes.push(aged("old").fix.clone());
+        starts(&site.reviewed()[0], "100 deferred base moved");
+        same(site.asked(), &["plan security"]);
+    }
+
+    #[test]
+    fn closes_what_the_base_has_already() {
+        let mut site = site(vec![aged("lib"), aged("old").major()], true);
+        site.found.fixes.remove(1);
+        let reviewed = site.reviewed();
+        assert!(reviewed[0].starts_with("100 rebased") && reviewed[1].starts_with("101 retired"));
+        assert!(!site.hub.pull_request_at(101).is_open);
+    }
+
+    #[test]
+    fn keeps_it_when_the_base_cant_be_decided() {
+        let mut site = site(vec![aged("lib")], true);
+        site.found.incomplete = texts(&["a lock"]);
+        same(site.reviewed(), &["100 error the new base's inventory is incomplete: a lock"]);
+        site.found.incomplete = Vec::new();
+        site.unplannable = vec!["lib"];
+        same(site.reviewed(), &["100 error lib can't be planned"]);
+        site.found.fixes.push(aged("old").malicious().fix.clone());
+        same(site.reviewed(), &["100 error malware on the new base must be fixed together before this security unit can verify"]);
+        assert!(site.hub.pull_request_at(100).is_open);
+    }
+
+    /// `new@1.0.1`, taken early in 100.
+    fn early(is_behind: bool) -> Site {
+        let mut site = Site::new(vec![aged("new").young()]);
+        site.held = vec!["new"];
+        site.units();
+        site.hub.take_early(1);
+        site.units();
+        settle(&site, is_behind);
+        site
+    }
+
+    #[test]
+    fn holds_what_was_taken_early() {
+        let site = early(false);
+        same(site.reviewed(), &["100 held until 2026-02-06T00:00:00.000Z"]);
+        site.hub.unlabel(1, "take-early");
+        same(site.reviewed(), &["100 left-alone its `take-early` label was removed"]);
+    }
+
+    #[test]
+    fn an_early_one_goes_on_whole_or_not_at_all() {
+        let site = early(false);
+        site.hub.fail_ci();
+        *site.problems.lock() = vec![texts(&["new@1.0.1 fails"])];
+        starts(&site.reviewed()[0], "100 error the adaptation doesn't verify");
+        same(site.asked(), &["adapt new (check)"]);
+        same(site.reviewed(), &["100 adapted attempt 2 of 2"]);
+        same(site.reviewed(), &["100 closed CI failed after 2 adaptation(s)"]);
+        assert_eq!(site.hub.record_at(1).attempts[0].outcome, Some(AttemptOutcome::PrClosed));
+    }
+
+    #[test]
+    fn follows_its_own_early_decision_only() {
+        let site = early(true);
+        starts(&site.reviewed()[0], "100 rebased");
+        let mut gone = early(true);
+        gone.found.fixes = Vec::new();
+        starts(&gone.reviewed()[0], "100 retired");
+        assert_eq!(gone.hub.record_at(1).attempts[0].outcome, Some(AttemptOutcome::PrClosed));
+    }
+
+    #[test]
+    fn proves_a_floor_removal_again() {
+        let mut site = Site::new(Vec::new());
+        site.removal = Some(removal(&["a", "b"]));
+        site.units();
+        settle(&site, false);
+        site.hub.fail_ci();
+        same(site.reviewed(), &["100 adaptation-unchanged attempt 1 of 2"]);
+        assert!(site.asked().is_empty());
+        settle(&site, true);
+        site.removal = Some(removal(&["a"]));
+        starts(&site.reviewed()[0], "100 rebased");
+        same(site.asked(), &["removal", "start over", "remove floors"]);
+        settle(&site, true);
+        site.removal = Some(ComputedRemoval { plan: None, notes: texts(&["npm is down"]), ..removal(&[]) });
+        same(site.reviewed(), &["100 error floor-removal recomputation is blocked; keeping the PR: npm is down"]);
+        site.removal = Some(ComputedRemoval::default());
+        starts(&site.reviewed()[0], "100 retired");
+    }
+
+    #[test]
+    fn says_when_a_new_young_version_turns_up() {
+        let mut site = site(vec![aged("lib")], true);
+        site.held = vec!["new"];
+        starts(&site.reviewed()[0], "100 deferred");
+        assert!(site.hub.comments_on(1).last().unwrap().contains("secure-it didn't update #100: on the new base, verification found young versions no grant covers: `new@1.0.1`"));
+    }
+}

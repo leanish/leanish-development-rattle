@@ -51,3 +51,5 @@ pub mod waits;
 mod fake;
 #[cfg(test)]
 mod hub;
+#[cfg(test)]
+mod site;

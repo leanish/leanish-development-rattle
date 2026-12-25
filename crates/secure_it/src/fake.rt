@@ -31,7 +31,7 @@ use platform::files::{self, TemporaryFolder};
 use platform::http::{Request, Response, Unanswered};
 use platform::machine::Machine;
 use platform::paths;
-use platform::process::{Command, Environment, Finished};
+use platform::process::{self, Command, Environment, Finished};
 use tool_runtime::local_files::write_local;
 use versions::scheme::Ecosystem;
 
@@ -583,4 +583,24 @@ pub fn advisory(id: &str) -> Advisory {
         None => (Source::Osv, id),
     };
     Advisory { id: id.to_string(), ids: vec![id.to_string()], source, is_review_unchecked: false, is_malicious: id.starts_with("MAL-"), summary: None, severity: None }
+}
+
+/// This machine, whose programs do run.
+#[derive(Drop)]
+pub struct Here(pub Environment);
+
+impl Machine for Here {
+    fn environment(&self) -> &Environment {
+        &self.0
+    }
+    fn run(&self, command: &Command) -> Outcome<Finished> {
+        process::run(command)
+    }
+    fn request(&self, _request: &Request) -> Result<Response, Unanswered> {
+        panic!()
+    }
+    fn now(&self) -> Moment {
+        panic!()
+    }
+    fn pause(&self, _duration: Duration) {}
 }

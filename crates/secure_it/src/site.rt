@@ -1,0 +1,244 @@
+//! For tests: whole runs and reviews, on what a scan is told to find. It notes what's asked of the plans and of the working
+//! copy.
+
+use std::marker::Unconditional;
+use std::sync::Mutex;
+
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::moment::Moment;
+use data::ordered::Ordered;
+use gate::cooldown::Cooldown;
+use gate::floors::FLOORS_PATH;
+use gate::npm_peers::Resolution;
+use gate::package::Package;
+use gate::release_age::HeldVersion;
+use tool_runtime::git_copies::FileState;
+use tool_runtime::publication_text::Content;
+
+use crate::fake::{done, fix, floor, hold, npm_move, plan_with, texts, World};
+use crate::floor_removal::{ComputedRemoval, FloorRemoval, WrittenFile};
+use crate::flow::Flow;
+use crate::hands::{Answer, Details, Edit, Hands, Mode};
+use crate::hub::{finding, Hub};
+use crate::issue_model::ObservedFinding;
+use crate::on_base::{Found, OnBase, Work};
+use crate::plan::{ChangePlan, FixWork, HoldEvidence, PlanKind, PlannedHold, PlannedMove};
+use crate::plan_block::with_plan;
+use crate::selection::{coupled_work, SecurityUnit, Selection};
+use crate::verify::Verification;
+use crate::waits::Waits;
+
+#[derive(Drop)]
+pub struct Site {
+    pub hub: Hub,
+    pub found: Found,
+    pub removal: Option<ComputedRemoval>,
+    /// What each verification finds, one after another.
+    pub problems: Mutex<Vec<Vec<String>>>,
+    /// The packages whose version the gate's comparison holds.
+    pub held: Vec<&'static str>,
+    /// What the agent answers, one after another, when it refuses.
+    pub refusals: Mutex<Vec<String>>,
+    /// The packages whose plan can't be made.
+    pub unplannable: Vec<&'static str>,
+    pub note: &'static str,
+    pub agent_failure: Option<String>,
+    pub stale: Vec<String>,
+    asked: Mutex<Vec<String>>,
+}
+
+/// The test runner doesn't show what differs, so these do.
+pub fn same(actual: Vec<String>, expected: &[&str]) {
+    if actual != texts(expected) {
+        eprintln!("got {}", actual.join(" | "));
+        panic!("it differs")
+    }
+}
+
+pub fn starts(actual: &str, expected: &str) {
+    if !actual.starts_with(expected) {
+        eprintln!("got {}", actual);
+        panic!("it differs")
+    }
+}
+
+/// `name` from 1.0.0 to 1.0.1.
+pub fn aged(name: &str) -> FixWork {
+    fix(name, "1.0.0", "1.0.1")
+}
+
+/// Of npm floors for those.
+pub fn removal(names: &[&str]) -> ComputedRemoval {
+    let floors = names.iter().map(|name| floor("npm", name, &format!(r#"[["{}"]]"#, name))).collect();
+    let removed = FloorRemoval { floors, files: vec![WrittenFile { path: FLOORS_PATH.to_string(), sha256: "0".repeat(64) }], notes: Vec::new() };
+    let packages = names.iter().map(|name| format!("npm|{}", name)).collect();
+    let plan = ChangePlan { kind: PlanKind::FloorRemoval, topic: "floor-removal".to_string(), packages, floor_removal: Some(removed), severity: None, ..plan_with(Vec::new()) };
+    ComputedRemoval { plan: Some(plan), ..Default::default() }
+}
+
+impl Site {
+    /// Its packages are `lib`, `old` and `new`. Only `new@1.0.1` is young.
+    pub fn new(work: Vec<FixWork>) -> Site {
+        let world = World::new().publishes("lib", "1.0.0 1.0.1 2.0.0").publishes("old", "1.0.0 1.0.1 2.0.0").publishes("new", "1.0.0 1.0.1~");
+        let fixes = work.iter().map(|own| own.fix.clone()).collect();
+        Site {
+            hub: Hub::of(world),
+            found: Found { fixes, ..Found::default() },
+            removal: None,
+            problems: Mutex::new(Vec::new()),
+            held: Vec::new(),
+            refusals: Mutex::new(Vec::new()),
+            unplannable: Vec::new(),
+            note: "",
+            agent_failure: None,
+            stale: Vec::new(),
+            asked: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn waits_of(&self) -> Waits<'_> {
+        Waits { catalog: &self.hub.world, config: &self.hub.world.config, now: self.now() }
+    }
+
+    fn now(&self) -> Moment {
+        Moment::read("2026-01-31T00:00:00Z").unwrap()
+    }
+
+    pub fn flow(&self) -> Flow<'_, &Site> {
+        Flow { work: self, desk: self.hub.desk(), now: self.now() }
+    }
+
+    pub fn run(&self) -> Object {
+        done(self.flow().run())
+    }
+
+    /// Each unit as `topic outcome pull-request detail`.
+    pub fn units(&self) -> Vec<String> {
+        summaries(&self.run(), "units", "topic", "pullRequest")
+    }
+
+    /// Each pull request as `number outcome detail`.
+    pub fn reviewed(&self) -> Vec<String> {
+        summaries(&done(self.flow().review(self.waits_of())), "reviewed", "number", "")
+    }
+
+    pub fn asked(&self) -> Vec<String> {
+        std::mem::take(&mut *self.asked.lock())
+    }
+
+    fn ask(&self, what: String) {
+        self.asked.lock().push(what);
+    }
+
+    pub fn unit_plan(&self, unit: &SecurityUnit) -> ChangePlan {
+        let movement = |own: &FixWork| {
+            let to = own.fix.movement().unwrap();
+            PlannedMove { from: own.fix.from.clone(), to: to.version.clone(), is_major: to.leaves_line, ..npm_move(own.name()) }
+        };
+        let notes = if self.note.is_empty() { Vec::new() } else { texts(&[self.note]) };
+        ChangePlan { kind: unit.kind, topic: unit.topic.clone(), coupled: unit.coupled.clone(), notes, ..plan_with(unit.work.iter().map(movement).collect()) }
+    }
+}
+
+fn summaries(result: &Object, list: &str, first: &str, link: &str) -> Vec<String> {
+    let entries = result.get(list).unwrap().as_list().unwrap();
+    entries.iter().map(|entry| {
+        let text = |name: &str| match entry.get(name) {
+            Some(Json::Text(text)) => format!(" {}", text.trim_start_matches("https://github.com/acme/widget/pull/")),
+            Some(other) => format!(" {}", other.compact()),
+            None => String::new(),
+        };
+        [first, "outcome", link, "detail", "problems"].iter().map(|name| text(name)).collect::<String>().trim().to_string()
+    }).collect()
+}
+
+impl Work for &Site {
+    fn with_hands<R: Drop, F: FnOnce(&dyn Hands) -> Outcome<R> + Drop + Unconditional>(&self, _base: &str, act: F) -> Outcome<R> {
+        act(*self)
+    }
+    fn on_base<R: Drop, F: FnOnce(&dyn OnBase) -> Outcome<R> + Drop + Unconditional>(&self, _base: &str, act: F) -> Outcome<R> {
+        act(*self)
+    }
+    fn agent_failure(&self) -> Option<String> {
+        self.agent_failure.clone()
+    }
+    fn stale_failures(&self, _base: &str, _head: &str) -> Outcome<Vec<String>> {
+        Ok(self.stale.clone())
+    }
+}
+
+impl OnBase for Site {
+    fn hands(&self) -> &dyn Hands {
+        self
+    }
+    fn found(&self) -> &Found {
+        &self.found
+    }
+    fn observations(&self) -> Outcome<Vec<ObservedFinding>> {
+        Ok(self.found.fixes.iter().map(|fix| finding(fix.from.name(), "GHSA-a")).collect())
+    }
+    fn waits(&self) -> Waits<'_> {
+        self.waits_of()
+    }
+    fn work(&self) -> Outcome<Vec<FixWork>> {
+        Ok(self.found.fixes.iter().map(|fix| FixWork::new(fix.clone())).collect())
+    }
+    fn select(&self, work: &[FixWork]) -> Outcome<Selection> {
+        coupled_work(work, |_| -> Outcome<Resolution> { Ok(Resolution::default()) })
+    }
+    fn plan(&self, unit: &SecurityUnit) -> Outcome<ChangePlan> {
+        self.ask(format!("plan {}", unit.topic));
+        match unit.work.iter().find(|own| self.unplannable.contains(&own.name())) {
+            Some(own) => fail(format!("{} can't be planned", own.name())),
+            None => Ok(self.unit_plan(unit)),
+        }
+    }
+    fn has_security_floors(&self) -> Outcome<bool> {
+        Ok(self.removal.is_some())
+    }
+    fn removal(&self) -> Outcome<ComputedRemoval> {
+        self.ask("removal".to_string());
+        Ok(self.removal.clone().unwrap())
+    }
+}
+
+impl Hands for Site {
+    fn apply(&self, plan: &ChangePlan, mode: Mode, details: &Details) -> Outcome<Edit> {
+        let told = [&details.failing_checks, &details.conflicted, &details.rejected].into_iter().flatten().map(|texts| format!(" ({})", texts.join(","))).collect::<String>();
+        self.ask(format!("{} {}{}", mode.name(), plan.moves.iter().map(|own| own.name()).collect::<Vec<&str>>().join("+"), told));
+        let mut refusals = self.refusals.lock();
+        let refusal = if refusals.is_empty() { String::new() } else { refusals.remove(0) };
+        let answer = if refusal.is_empty() { Answer::Applied(Content { title: "t".to_string(), body: "why".to_string(), commit_message: "c".to_string() }) } else { Answer::Refused(refusal) };
+        Ok(Edit { npm_files: Ordered::new(), answer })
+    }
+    fn write_again(&self, _plan: &ChangePlan) -> Outcome<Ordered<String>> {
+        self.ask("write again".to_string());
+        Ok(Ordered::new())
+    }
+    fn restore(&self, path: &str) -> Outcome<Option<FileState>> {
+        self.ask(format!("restore {}", path));
+        Ok(Some(FileState { path: path.to_string(), sha256: None, is_executable: false, index: String::new() }))
+    }
+    fn remove_floors(&self, removal: &ComputedRemoval) -> Outcome<Content> {
+        self.ask("remove floors".to_string());
+        let body = done(with_plan("why", removal.plan.as_ref().unwrap(), &self.hub.world).map_err(|failure| failure.into()));
+        Ok(Content { title: "t".to_string(), body, commit_message: "c".to_string() })
+    }
+    fn verify(&self, _plan: &ChangePlan, _npm_files: Option<&Ordered<String>>) -> Outcome<Verification> {
+        let mut problems = self.problems.lock();
+        let problems = if problems.is_empty() { Vec::new() } else { problems.remove(0) };
+        let held = self.held.iter().map(|name| hold(name, HoldEvidence::Absent).held.clone()).collect();
+        Ok(Verification { problems, cooldown: Some(Cooldown { release_age_days: 7, held }) })
+    }
+    fn described(&self, held: &[HeldVersion]) -> Vec<PlannedHold> {
+        held.iter().map(|held| PlannedHold { held: held.clone(), signals: Vec::new(), evidence: HoldEvidence::Absent }).collect()
+    }
+    fn trusts(&self, _package: &Package) -> bool {
+        false
+    }
+    fn start_over(&self) -> Outcome<()> {
+        self.ask("start over".to_string());
+        Ok(())
+    }
+}

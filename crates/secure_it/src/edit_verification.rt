@@ -192,3 +192,115 @@ impl Verifier<'_> {
         self.log.write(Level::Warn, &format!("secure-it: {}", what), vec![(field, list_of(texts))]);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, npm_move, plan_with, texts};
+    use crate::plan::PlanKind;
+    use crate::site::{same, Site};
+
+    #[derive(Drop)]
+    struct Allows {
+        young: Vec<PackageVersion>,
+        granted: Vec<YoungVersion>,
+        asks_again: bool,
+        against_again: Option<String>,
+        against_less: Option<String>,
+    }
+
+    fn all() -> Allows {
+        Allows { young: Vec::new(), granted: Vec::new(), asks_again: true, against_again: None, against_less: None }
+    }
+
+    impl Allowance for Allows {
+        fn young(&self) -> &[PackageVersion] {
+            &self.young
+        }
+        fn granted(&self) -> &[YoungVersion] {
+            &self.granted
+        }
+        fn asks_again(&self) -> bool {
+            self.asks_again
+        }
+        fn against_again(&self) -> Outcome<Option<String>> {
+            Ok(self.against_again.clone())
+        }
+        fn against_less(&self) -> Outcome<Option<String>> {
+            Ok(self.against_less.clone())
+        }
+    }
+
+    fn batch() -> ChangePlan {
+        plan_with(vec![npm_move("lib"), npm_move("old")])
+    }
+
+    /// `problems` are what each verification finds.
+    fn verified(site: &Site, plan: &ChangePlan, allows: &Allows, problems: &[&str]) -> Verified {
+        *site.problems.lock() = problems.iter().map(|problem| if problem.is_empty() { Vec::new() } else { texts(&[problem]) }).collect();
+        let content = Content { title: "first".to_string(), body: "why".to_string(), commit_message: "c".to_string() };
+        done(Verifier { hands: site, allowance: allows, log: &site.hub }.verify(&Attempted { plan, content: &content, npm_files: &Ordered::new() }))
+    }
+
+    #[test]
+    fn what_passes_is_done() {
+        let site = Site::new(Vec::new());
+        let result = verified(&site, &batch(), &all(), &[""]);
+        assert_eq!((result.content.title.as_str(), result.problems.len(), result.stop.clone()), ("first", 0, None));
+        assert!(site.asked().is_empty());
+    }
+
+    #[test]
+    fn the_second_attempt_is_what_counts() {
+        let site = Site::new(Vec::new());
+        let result = verified(&site, &batch(), &all(), &["it fails", ""]);
+        assert_eq!((result.content.title.as_str(), result.problems.len(), result.rejected.clone()), ("t", 0, Some(texts(&["it fails"]))));
+        same(site.asked(), &["start over", "apply lib+old (it fails)"]);
+    }
+
+    #[test]
+    fn a_problem_that_names_nothing_reduces_nothing() {
+        let site = Site::new(Vec::new());
+        same(verified(&site, &batch(), &all(), &["one", "two"]).problems.clone(), &["two"]);
+        same(site.asked(), &["start over", "apply lib+old (one)"]);
+        let malware = ChangePlan { kind: PlanKind::Malware, ..batch() };
+        same(verified(&site, &malware, &all(), &["old@1.0.1 a", "old@1.0.1 b"]).problems.clone(), &["old@1.0.1 b"]);
+    }
+
+    #[test]
+    fn keeps_what_the_second_attempt_said_only_when_nothing_passed() {
+        let site = Site::new(Vec::new());
+        *site.refusals.lock() = texts(&["no way"]);
+        same(verified(&site, &batch(), &all(), &["it fails"]).problems.clone(), &["it fails", "asked again with that refusal, the agent couldn't apply: no way"]);
+        *site.refusals.lock() = texts(&["no way"]);
+        let result = verified(&site, &batch(), &all(), &["old@1.0.1 fails", ""]);
+        assert!(result.problems.is_empty());
+        same(result.plan.packages.clone(), &["npm|lib"]);
+        same(result.left_out[0].problems.clone(), &["old@1.0.1 fails"]);
+        *site.refusals.lock() = texts(&["", "no way"]);
+        same(verified(&site, &batch(), &all(), &["old@1.0.1 a", "old@1.0.1 b"]).problems.clone(), &["retry could not apply: the agent couldn't apply: no way"]);
+    }
+
+    #[test]
+    fn a_retry_waits_for_its_issue() {
+        let site = Site::new(Vec::new());
+        let again = verified(&site, &batch(), &Allows { against_again: Some("closed".to_string()), ..all() }, &["it fails"]);
+        assert_eq!(again.stop, Some(Stop::Deferred("closed".to_string())));
+        let less = verified(&site, &batch(), &Allows { asks_again: false, against_less: Some("whole".to_string()), ..all() }, &["old@1.0.1 fails"]);
+        assert_eq!((less.stop.clone(), less.plan.packages.len()), (Some(Stop::Deferred("whole".to_string())), 2));
+        assert!(site.asked().is_empty());
+    }
+
+    #[test]
+    fn records_what_it_holds_and_stops_at_what_nobody_allowed() {
+        let mut site = Site::new(Vec::new());
+        site.held = vec!["new"];
+        let result = verified(&site, &batch(), &all(), &["it fails"]);
+        assert_eq!(result.stop, Some(Stop::Unplanned(texts(&["new@1.0.1"]))));
+        assert!(site.asked().is_empty());
+        let young = |name: &str| crate::hub::young(name, "1.0.1");
+        let allows = Allows { young: vec![crate::fake::npm("new").at("1.0.1")], granted: vec![young("new"), young("other")], ..all() };
+        let result = verified(&site, &batch(), &allows, &[""]);
+        assert_eq!((result.plan.cooldown.len(), result.plan.granted.clone()), (1, vec![young("other")]));
+    }
+}

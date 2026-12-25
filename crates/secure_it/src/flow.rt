@@ -315,3 +315,243 @@ fn undecided_causes(found: &Found, selection: &Selection) -> Ordered<String> {
     }
     joined
 }
+
+#[cfg(test)]
+mod tests {
+    use agent::issues::Permission;
+
+    use super::*;
+    use crate::fake::{npm_move, plan_with, texts};
+    use crate::plan::{ChangePlan, PlanKind};
+    use crate::site::{aged, removal, same, starts, Site};
+
+    fn branch_of(site: &Site, number: u64) -> String {
+        site.hub.pull_request_at(number).head_ref
+    }
+
+    fn attempt_outcome(site: &Site, issue: u64) -> Option<AttemptOutcome> {
+        site.hub.record_at(issue).attempts.last().unwrap().outcome
+    }
+
+    /// A young fix, whose issue is already there.
+    fn waiting() -> Site {
+        let site = Site::new(vec![aged("new").young()]);
+        site.units();
+        site.hub.done();
+        site.asked();
+        site
+    }
+
+    #[test]
+    fn publishes_what_has_waited_and_tracks_it() {
+        let site = Site::new(vec![aged("lib"), aged("old").major()]);
+        let units = site.units();
+        same(units, &["security published 100", "old-major published 101"]);
+        assert_eq!(branch_of(&site, 100), "secure-it/2026-01-31-security");
+        same(site.asked(), &["plan security", "plan old-major", "apply lib", "apply old"]);
+        assert_eq!(site.hub.open_issues().len(), 2);
+        let body = site.hub.pull_request_at(100).body.clone();
+        assert!(body.starts_with("why") && body.contains("Tracks #"));
+        // The next run finds them, and the agent has nothing to do.
+        same(site.units(), &["security already-open 100", "old-major already-open 101"]);
+        assert!(!site.asked().iter().any(|asked| asked.starts_with("apply")));
+    }
+
+    #[test]
+    fn a_changed_plan_goes_on_the_open_pull_request() {
+        let mut site = Site::new(vec![aged("lib")]);
+        site.units();
+        site.found.fixes.push(aged("old").fix.clone());
+        same(site.units(), &["security updated 100"]);
+        // One that a person pushed to is theirs.
+        site.hub.change_pull_request(100, |own| own.head_sha = "9".repeat(40));
+        same(site.units(), &["security published 101"]);
+        same(vec![branch_of(&site, 101)], &["secure-it/2026-01-31-security-2"]);
+    }
+
+    #[test]
+    fn rewrites_the_notes_without_the_agent() {
+        let mut site = Site::new(vec![aged("lib")]);
+        site.units();
+        site.asked();
+        site.hub.done();
+        site.note = "lib explains itself";
+        same(site.units(), &["security already-open 100"]);
+        assert!(site.hub.pull_request_at(100).body.contains("lib explains itself"));
+        same(site.hub.done(), &["write PR 100"]);
+        site.units();
+        assert!(site.hub.done().is_empty());
+    }
+
+    #[test]
+    fn a_young_fix_waits_on_its_issue() {
+        let site = Site::new(vec![aged("new").young(), aged("lib")]);
+        let units = site.units();
+        same(units, &["security published 100", "security-young-npm|new deferred waiting for the release-age wait (#2)"]);
+        assert!(!site.asked().contains(&"apply new".to_string()));
+    }
+
+    #[test]
+    fn takes_early_what_a_writer_asks_for_once() {
+        let mut site = waiting();
+        site.held = vec!["new"];
+        site.hub.take_early(1);
+        same(site.units(), &["security-young-npm|new published 100"]);
+        let body = site.hub.pull_request_at(100).body.clone();
+        assert!(body.contains("Tracks #1, taken early.") && body.contains("release-age"));
+        assert_eq!(site.hub.record_at(1).attempts[0].pull_request, Some(100));
+        site.asked();
+        same(site.units(), &["security-young-npm|new already-open 100"]);
+        // The person who marks it as ready answers for it.
+        site.hub.change_pull_request(100, |own| own.is_draft = false);
+        same(site.units(), &["security-young-npm|new deferred a person marked the early PR ready"]);
+        assert!(!site.asked().iter().any(|asked| asked.starts_with("apply")));
+    }
+
+    #[test]
+    fn a_label_without_write_access_starts_nothing() {
+        let site = waiting();
+        site.hub.permit("reader", Permission::Read);
+        site.hub.comment_by(1, "reader", "take-early: please");
+        site.hub.label(1, "reader", "take-early");
+        starts(&site.units()[0], "security-young-npm|new deferred");
+        same(site.asked(), &["plan security-young-npm|new"]);
+    }
+
+    #[test]
+    fn an_attempt_ends_with_what_happened() {
+        let refused = waiting();
+        refused.hub.take_early(1);
+        *refused.refusals.lock() = texts(&["no way"]);
+        same(refused.units(), &["security-young-npm|new cannot-apply no way"]);
+        assert_eq!(attempt_outcome(&refused, 1), Some(AttemptOutcome::AgentRefused));
+        // The same label doesn't pay for another.
+        starts(&refused.units()[0], "security-young-npm|new deferred");
+
+        let failing = waiting();
+        failing.hub.take_early(1);
+        *failing.problems.lock() = vec![texts(&["bad"]), texts(&["worse"])];
+        starts(&failing.units()[0], "security-young-npm|new verification-failed");
+        assert_eq!(attempt_outcome(&failing, 1), Some(AttemptOutcome::Failed));
+
+        let down = waiting();
+        down.hub.take_early(1);
+        down.hub.refuse("createPullRequest", 500);
+        starts(&down.units()[0], "security-young-npm|new failed");
+        assert_eq!(attempt_outcome(&down, 1), Some(AttemptOutcome::Failed));
+    }
+
+    #[test]
+    fn an_agent_that_failed_keeps_the_label() {
+        let mut site = waiting();
+        site.hub.take_early(1);
+        site.agent_failure = Some("no quota left".to_string());
+        same(site.units(), &["security-young-npm|new deferred the coding agent already failed in this run (no quota left)"]);
+        assert!(site.hub.record_at(1).attempts.is_empty() && site.hub.issue_at(1).labels.contains(&"take-early".to_string()));
+    }
+
+    #[test]
+    fn never_publishes_a_young_version_nobody_allowed() {
+        let mut site = Site::new(vec![aged("lib")]);
+        site.held = vec!["new"];
+        same(site.units(), &["security deferred verification found young versions its issue #1 doesn't allow: new@1.0.1"]);
+        assert!(site.hub.comments_on(1)[0].contains("young versions it didn't plan: `new@1.0.1`. Nothing was published; a run tries again"));
+        site.units();
+        assert_eq!(site.hub.comments_on(1).len(), 1);
+    }
+
+    #[test]
+    fn asks_again_and_then_leaves_out_what_fails() {
+        let site = Site::new(vec![aged("lib"), aged("old")]);
+        *site.problems.lock() = vec![texts(&["old@1.0.1 fails"]), texts(&["old@1.0.1 still fails"])];
+        same(site.units(), &["security published 100"]);
+        same(site.asked(), &["plan security", "apply lib+old", "start over", "apply lib+old (old@1.0.1 fails)", "start over", "apply lib"]);
+        // The next run tries it whole again.
+        same(site.units(), &["security updated 100"]);
+    }
+
+    #[test]
+    fn a_unit_that_fails_leaves_the_others() {
+        let mut site = Site::new(vec![aged("lib"), aged("old").major()]);
+        site.unplannable = vec!["lib"];
+        same(site.units(), &["security failed lib can't be planned", "old-major published 100"]);
+        assert_eq!(site.hub.open_issues().len(), 2);
+    }
+
+    #[test]
+    fn does_nothing_without_its_issues() {
+        let mut site = Site::new(vec![aged("lib")]);
+        site.removal = Some(crate::floor_removal::ComputedRemoval::default());
+        site.hub.refuse("listIssues", 403);
+        let result = site.run();
+        let errors = result.get("errors").unwrap().compact();
+        assert!(errors.contains("the issues couldn't be synced: "));
+        assert_eq!(result.get("units").unwrap().as_list().unwrap().iter().filter(|unit| unit.get("outcome").unwrap().as_text() == Some("deferred")).count(), 2);
+        same(site.asked(), &["plan security"]);
+    }
+
+    #[test]
+    fn stops_when_it_cant_see_everything() {
+        let mut site = Site::new(vec![aged("lib")]);
+        site.found.incomplete = texts(&["a lock"]);
+        assert_eq!(Json::Object(site.run()).compact(), r#"{"outcome":"incomplete","gaps":0,"incomplete":["a lock"]}"#);
+        assert!(site.hub.open_issues().is_empty());
+        let nothing = Site::new(Vec::new());
+        assert_eq!(nothing.run().get("outcome"), Some(&Json::text("nothing-to-fix")));
+    }
+
+    #[test]
+    fn what_cant_be_decided_keeps_the_pull_request() {
+        let mut site = Site::new(vec![aged("lib"), aged("old").major()]);
+        site.units();
+        site.found.fixes[0].outcome = FixOutcome::Undecided("registry down".to_string());
+        site.found.fixes.push(aged("new").fix.clone());
+        let result = site.run();
+        assert!(result.get("errors").unwrap().compact().contains("registry down"));
+        let units = result.get("units").unwrap().compact();
+        assert!(units.contains("publisher identity can't be decided") && units.contains("already-open"));
+        assert!(site.hub.pull_request_at(100).is_open);
+    }
+
+    #[test]
+    fn makes_an_early_fix_again_once_it_has_waited() {
+        let mut site = waiting();
+        site.hub.take_early(1);
+        site.units();
+        // A week later.
+        site.hub.world = crate::fake::World::new().publishes("new", "1.0.0 1.0.1");
+        site.found.fixes = vec![aged("new").fix.clone()];
+        site.hub.refuse("closePullRequest", 500);
+        same(site.units(), &["security deferred a PR taken early for its packages couldn't be retired this run"]);
+        assert!(site.hub.pull_request_at(100).is_open);
+        site.hub.allow_all();
+        same(site.units(), &["security published 101"]);
+        assert!(!site.hub.pull_request_at(100).is_open);
+        assert_eq!(attempt_outcome(&site, 1), Some(AttemptOutcome::PrClosed));
+    }
+
+    #[test]
+    fn removes_the_floors_that_nothing_needs() {
+        let mut site = Site::new(Vec::new());
+        site.removal = Some(removal(&["a"]));
+        same(site.units(), &["floor-removal published 100"]);
+        same(site.units(), &["floor-removal already-open 100"]);
+        site.removal = Some(removal(&["a", "b"]));
+        *site.problems.lock() = vec![texts(&["bad"])];
+        same(site.units(), &[r#"floor-removal verification-failed ["bad"]"#]);
+        same(site.units(), &["floor-removal updated 100"]);
+        // Malware goes first.
+        site.found.fixes = vec![aged("lib").malicious().fix.clone()];
+        assert!(!site.units().iter().any(|unit| unit.starts_with("floor-removal")));
+    }
+
+    #[test]
+    fn a_plan_that_moves_the_same_is_the_same() {
+        let site = Site::new(vec![aged("lib")]);
+        site.units();
+        // Its own branch and text, with a plan that isn't this one's kind.
+        let major = ChangePlan { kind: PlanKind::Major, ..plan_with(vec![npm_move("lib")]) };
+        site.hub.publish(7, "secure-it/2026-01-30-lib-major", &major, "Tracks #1.");
+        same(site.units(), &["security already-open 100"]);
+    }
+}

@@ -209,3 +209,170 @@ fn answer_of(answer: &Json) -> Outcome<Answer> {
     check_no_marker(&body)?;
     Ok(Answer::Applied(Content { title: text(publication.get("title")), body, commit_message: text(publication.get("commitMessage")) }))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use agent::isolation::IsolationPolicy;
+    use agent::skill::Skill;
+    use agent::workspace::WorkingCopy;
+    use data::moment::Moment;
+    use gate::package::PackageVersion;
+    use gate::tree::Commit;
+    use platform::files::{self, TemporaryFolder};
+    use platform::process::Environment;
+    use tool_runtime::command::{Asked, Handlers};
+    use tool_runtime::config::ToolConfig;
+    use tool_runtime::own_pr::Tool;
+
+    use super::*;
+    use crate::fake::{done, maven_move, npm_move, plan_with, texts, Here, World};
+    use crate::floor_removal::FloorRemoval;
+    use crate::hub::Hub;
+    use crate::plan::{Mechanism, PlanKind};
+    use crate::tool::SecureIt;
+
+    /// It answers what it's told, once the input is as the skill says.
+    #[derive(Drop)]
+    struct Agent {
+        answer: Mutex<String>,
+        inputs: Mutex<Vec<Json>>,
+    }
+
+    impl Asked for Agent {
+        fn ask(&self, input: &Json, _restored: &[FileState]) -> Outcome<Json> {
+            let skill = Skill::read("secure-it", SecureIt.skill())?;
+            let problems = skill.input_problems(input);
+            if !problems.is_empty() {
+                return fail(format!("the input has {} problems", problems.len()));
+            }
+            self.inputs.lock().push(input.clone());
+            Json::parse(&self.answer.lock())
+        }
+    }
+
+    const APPLIED: &str = r#"{"outcome":"applied","summary":"s","publication":{"title":"t","body":"why","commitMessage":"c"}}"#;
+    const MANIFEST: &str = r#"{"scripts":{"a":"b"},"dependencies":{"lib":"^1.0.0"}}"#;
+
+    /// Calls `act` with an editor of a repository with a manifest, and the agent.
+    fn editing<F: FnOnce(&Editor, &Agent)>(act: F) {
+        let folder = done(TemporaryFolder::new("editing-"));
+        done(files::make_folders(&folder.file("work")));
+        done(files::write(&folder.file("work/package.json"), MANIFEST.as_bytes()));
+        let machine = Here(Environment::from([("PATH".to_string(), "/usr/bin:/bin".to_string()), ("HOME".to_string(), folder.file("home"))]));
+        let copy = WorkingCopy { url: String::new(), path: folder.file("work"), branch: "main".to_string(), head: String::new(), metadata: folder.file("meta") };
+        let git = GitCopy { machine: &machine, copy: &copy };
+        for arguments in [vec!["init", "--quiet"], vec!["add", "-A"], vec!["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", "first"]] {
+            done(git.run(&arguments));
+        }
+        let hub = Hub::of(World::new());
+        let config = done(ToolConfig::read(Tool::SecureIt, "repos:\n  - repo: acme/widget\nagent: { codingAgent: codex, model: m, effort: high }\ncommitIdentity: { name: Tool, email: tool@example.com }\n", "agent.yaml", "/home/me"));
+        let policy = IsolationPolicy { read_denied: Vec::new(), environment: Environment::new(), build_cache: folder.file("cache"), login_home: folder.file("home") };
+        let agent = Agent { answer: Mutex::new(APPLIED.to_string()), inputs: Mutex::new(Vec::new()) };
+        let context = ToolRun {
+            machine: &machine,
+            config: &config,
+            records: hub.records("main"),
+            github: &hub,
+            issues: &hub,
+            workspace: &hub,
+            copy: copy.clone(),
+            log: &hub,
+            now: Moment::read("2026-01-31T00:00:00Z").unwrap(),
+            release_age_days: 7,
+            release_age_exclude: Vec::new(),
+            read_token: "",
+            policy: &policy,
+            agent: &agent,
+            writable: Vec::new(),
+            home: "/home/me".to_string(),
+        };
+        let repository = done(copy.repository(&machine));
+        let base = done(Commit::new(&repository, "HEAD"));
+        let (gate, registry) = (Config::default_one(), NpmRegistry::new(&machine));
+        act(&Editor { context: &context, base: &base, config: &gate, registry: &registry }, &agent);
+    }
+
+    fn text_at(editor: &Editor, path: &str) -> String {
+        done(files::read_text(&paths::join(&[editor.root(), path])))
+    }
+
+    fn written(path: &str, text: &str) -> Ordered<String> {
+        let mut files = Ordered::new();
+        files.set(path, text.to_string());
+        files
+    }
+
+    #[test]
+    fn tells_the_agent_what_the_plan_moves() {
+        editing(|editor, agent| {
+            let action = PlannedMove { from: PackageVersion::new(Ecosystem::Actions, "acme/x", "v1.0.0"), to: "v1.0.1".to_string(), mechanism: Mechanism::ActionPin, commit: Some("d".repeat(40)), ..npm_move("x") };
+            let details = Details { failing_checks: Some(texts(&["ci"])), ..Details::default() };
+            let edit = done(editor.apply(&plan_with(vec![maven_move("g:a"), action]), Mode::Adapt, &details));
+            assert_eq!(edit.answer, Answer::Applied(Content { title: "t".to_string(), body: "why".to_string(), commit_message: "c".to_string() }));
+            assert!(edit.npm_files.is_empty());
+            let input = agent.inputs.lock()[0].clone();
+            assert_eq!((input.get("mode"), input.get("today"), input.get("failingChecks").unwrap().compact().as_str()), (Some(&Json::text("adapt")), Some(&Json::text("2026-01-31")), r#"["ci"]"#));
+            let moves = input.get("moves").unwrap().as_list().unwrap();
+            assert_eq!((moves.len(), moves[0].get("mechanism"), moves[1].get("commitSha")), (2, Some(&Json::text("gradle-declared")), Some(&Json::text(&"d".repeat(40)))));
+        });
+    }
+
+    #[test]
+    fn an_answer_without_a_text_is_a_refusal() {
+        editing(|editor, agent| {
+            for answer in [r#"{"outcome":"cannot-apply","summary":"no way"}"#, r#"{"outcome":"applied","summary":"no way","publication":null}"#] {
+                *agent.answer.lock() = answer.to_string();
+                let edit = done(editor.apply(&plan_with(vec![maven_move("g:a")]), Mode::Apply, &Details::default()));
+                assert_eq!(edit.answer, Answer::Refused("no way".to_string()));
+            }
+            *agent.answer.lock() = APPLIED.replace("why", "<!-- leanish:plan x -->");
+            assert!(editor.apply(&plan_with(vec![maven_move("g:a")]), Mode::Apply, &Details::default()).is_err());
+        });
+    }
+
+    #[test]
+    fn only_a_major_keeps_the_rest_of_a_manifest() {
+        editing(|editor, _| {
+            let next = r#"{"dependencies":{"lib":"^2.0.0"}}"#;
+            let major = PlannedMove { is_major: true, ..npm_move("lib") };
+            done(editor.write(&plan_with(vec![major]), &written("package.json", next)));
+            assert_eq!(Json::parse(&text_at(editor, "package.json")).unwrap().compact(), r#"{"scripts":{"a":"b"},"dependencies":{"lib":"^2.0.0"}}"#);
+            done(editor.write(&plan_with(vec![npm_move("lib")]), &written("package.json", next)));
+            assert_eq!(text_at(editor, "package.json"), next);
+        });
+    }
+
+    #[test]
+    fn puts_a_file_back_as_the_base_has_it() {
+        editing(|editor, _| {
+            done(files::write(&paths::join(&[editor.root(), "package.json"]), b"conflict"));
+            assert!(done(editor.restore("package.json")).unwrap().sha256.is_some());
+            assert_eq!(text_at(editor, "package.json"), MANIFEST);
+            assert!(done(editor.restore("package-lock.json")).is_none());
+        });
+    }
+
+    #[test]
+    fn only_a_builds_floors_need_the_agent() {
+        editing(|editor, agent| {
+            let removal = |floor| {
+                let removed = FloorRemoval { floors: vec![floor], files: Vec::new(), notes: Vec::new() };
+                let plan = ChangePlan { kind: PlanKind::FloorRemoval, topic: "floor-removal".to_string(), floor_removal: Some(removed), ..plan_with(Vec::new()) };
+                ComputedRemoval { plan: Some(plan), files: vec![("package.json".to_string(), "{}".to_string())], notes: Vec::new() }
+            };
+            let npm = removal(crate::fake::floor("npm", "lib", r#"[["lib"]]"#));
+            assert_eq!(done(editor.remove_floors(&npm)).title, REMOVAL_TITLE);
+            assert_eq!(text_at(editor, "package.json"), "{}");
+            assert!(agent.inputs.lock().is_empty());
+            let maven = removal(crate::fake::floor("Maven", "g:a", r#"[":a"]"#));
+            done(editor.remove_floors(&maven));
+            let input = agent.inputs.lock()[0].clone();
+            assert_eq!(input.dig(&["toolWritten"]).unwrap().compact(), r#"["package.json"]"#);
+            assert_eq!(input.get("floorRemovals").unwrap().as_list().unwrap()[0].get("locations").unwrap().compact(), r#"[":a"]"#);
+            *agent.answer.lock() = r#"{"outcome":"cannot-apply","summary":"no way"}"#.to_string();
+            assert_eq!(editor.remove_floors(&maven).unwrap_err().message(), "the agent couldn't remove the planned Gradle declarations: no way");
+        });
+    }
+}

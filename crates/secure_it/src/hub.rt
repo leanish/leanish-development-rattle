@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
-use agent::github::{Answer, GitHubClient, GitHubFailure, HeadChecks, NewPullRequest, PullRequest, RequiredChecks};
+use agent::github::{Answer, CommitStatus, GitHubClient, GitHubFailure, HeadChecks, NewPullRequest, PullRequest, RequiredChecks};
 use agent::issues::{Closing, Comment, GitHubIssues, Issue, IssueChange, IssueEvent, Permission};
 use agent::log::{Level, Log};
 use agent::workspace::{Deletion, Prepared, Start, Verified, WorkingCopy, Workspace};
@@ -13,7 +13,7 @@ use tool_runtime::own_pr::{RecordContext, State, Tool};
 use tool_runtime::publication::Publication;
 use tool_runtime::record_signature::RecordTrust;
 
-use crate::fake::{done, npm, World};
+use crate::fake::{done, npm, texts, World};
 use crate::issue_desk::IssueDesk;
 use crate::issue_model::{Assessment, DecisionMove, FindingKey, IssueRecord, ObservedFinding, Subject, SubjectAssessment, SubjectStatus, YoungVersion};
 use crate::issue_text::has_label;
@@ -82,6 +82,10 @@ struct Kept {
     gone: BTreeSet<u64>,
     done: Vec<String>,
     asked_closings: Vec<u64>,
+    /// CI fails.
+    is_red: bool,
+    /// What a merge of the base leaves in conflict.
+    conflicted: Vec<String>,
 }
 
 /// `acme/widget`, where the tool is `bot` and `owner` can write. It's 2026-01-31, and people act that day at 09:00.
@@ -153,6 +157,14 @@ impl Hub {
 
     pub fn refuse(&self, operation: &'static str, status: u16) {
         self.kept.lock().refused.push((operation, status));
+    }
+
+    pub fn fail_ci(&self) {
+        self.kept.lock().is_red = true;
+    }
+
+    pub fn conflict(&self, paths: &[&str]) {
+        self.kept.lock().conflicted = texts(paths);
     }
 
     pub fn allow_all(&self) {
@@ -264,22 +276,7 @@ impl Hub {
         let body = done(with_plan("why", plan, &self.world).map_err(|failure| failure.into()));
         let body = format!("{}\n\n{}", body, line);
         let state = State { head: sha("a"), base: sha("b"), adaptations: 0 };
-        let own = PullRequest {
-            number,
-            node_id: number.to_string(),
-            url: format!("https://github.com/acme/widget/pull/{}", number),
-            title: "title".to_string(),
-            body: done(self.records("main").marked(&body, &state, branch, &body)),
-            is_open: true,
-            is_merged: false,
-            is_draft: true,
-            author: Some("bot".to_string()),
-            labels: vec!["leanish:secure-it".to_string()],
-            base_ref: "main".to_string(),
-            head_sha: sha("a"),
-            head_ref: branch.to_string(),
-            head_repo: Some("acme/widget".to_string()),
-        };
+        let own = PullRequest { body: done(self.records("main").marked(&body, &state, branch, &body)), ..drafted(number, branch) };
         self.kept.lock().pull_requests.push(own.clone());
         own
     }
@@ -288,8 +285,36 @@ impl Hub {
         change(self.kept.lock().pull_requests.iter_mut().find(|own| own.number == number).unwrap());
     }
 
+    /// Has every one say that it was published on an earlier commit of the base.
+    pub fn age_pull_requests(&self) {
+        for own in &mut self.kept.lock().pull_requests {
+            let records = self.records("main");
+            let state = done(records.verified_state(own)).unwrap();
+            own.body = done(records.marked(&own.body, &State { base: sha("b"), ..state }, &own.head_ref, &own.body));
+        }
+    }
+
     pub fn pull_request_at(&self, number: u64) -> PullRequest {
         self.kept.lock().pull_requests.iter().find(|own| own.number == number).unwrap().clone()
+    }
+}
+
+fn drafted(number: u64, branch: &str) -> PullRequest {
+    PullRequest {
+        number,
+        node_id: number.to_string(),
+        url: format!("https://github.com/acme/widget/pull/{}", number),
+        title: "title".to_string(),
+        body: String::new(),
+        is_open: true,
+        is_merged: false,
+        is_draft: true,
+        author: Some("bot".to_string()),
+        labels: vec!["leanish:secure-it".to_string()],
+        base_ref: "main".to_string(),
+        head_sha: sha("a"),
+        head_ref: branch.to_string(),
+        head_repo: Some("acme/widget".to_string()),
     }
 }
 
@@ -393,22 +418,32 @@ impl GitHubClient for Hub {
         Ok(self.pull_request_at(number))
     }
     fn head_checks(&self, _repo: &str, _sha: &str) -> Answer<HeadChecks> {
-        panic!()
+        let state = if self.kept.lock().is_red { "failure" } else { "success" };
+        Ok(HeadChecks { are_jobs: true, runs: Vec::new(), statuses: vec![CommitStatus { context: "check".to_string(), state: state.to_string() }] })
     }
     fn required_checks(&self, _repo: &str, _branch: &str) -> Answer<RequiredChecks> {
-        panic!()
+        Ok(RequiredChecks::Known(Vec::new()))
     }
-    fn set_draft(&self, _node_id: &str, _is_draft: bool) -> Answer<()> {
+    fn set_draft(&self, node_id: &str, is_draft: bool) -> Answer<()> {
+        self.change_pull_request(node_id.parse().unwrap(), |own| own.is_draft = is_draft);
         Ok(())
     }
-    fn create_pull_request(&self, _repo: &str, _new: &NewPullRequest) -> Answer<PullRequest> {
-        panic!()
+    fn create_pull_request(&self, _repo: &str, new: &NewPullRequest) -> Answer<PullRequest> {
+        self.check("createPullRequest")?;
+        let mut kept = self.kept.lock();
+        let number = u64::try_from(kept.pull_requests.len()).unwrap() + 100;
+        let own = PullRequest { title: new.title.clone(), body: new.body.clone(), labels: Vec::new(), head_sha: sha("c"), ..drafted(number, &new.head) };
+        kept.pull_requests.push(own.clone());
+        kept.done.push(format!("create PR {}", number));
+        Ok(own)
     }
     fn update_pull_request(&self, _repo: &str, number: u64, _title: &str, body: &str) -> Answer<PullRequest> {
         self.change_pull_request(number, |own| own.body = body.to_string());
+        self.kept.lock().done.push(format!("write PR {}", number));
         Ok(self.pull_request_at(number))
     }
     fn close_pull_request(&self, _repo: &str, number: u64) -> Answer<PullRequest> {
+        self.check("closePullRequest")?;
         self.change_pull_request(number, |own| own.is_open = false);
         self.kept.lock().done.push(format!("close PR {}", number));
         Ok(self.pull_request_at(number))
@@ -428,23 +463,28 @@ impl Workspace for Hub {
     fn sync(&self, _repo: &str, _url: &str, _branch: &str) -> Outcome<WorkingCopy> {
         panic!()
     }
-    fn prepare(&self, _copy: &WorkingCopy, _branch: &str, _start: Start) -> Outcome<Prepared> {
-        panic!()
+    fn prepare(&self, _copy: &WorkingCopy, branch: &str, start: Start) -> Outcome<Prepared> {
+        let kept = self.kept.lock();
+        let remote_head = if start == Start::New { None } else { kept.pull_requests.iter().find(|own| own.head_ref == branch).map(|own| own.head_sha.clone()) };
+        Ok(Prepared { branch: branch.to_string(), base: sha("a"), remote_head, head: sha("a"), conflicted: kept.conflicted.clone() })
     }
     fn revert_to_base(&self, _copy: &WorkingCopy, _base: &str) -> Outcome<Vec<String>> {
-        panic!()
+        Ok(Vec::new())
     }
     fn snapshot(&self, _copy: &WorkingCopy) -> Outcome<String> {
         panic!()
     }
-    fn verified(&self, _copy: &WorkingCopy, _prepared: &Prepared) -> Outcome<Option<Verified>> {
-        panic!()
+    fn verified(&self, _copy: &WorkingCopy, prepared: &Prepared) -> Outcome<Option<Verified>> {
+        Ok(Some(Verified { prepared: prepared.clone(), tree: String::new() }))
     }
     fn commit(&self, _copy: &WorkingCopy, _verified: &Verified, _message: &str) -> Outcome<Option<String>> {
-        panic!()
+        Ok(Some(sha("c")))
     }
-    fn push(&self, _copy: &WorkingCopy, _branch: &str, _head: &str) -> Outcome<()> {
-        panic!()
+    fn push(&self, _copy: &WorkingCopy, branch: &str, head: &str) -> Outcome<()> {
+        if let Some(own) = self.kept.lock().pull_requests.iter_mut().find(|own| own.head_ref == branch) {
+            own.head_sha = head.to_string();
+        }
+        Ok(())
     }
     fn delete_branch(&self, _copy: &WorkingCopy, _branch: &str, _head: &str) -> Outcome<Deletion> {
         Ok(Deletion::Deleted)
