@@ -1,0 +1,1 @@
+{ "releaseAge": [{ "package": "hono", "version": "4.13.28", "advisory": "GHSA-fchq-xxfc-3c5m", "reason": "tries the cooldown", "expires": "2027-01-15" }] }
