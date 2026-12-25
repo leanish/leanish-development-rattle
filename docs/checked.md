@@ -21,11 +21,13 @@ The commits' contents, the plans and the tables of the PRs were the same. What t
 
 **[The reusable workflow](../.github/workflows/supply-chain.yml)**, in this repository: a scan of `main`, and four PRs against a small npm and Gradle project. [One passes](https://github.com/leanish/leanish-development-rattle/pull/3), [one adds vulnerabilities and fails](https://github.com/leanish/leanish-development-rattle/pull/4), [one has an unreadable lockfile and doesn't complete](https://github.com/leanish/leanish-development-rattle/pull/5), and [one is right but has to wait for the cooldown](https://github.com/leanish/leanish-development-rattle/pull/6).
 
+**`setup`**, on the same Mac with an empty home: `doctor`, `release` (it installed v0.1.0 and recognized it the second time) and `configure`.
+
 Interrupting `bump-it` while its agent works ends with code 130 and leaves no agent, container or PR behind.
 
 **Not run for real:**
 
 - Codex as the coding agent, and secrets in the real Keychain
-- `setup` on a real installation, its schedules included
+- the rest of `setup`: enrolling tokens, adopting the gate and its schedules
 - taking a young security fix early, and removing a floor that's no longer needed
 - `bump-it` and `secure-it` writing to the real GitHub

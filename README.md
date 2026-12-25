@@ -22,6 +22,21 @@ the gate itself is proved: [a run that fails or doesn't finish never passes](cra
 The gate, `bump-it`, `secure-it` and their installer, all in native Rattle, following the original's v0.12.2.
 [What differs](docs/differences.md) lists what isn't ported, and [what was checked](docs/checked.md) what was never run for real.
 
+## Try it
+
+The programs run on x86-64 Linux only. On a Mac, [`local/start.sh`](local/start.sh) runs them in a container that has nothing
+else, and does on the Mac what they ask for. It needs Docker and Node.js 24. For example, to look for known vulnerabilities in
+a repository of yours, with [OSV-Scanner](https://github.com/google/osv-scanner) on your `PATH` and a `GITHUB_TOKEN`:
+
+```bash
+git clone --branch v0.1.0 https://github.com/leanish/leanish-development-rattle.git
+cd leanish-development-rattle
+mkdir -p programs && mv "$(tools/program.sh supply-chain programs)" programs/supply-chain
+local/start.sh supply-chain scan --head worktree --repo ../my-repo
+```
+
+If it finds a Gradle build there, it runs it on your machine, so only do it with code you trust.
+
 ## Check it yourself
 
 The verdict comes from [`proofs.yml`](.github/workflows/proofs.yml), in CI: it proves every crate and runs its tests.
@@ -32,13 +47,6 @@ For a quick trial in Docker, also on a Mac, unpack the toolchain where [the scri
 tools/rattle.sh prove gate            # try its proofs
 tools/rattle.sh test gate             # run its tests
 tools/rattle.sh build supply_chain    # build the program
-```
-
-Programs run on x86-64 Linux only. On a Mac, [`local/start.sh`](local/start.sh) runs them in a container that has nothing else,
-and does on the Mac what they ask for. It needs Docker and Node.js 24:
-
-```bash
-local/start.sh supply-chain scan --head worktree --repo ../my-repo
 ```
 
 Rattle has no official compiler to download, so
