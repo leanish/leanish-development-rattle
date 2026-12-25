@@ -398,7 +398,7 @@ mod tests {
             Ok(Some(found))
         }
 
-        fn of_working_tree(&self, _tree: &dyn Tree) -> Outcome<Option<GradleInventory>> {
+        fn of_working_tree(&self, _tree: &dyn Tree, _transform: Option<&GradleTransform>) -> Outcome<Option<GradleInventory>> {
             fail("no one asks for it".to_string())
         }
     }

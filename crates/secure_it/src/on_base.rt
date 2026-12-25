@@ -1,0 +1,188 @@
+//! What one commit of the default branch lets secure-it do: which fixes there are, and the exact plan of each unit.
+
+use std::marker::Unconditional;
+
+use agent::sandbox::Sandboxed;
+use data::failure::Outcome;
+use gate::changes::VersionCatalog;
+use gate::floors::Floor;
+use gate::gate::{scan_state, GateEnvironment};
+use gate::gradle::{strict_pin_note, GradleInventory, StrictPins};
+use gate::gradle_sources::GradleSources;
+use gate::package::PackageVersion;
+use gate::planning::{PeerPlan, Planning};
+use gate::security_candidates::{candidates, SecurityCandidates, SecurityFix};
+use gate::tree::Tree;
+use tool_runtime::command::ToolRun;
+use tool_runtime::git_copies::GitCopy;
+use tool_runtime::inventories::{Inventories, SandboxedInventories};
+use versions::scheme::Ecosystem;
+
+use crate::floor_gradle::gradle_floors;
+use crate::floor_probe::FloorProbe;
+use crate::floor_removal::{floors_of, select_removals, ComputedRemoval};
+use crate::gradle_parents::{with_gradle_parents, GradleParents};
+use crate::hands::{copy_at, Hands};
+use crate::issue_assessment::observations_of;
+use crate::issue_model::ObservedFinding;
+use crate::locks::Locks;
+use crate::mechanisms::{block_overridden_carriers, plan_for, GradleBase, PlanInputs};
+use crate::npm_copy::NpmCopy;
+use crate::npm_parents::with_parents;
+use crate::npm_required_plan::with_required;
+use crate::plan::{ChangePlan, FixWork};
+use crate::selection::{coupled_work, SecurityUnit, Selection};
+use crate::sources::Sources;
+use crate::unit_planning::without_strict_pins;
+use crate::waits::Waits;
+
+/// What a scan found.
+#[derive(Clone, Debug, Default, Drop)]
+pub struct Found {
+    pub fixes: Vec<SecurityFix>,
+    /// What makes the inventory, and so the list, incomplete.
+    pub incomplete: Vec<String>,
+    pub gaps: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+pub trait OnBase {
+    fn hands(&self) -> &dyn Hands;
+    fn found(&self) -> &Found;
+    fn observations(&self) -> Outcome<Vec<ObservedFinding>>;
+    fn waits(&self) -> Waits<'_>;
+    /// Every fix, with those that a parent's move carries folded into it.
+    fn work(&self) -> Outcome<Vec<FixWork>>;
+    /// The units of `work`, which is all of the fixes or some.
+    fn select(&self, work: &[FixWork]) -> Outcome<Selection>;
+    fn plan(&self, unit: &SecurityUnit) -> Outcome<ChangePlan>;
+    fn has_security_floors(&self) -> Outcome<bool>;
+    /// Which security floors can go, proved by resolving the base without them.
+    fn removal(&self) -> Outcome<ComputedRemoval>;
+}
+
+/// What each base allows. It's all that reaches the registries, npm, Gradle and the agent.
+pub trait Work {
+    fn with_hands<R: Drop, F: FnOnce(&dyn Hands) -> Outcome<R> + Drop + Unconditional>(&self, base: &str, act: F) -> Outcome<R>;
+    fn on_base<R: Drop, F: FnOnce(&dyn OnBase) -> Outcome<R> + Drop + Unconditional>(&self, base: &str, act: F) -> Outcome<R>;
+    /// Why the agent's own program already failed in this run.
+    fn agent_failure(&self) -> Option<String>;
+    /// What the gate says today against `head` when one of its exceptions has expired since it was checked. Whether the
+    /// change needed that one is for the gate to say.
+    fn stale_failures(&self, base: &str, head: &str) -> Outcome<Vec<String>>;
+}
+
+#[derive(Drop)]
+struct RealBase<'a> {
+    hands: &'a dyn Hands,
+    context: &'a ToolRun<'a>,
+    base: &'a dyn Tree,
+    planning: &'a Planning<'a>,
+    candidates: SecurityCandidates,
+    found: Found,
+    gradle: Option<&'a GradleInventory>,
+    gradle_sources: GradleSources,
+    locks: Locks,
+    inventories: &'a dyn Inventories,
+}
+
+/// Looks at `base`, and gives that to `act`.
+#[unconfined]
+pub fn on_base<R: Drop, F: FnOnce(&dyn OnBase) -> Outcome<R> + Drop + Unconditional>(
+    context: &ToolRun,
+    hands: &dyn Hands,
+    environment: &GateEnvironment,
+    base: &dyn Tree,
+    gradle: Option<&GradleInventory>,
+    inventories: &dyn Inventories,
+    act: F,
+) -> Outcome<R> {
+    let state = scan_state(base, environment, gradle)?;
+    let planning = Planning::new(base, *environment, &state)?;
+    let candidates = candidates(&planning)?;
+    let found = Found { fixes: candidates.fixes.clone(), incomplete: candidates.incomplete.clone(), gaps: candidates.gaps.clone(), notes: candidates.notes.clone() };
+    act(&RealBase { hands, context, base, planning: &planning, candidates, found, gradle, gradle_sources: GradleSources::read(base)?, locks: Locks::read(base)?, inventories })
+}
+
+impl RealBase<'_> {
+    fn gradle_base(&self) -> Option<GradleBase<'_>> {
+        self.gradle.map(|inventory| GradleBase { inventory, sources: &self.gradle_sources })
+    }
+
+    /// The peers of the parents that `work` moves, which the candidates didn't know.
+    #[unconfined]
+    fn wider_peers(&self, work: &[FixWork]) -> Outcome<Option<PeerPlan>> {
+        let is_new = |own: &&FixWork| own.fix.from.ecosystem() == Ecosystem::Npm && !self.found.fixes.iter().any(|fix| fix.from == own.fix.from);
+        let targets: Vec<PackageVersion> = work.iter().filter(is_new).filter_map(|own| own.fix.movement().map(|to| own.fix.from.package.at(&to.version))).collect();
+        if targets.is_empty() { Ok(None) } else { self.candidates.peers_with(&targets, self.planning).map(Some) }
+    }
+}
+
+impl OnBase for RealBase<'_> {
+    fn hands(&self) -> &dyn Hands {
+        self.hands
+    }
+
+    fn found(&self) -> &Found {
+        &self.found
+    }
+
+    fn observations(&self) -> Outcome<Vec<ObservedFinding>> {
+        observations_of(&self.planning.state.packages, &self.planning.state.snapshot)
+    }
+
+    #[unconfined]
+    fn waits(&self) -> Waits<'_> {
+        Waits { catalog: self.planning as &dyn VersionCatalog, config: self.planning.config(), now: self.planning.now }
+    }
+
+    #[unconfined]
+    fn work(&self) -> Outcome<Vec<FixWork>> {
+        let sources = Sources::of(self.planning);
+        let work = without_strict_pins(&self.found.fixes, self.gradle).into_iter().map(|fix| FixWork::new(fix)).collect();
+        let mut work = with_parents(work, &self.locks, &sources)?;
+        if let Some(gradle) = self.gradle_base() {
+            work = with_gradle_parents(work, &GradleParents { base: self.base, gradle, inventories: self.inventories, sources: &sources })?;
+        }
+        block_overridden_carriers(&mut work, &self.locks)?;
+        Ok(work)
+    }
+
+    #[unconfined]
+    fn select(&self, work: &[FixWork]) -> Outcome<Selection> {
+        let wider = self.wider_peers(work)?;
+        let peers = wider.as_ref().unwrap_or(&self.candidates.peers);
+        coupled_work(work, |moves| peers.resolve(moves, self.planning))
+    }
+
+    #[unconfined]
+    fn plan(&self, unit: &SecurityUnit) -> Outcome<ChangePlan> {
+        let inputs = PlanInputs { locks: &self.locks, gradle: self.gradle_base() };
+        let plan = plan_for(unit, &inputs, |name, tag| self.planning.state.actions.tag_commit(name, tag))?;
+        with_required(plan, self.base, &self.locks, &Sources::of(self.planning))
+    }
+
+    fn has_security_floors(&self) -> Outcome<bool> {
+        Ok(floors_of(self.base)?.iter().any(|floor| floor.is_for_security()))
+    }
+
+    /// A floor that's declared with `strictly(...)` is the owner's pin, so it stays whatever a proof would say.
+    #[unconfined]
+    fn removal(&self) -> Outcome<ComputedRemoval> {
+        let (context, config) = (self.context, self.planning.config());
+        let pins = StrictPins::of(self.gradle);
+        let probe = |floors: &[Floor]| {
+            let exported = GitCopy { machine: context.machine, copy: &context.copy }.export(self.base.id())?;
+            let copy = copy_at(&context.copy, exported.file("tree"));
+            let machine = Sandboxed { machine: context.machine, policy: context.policy, copy: &copy };
+            let npm = NpmCopy { machine: &machine, root: &copy.path, release_age_days: config.release_age_days, excluded: &config.trusted.npm_scopes };
+            let inventories = SandboxedInventories { machine: context.machine, policy: context.policy, copy: &copy };
+            FloorProbe { base: self.base, npm, inventories: &inventories, scanner: self.planning, now: self.planning.now }.probe(floors)
+        };
+        let kept = |floor: &Floor| {
+            let pinned = gradle_floors(std::slice::from_ref(floor)).into_iter().flat_map(|(floor, places)| pins.among(&floor.package, places)).collect::<Vec<String>>();
+            if pinned.is_empty() { None } else { Some(strict_pin_note(&floor.package, &pinned)) }
+        };
+        Ok(select_removals(&floors_of(self.base)?, probe, kept))
+    }
+}

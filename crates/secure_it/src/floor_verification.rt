@@ -1,0 +1,175 @@
+//! A removal takes away its records and declarations, and writes the npm files that it computed, and nothing else.
+
+use data::failure::Outcome;
+use gate::floors::{Floor, FLOORS_PATH};
+use gate::gate::{CompareOutcome, Settings};
+use gate::gradle::{configurations, location, Declaration, GradleInventory};
+use platform::paths;
+use tool_runtime::action_pins::unplanned_changes;
+use tool_runtime::edit_checks::{direct_versions, unplanned_versions};
+use tool_runtime::gradle_reference::{configuration_at, declared_at, missing, reference_differences};
+
+use crate::floor_gradle::gradle_floors;
+use crate::floor_removal::{findings_on, without_overrides, without_records, FloorRemoval};
+use crate::plan::ChangePlan;
+use crate::texts::digest;
+use crate::verify::Edited;
+
+/// What can be told before the gate compares.
+pub fn problems_of_removal(edited: &Edited) -> Outcome<Vec<String>> {
+    let Edited { plan, base, head, gradle, reference, .. } = *edited;
+    let Some(removal) = plan.floor_removal.as_ref().filter(|_| plan.moves.is_empty()) else {
+        return Ok(vec!["invalid floor-removal plan".to_string()]);
+    };
+    let mut problems = problems_of_files(edited, removal)?;
+    problems.extend(unplanned_changes(&[], base, head)?);
+    if !has_same_others(gradle.base, gradle.head, &removal.floors) {
+        problems.push("floor-removal changed unrelated Gradle declarations or configurations".to_string());
+    }
+    problems.extend(unplanned_versions(&direct_versions(base)?, &direct_versions(head)?, |_, _| -> bool { false }));
+    for (floor, places) in gradle_floors(&removal.floors) {
+        for place in places {
+            let copies = |gradle: Option<&GradleInventory>| declared_at(gradle, place, &floor.package).iter().filter(|version| **version == floor.version).count();
+            if copies(reference) >= copies(gradle.base) {
+                problems.push(format!("the plan's reference still declares {} {} at {}", floor.package, floor.version, place));
+            }
+        }
+    }
+    problems.extend(reference_differences(reference, gradle.head, &Settings::read(base)?.config.ignored_configurations));
+    Ok(problems)
+}
+
+fn problems_of_files(edited: &Edited, removal: &FloorRemoval) -> Outcome<Vec<String>> {
+    let Edited { base, head, changed, .. } = *edited;
+    let mut problems = Vec::new();
+    let record = base.read(FLOORS_PATH)?.map(|record| without_records(&record, &removal.floors)).transpose()?;
+    if record.is_none() || head.read(FLOORS_PATH)? != record {
+        problems.push("floor-removal must remove exactly the planned records, preserving all others".to_string());
+    }
+    for file in &removal.files {
+        let text = head.read(&file.path)?;
+        if text.as_ref().map(|text| digest(text)).as_ref() != Some(&file.sha256) {
+            problems.push(format!("{} differs from the joint resolution's planned bytes", file.path));
+        }
+        if paths::name(&file.path) != "package.json" {
+            continue;
+        }
+        let own: Vec<Floor> = removal.floors.iter().filter(|floor| floor.declared_in == file.path).cloned().collect();
+        let expected = base.read(&file.path)?.filter(|_| !own.is_empty()).map(|text| without_overrides(&text, &own)).transpose()?;
+        if expected.is_none() || text != expected {
+            problems.push(format!("{}: floor removal changed more than the planned override versions", file.path));
+        }
+    }
+    let is_planned = |path: &String| path == FLOORS_PATH || removal.files.iter().any(|file| file.path == *path) || gradle_floors(&removal.floors).iter().any(|(floor, _)| floor.declared_in == *path);
+    problems.extend(changed.iter().filter(|path| !is_planned(path)).map(|path| format!("floor-removal may not change {}", path)));
+    Ok(problems)
+}
+
+/// Whether both have the same configurations, and these declare the same, but for the removed floors' packages.
+fn has_same_others(base: Option<&GradleInventory>, head: Option<&GradleInventory>, removed: &[Floor]) -> bool {
+    let (before, after) = (base.map(configurations).unwrap_or_default(), head.map(configurations).unwrap_or_default());
+    before.len() == after.len()
+        && before.iter().all(|(build, configuration)| {
+            let place = location(build, &configuration.id);
+            let is_other = |declaration: &&Declaration| !gradle_floors(removed).iter().any(|(floor, places)| places.contains(&place) && floor.package == declaration.constraint.coordinates());
+            let others = |declared: &[Declaration]| declared.iter().filter(is_other).cloned().collect::<Vec<Declaration>>();
+            let was = others(&configuration.declared);
+            configuration_at(head, &place).is_some_and(|other| {
+                let is = others(&other.declared);
+                other.kind == configuration.kind && was.len() == is.len() && missing(&was, &is).is_empty()
+            })
+        })
+}
+
+/// It fixes nothing that would justify a version before its time, so any that has to wait stops it.
+pub fn problems_after_removal(plan: &ChangePlan, compared: &CompareOutcome) -> Vec<String> {
+    let mut problems: Vec<String> = compared.outcome.failures.iter().map(|failure| format!("compare: {}", failure)).collect();
+    problems.extend(compared.cooldown.lines().iter().map(|line| format!("a floor removal can't take a version under the release-age wait: {}", line)));
+    for floor in plan.floor_removal.iter().flat_map(|removal| removal.floors.iter()) {
+        problems.extend(findings_on(floor, &compared.head_findings).iter().map(|finding| format!("{} still has {}", finding.version.label(), finding.advisory)));
+    }
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use data::json::Json;
+    use gate::cooldown::Cooldown;
+    use gate::gate::GradleInputs;
+    use gate::shape::object;
+
+    use crate::fake::{because, done, floor, hold, inventory, npm, plan_with, texts, Files};
+    use crate::floor_removal::{recorded, WrittenFile};
+    use crate::plan::{HoldEvidence, PlanKind};
+    use crate::verify::tests::compared;
+
+    const MANIFEST: &str = r#"{"dependencies":{"parent":"^1.0.0"},"overrides":{"lib":"1.0.0","compat":"1.0.0"}}"#;
+    const LOCK: &str = r#"{"lockfileVersion":3,"packages":{"":{"dependencies":{"parent":"^1.0.0"}},"node_modules/parent":{"version":"1.1.0"},"node_modules/lib":{"version":"1.0.0"}}}"#;
+
+    fn record(floors: &[Floor]) -> String {
+        object(vec![("floors", Some(Json::List(floors.iter().map(recorded).collect())))]).compact()
+    }
+
+    fn removing(floors: &[Floor], files: &[(&str, &str)]) -> ChangePlan {
+        let files = files.iter().map(|(path, text)| WrittenFile { path: path.to_string(), sha256: digest(text) }).collect();
+        ChangePlan { kind: PlanKind::FloorRemoval, floor_removal: Some(FloorRemoval { floors: floors.to_vec(), files, notes: Vec::new() }), ..plan_with(Vec::new()) }
+    }
+
+    /// Of the removal of `lib`'s floor, with those manifest and lockfile planned and there, and another path changed.
+    fn npm_problems(manifest: &str, lock: &str, actual_lock: &str, changed: &str) -> Vec<String> {
+        let (own, other) = (floor("npm", "lib", r#"[["lib"]]"#), floor("npm", "compat", r#"[["compat"]]"#));
+        let (before, after) = (record(&[own.clone(), other.clone()]), record(&[other]));
+        let planned = [(FLOORS_PATH, after.as_str()), ("package.json", manifest), ("package-lock.json", lock)];
+        let base = Files::of(&[(FLOORS_PATH, &before), ("package.json", MANIFEST), ("package-lock.json", LOCK)]);
+        let head = Files::of(&[planned[0], planned[1], ("package-lock.json", actual_lock)]);
+        let plan = removing(&[own], &planned);
+        let changed = texts(&[FLOORS_PATH, "package.json", "package-lock.json", changed]);
+        done(problems_of_removal(&Edited { plan: &plan, npm_files: None, base: &base, head: &head, gradle: GradleInputs::default(), reference: None, changed: &changed }))
+    }
+
+    #[test]
+    fn only_what_was_computed_changes() {
+        let manifest = r#"{"dependencies":{"parent":"^1.0.0"},"overrides":{"compat":"1.0.0"}}"#;
+        assert_eq!(npm_problems(manifest, LOCK, LOCK, "package.json"), texts(&[]));
+        assert_eq!(npm_problems(manifest, LOCK, LOCK, "src/a.ts"), texts(&["floor-removal may not change src/a.ts"]));
+        let other = LOCK.replace("1.1.0", "1.2.0");
+        assert_eq!(npm_problems(manifest, LOCK, &other, "package.json"), texts(&["package-lock.json differs from the joint resolution's planned bytes", "parent changed from 1.1.0 to 1.2.0 at package-lock.json#.:parent, outside the plan"]));
+        assert_eq!(npm_problems(manifest, &other, &other, "package.json").len(), 1);
+        assert_eq!(npm_problems(&manifest.replace("^1", "^9"), LOCK, LOCK, "package.json"), texts(&["package.json: floor removal changed more than the planned override versions"]));
+        let nothing = plan_with(Vec::new());
+        let files = Files::of(&[]);
+        assert_eq!(done(problems_of_removal(&Edited { plan: &nothing, npm_files: None, base: &files, head: &files, gradle: GradleInputs::default(), reference: None, changed: &[] })), texts(&["invalid floor-removal plan"]));
+    }
+
+    #[test]
+    fn the_rest_of_gradle_stays() {
+        let own = [floor("Maven", "g:lib", r#"[":a"]"#), floor("Maven", "g:other", r#"[":a"]"#)];
+        let (before, after) = (record(&own), record(&[]));
+        let (base, head) = (Files::of(&[(FLOORS_PATH, &before)]), Files::of(&[(FLOORS_PATH, &after)]));
+        let plan = removing(&own, &[(FLOORS_PATH, &after)]);
+        let of = |declared: &str| because(inventory(&[(":a", declared, "g:lib:2.1.0")]), "g:lib", "CVE-2026-12345");
+        let was = of("g:lib:1.0.0 g:other:1.0.0 g:compat:1.0.0 g:parent:3.0.0");
+        let check = |reference: &str, head_of: &str| {
+            let (reference, now) = (of(reference), of(head_of));
+            let gradle = GradleInputs { base: Some(&was), head: Some(&now) };
+            done(problems_of_removal(&Edited { plan: &plan, npm_files: None, base: &base, head: &head, gradle, reference: Some(&reference), changed: &texts(&["build.gradle"]) }))
+        };
+        let left = "g:compat:1.0.0 g:parent:3.0.0";
+        assert_eq!(check(left, left), texts(&[]));
+        assert!(check(&format!("{} g:lib:1.0.0", left), left).contains(&"the plan's reference still declares g:lib 1.0.0 at :a".to_string()));
+        for wrong in ["g:compat:1.0.0", "g:compat:9.0.0 g:parent:3.0.0"] {
+            assert!(check(left, wrong).contains(&"floor-removal changed unrelated Gradle declarations or configurations".to_string()));
+        }
+    }
+
+    #[test]
+    fn nothing_may_wait_or_be_left() {
+        let plan = removing(&[floor("npm", "lib", r#"[["lib"]]"#)], &[]);
+        let found = compared(&["identity changed"], &[(npm("lib").at("0.9.0"), "GHSA-a"), (npm("other").at("1.0.0"), "GHSA-a")], &[]);
+        assert_eq!(problems_after_removal(&plan, &found), texts(&["compare: identity changed", "lib@0.9.0 still has GHSA-a"]));
+        let held = CompareOutcome { cooldown: Cooldown { release_age_days: 7, held: vec![hold("lib", HoldEvidence::Absent).held.clone()] }, ..compared(&[], &[], &[]) };
+        assert!(problems_after_removal(&plan, &held)[0].starts_with("a floor removal can't take a version under the release-age wait: npm lib@1.0.1"));
+    }
+}

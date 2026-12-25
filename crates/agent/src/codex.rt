@@ -9,7 +9,7 @@ use platform::machine::Machine;
 use platform::process::{Command, Environment};
 
 use crate::agent::{milliseconds_since, Call, Ran, Reply};
-use crate::capture::capture;
+use crate::capture::{capture, Captured};
 use crate::codex_arguments::{environment_arguments, permission_arguments, settings, Permissions};
 use crate::codex_login::{link_login, require_login, settle_login};
 use crate::codex_models::{is_family, newest_of};
@@ -31,7 +31,8 @@ pub fn run(machine: &dyn Machine, call: &Call<'_>) -> Ran {
     let started = Instant::now();
     let mut meter = Meter::new(call.model);
     let reply = settled_run(machine, call, started, &mut meter);
-    Ran { reply, usage: meter.usage(milliseconds_since(started)) }
+    let usage = meter.usage(milliseconds_since(started));
+    Ran { reply, exit: meter.exit, usage }
 }
 
 /// Runs it in a home of its own, which goes away afterwards unless it holds the only copy of a login.
@@ -77,7 +78,7 @@ impl Run<'_> {
             environment.insert(KEY.to_string(), key.to_string());
         }
         environment.insert("CODEX_HOME".to_string(), self.home.to_string());
-        let model = self.model(&environment)?;
+        let model = self.model(&environment, meter)?;
         meter.model = Some(model.clone());
         let arguments = self.arguments(&environment, &model);
         let arguments: Vec<&str> = arguments.iter().map(|argument| argument.as_str()).collect();
@@ -85,20 +86,28 @@ impl Run<'_> {
         meter.before = quota_before(self.machine, &quota, &self.redactor).map_err(|failure| failure.message().to_string());
         let command = self.command(&arguments, &environment, call.time_limit)?.with_input(self.prompt().as_bytes());
         meter.has_started = true;
-        let captured = capture(self.machine, &command, "CodexRunner", &self.redactor, |_| {})?;
+        let captured = self.captured(&command, "CodexRunner", meter)?;
         meter.has_succeeded = true;
         Ok(Reply { text: captured.output.clone(), errors_tail: captured.errors_tail.clone(), model: Some(model).filter(|model| model != call.model) })
     }
 
     /// The model to ask for: the newest one when only its family was named.
     #[unconfined]
-    fn model(&self, environment: &Environment) -> Outcome<String> {
+    fn model(&self, environment: &Environment, meter: &mut Meter) -> Outcome<String> {
         if !is_family(self.call.model) {
             return Ok(self.call.model.to_string());
         }
         let command = self.command(&["debug", "models"], environment, CATALOG_LIMIT)?;
-        let catalog = capture(self.machine, &command, "CodexRunner (debug models)", &self.redactor, |_| {})?;
+        let catalog = self.captured(&command, "CodexRunner (debug models)", meter)?;
         newest_of(self.call.model, &catalog.output, self.call.effort)
+    }
+
+    #[unconfined]
+    fn captured(&self, command: &Command, label: &str, meter: &mut Meter) -> Outcome<Captured> {
+        capture(self.machine, command, label, &self.redactor, |_| {}).map_err(|failed| {
+            meter.exit = failed.exit.clone();
+            failed.failure.clone()
+        })
     }
 
     /// One in the working copy, within `limit` and what's left of the run's time.
@@ -159,6 +168,7 @@ struct Meter {
     before: Result<QuotaBefore, String>,
     has_started: bool,
     has_succeeded: bool,
+    exit: Option<String>,
     rollouts: Option<Result<RolloutUsage, String>>,
 }
 
@@ -170,6 +180,7 @@ impl Meter {
             before: Err("it wasn't read".to_string()),
             has_started: false,
             has_succeeded: false,
+            exit: None,
             rollouts: None,
         }
     }
@@ -289,7 +300,7 @@ esac
     #[test]
     fn says_why_a_run_failed() {
         let failure = |exec: &str, model: &str, effort: &str| stage(exec).run(run, model, effort).reply.unwrap_err().message().to_string();
-        assert_eq!(failure("echo 'codex boom' >&2; exit 9", "gpt-6-sol", "low"), "CodexRunner: 'codex' exited with code 9; stderr tail: codex boom\n");
+        assert_eq!(failure("echo 'codex boom' >&2; exit 9", "gpt-6-sol", "low"), "CodexRunner: 'codex' exited with code 9: codex boom; stderr tail: codex boom\n");
         assert_eq!(failure(ANSWER, "luna", "low"), "effort 'low' is not supported by gpt-6-luna (supported: high)");
         let replaced = failure("rm \"$CODEX_HOME/auth.json\"; echo new > \"$CODEX_HOME/auth.json\"; exit 1", "gpt-6-sol", "low");
         assert!(replaced.contains("keep whichever is newer; the run had failed too: CodexRunner: 'codex' exited with code 1"));

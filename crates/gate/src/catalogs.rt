@@ -8,7 +8,9 @@ use data::ordered::distinct;
 use data::xml::Element;
 use platform::http::{fetch, Request};
 use platform::machine::Machine;
+use versions::scheme::Ecosystem;
 
+use crate::actions_changes::ActionsCatalog;
 use crate::changes::VersionCatalog;
 use crate::maven_changes::MavenDates;
 use crate::npm_registry::NpmRegistry;
@@ -74,6 +76,34 @@ impl VersionCatalog for MavenCatalog<'_> {
     #[unconfined]
     fn published(&self, version: &PackageVersion) -> Outcome<Option<Moment>> {
         self.dates.published(version)
+    }
+}
+
+/// Each ecosystem's, as one.
+#[derive(Drop)]
+pub struct RegistryCatalog<'a> {
+    pub npm: &'a NpmRegistry<'a>,
+    pub maven: MavenCatalog<'a>,
+    pub actions: ActionsCatalog<'a>,
+}
+
+impl VersionCatalog for RegistryCatalog<'_> {
+    #[unconfined]
+    fn versions(&self, package: &Package) -> Outcome<Option<Vec<String>>> {
+        match package.ecosystem {
+            Ecosystem::Npm => NpmCatalog { registry: self.npm }.versions(package),
+            Ecosystem::Maven => self.maven.versions(package),
+            Ecosystem::Actions => self.actions.versions(package),
+        }
+    }
+
+    #[unconfined]
+    fn published(&self, version: &PackageVersion) -> Outcome<Option<Moment>> {
+        match version.ecosystem() {
+            Ecosystem::Npm => NpmCatalog { registry: self.npm }.published(version),
+            Ecosystem::Maven => self.maven.published(version),
+            Ecosystem::Actions => self.actions.published(version),
+        }
     }
 }
 

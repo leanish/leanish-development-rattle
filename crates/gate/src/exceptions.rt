@@ -65,6 +65,12 @@ pub struct Exceptions {
 }
 
 impl Exceptions {
+    /// Whether any of them has.
+    pub fn has_expired(&self, today: &str) -> bool {
+        let subjects = self.vulnerabilities.iter().map(|own| &own.subject).chain(self.release_age.iter().map(|own| &own.subject)).chain(&self.identity);
+        subjects.into_iter().any(|subject| subject.has_expired(today))
+    }
+
     pub fn read(raw: &Json) -> Outcome<Exceptions> {
         let mut exceptions = Exceptions::default();
         for record in records(raw, "vulnerabilities", &["id", "package", "version", "reason", "expires"], true)? {
@@ -196,6 +202,13 @@ mod tests {
 
     fn vulnerability(changes: &str) -> String {
         format!(r#"{{"vulnerabilities":[{{"id":"CVE-1","package":"a","version":"1","paths":["x"],"reason":"r","expires":"2026-12-31"{}}}]}}"#, changes)
+    }
+
+    #[test]
+    fn knows_when_one_has_expired() {
+        let exceptions = read(&vulnerability("")).unwrap();
+        assert!(!exceptions.has_expired("2026-12-31") && exceptions.has_expired("2027-01-01"));
+        assert!(!Exceptions::default().has_expired("2027-01-01"));
     }
 
     #[test]

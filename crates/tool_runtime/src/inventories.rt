@@ -28,8 +28,8 @@ pub struct OverlayFile {
 pub trait Inventories {
     /// That of the commit that `tree` is, whatever is checked out, with `overlay` over its files and `transform` applied.
     fn of_commit(&self, tree: &dyn Tree, transform: Option<&GradleTransform>, overlay: &[OverlayFile]) -> Outcome<Option<GradleInventory>>;
-    /// That of the working copy's files, which is what `tree` reads.
-    fn of_working_tree(&self, tree: &dyn Tree) -> Outcome<Option<GradleInventory>>;
+    /// That of the working copy's files, which is what `tree` reads, with `transform` applied.
+    fn of_working_tree(&self, tree: &dyn Tree, transform: Option<&GradleTransform>) -> Outcome<Option<GradleInventory>>;
 }
 
 #[derive(Clone, Copy)]
@@ -55,12 +55,12 @@ impl Inventories for SandboxedInventories<'_> {
     }
 
     #[unconfined]
-    fn of_working_tree(&self, tree: &dyn Tree) -> Outcome<Option<GradleInventory>> {
+    fn of_working_tree(&self, tree: &dyn Tree, transform: Option<&GradleTransform>) -> Outcome<Option<GradleInventory>> {
         let builds = lenient_sources(tree)?.gradle_builds;
         if builds.is_empty() {
             return Ok(None);
         }
-        Ok(Some(self.inventory(&self.copy.path, &builds, tree.id(), "the working tree", None)?))
+        Ok(Some(self.inventory(&self.copy.path, &builds, tree.id(), "the working tree", transform)?))
     }
 }
 
@@ -205,10 +205,10 @@ printf '{"schemaVersion":3,"build":".","project":"manifest","manifest":{"project
         done(files::write(&place.folder.file("work/wrapper.txt"), b"new"));
         assert_eq!(done(place.of_commit(None, &[])), "old");
         let tree = WorkingTree::new(&place.copy.path);
-        let inventory = done(place.inventories().of_working_tree(&tree)).unwrap();
+        let inventory = done(place.inventories().of_working_tree(&tree, None)).unwrap();
         assert_eq!((inventory.tree.as_str(), inventory.builds[0].configurations[0].resolved[0].version.as_str()), ("worktree", "new"));
         done(files::remove(&place.folder.file("work/.github/supply-chain.json")));
-        assert!(done(place.inventories().of_working_tree(&tree)).is_none());
+        assert!(done(place.inventories().of_working_tree(&tree, None)).is_none());
     }
 
     #[test]
@@ -227,7 +227,7 @@ printf '{"schemaVersion":3,"build":".","project":"manifest","manifest":{"project
         assert!(failure.message().starts_with("the Gradle transform's input changed while the sandboxed inventory of "));
         assert!(changing.of_commit(None, &[]).is_ok());
         let failing = Place::new(Some("echo 'Caused by: a problem' >&2; exit 4"));
-        let failure = failing.inventories().of_working_tree(&WorkingTree::new(&failing.copy.path)).unwrap_err();
+        let failure = failing.inventories().of_working_tree(&WorkingTree::new(&failing.copy.path), None).unwrap_err();
         assert_eq!(failure.message(), "the sandboxed Gradle inventory of the working tree failed: Gradle inventory of build . failed with exit code 4: Caused by: a problem");
     }
 }

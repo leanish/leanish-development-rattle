@@ -119,7 +119,7 @@ fn move_json(own: &PlannedMove) -> Json {
     ])
 }
 
-fn carried_json(own: &CarriedPackage) -> Json {
+pub fn carried_json(own: &CarriedPackage) -> Json {
     object(vec![
         ("name", said(&own.name)),
         ("from", Some(list_of(&own.from))),

@@ -1,0 +1,317 @@
+//! A run of secure-it. It plans every fix from metadata alone, and shows each decision on its issue, before anything is
+//! carried out. Then each unit goes on by its own, and what fails for one is no reason to stop the others.
+
+use std::collections::BTreeSet;
+
+use agent::github::PullRequest;
+use agent::log::Level;
+use data::failure::{Failure, Outcome};
+use data::json::{Json, Object};
+use data::moment::Moment;
+use data::ordered::{distinct, Ordered};
+use gate::security_candidates::FixOutcome;
+use gate::shape::list_of;
+use tool_runtime::own_pr::Ownership;
+use tool_runtime::publication::{own_open, Publication};
+use tool_runtime::undecided_moves::by_package;
+use versions::scheme::Ecosystem;
+
+use crate::decision_issues::EarlyPullRequests;
+use crate::issue_assessment::{assessment_of, carried_key, decision_id, AssessmentInputs, PlannedUnit};
+use crate::issue_attempts::AttemptChange;
+use crate::issue_desk::IssueDesk;
+use crate::issue_model::{AttemptOutcome, PullRequestLink};
+use crate::issue_sync::sync_issues;
+use crate::issue_text::tracked_by;
+use crate::issue_tracking::{AttemptBranches, Tracking, UNSETTLED};
+use crate::on_base::{Found, OnBase, Work};
+use crate::plan_block::plan_of;
+use crate::planning_cause::planning_cause;
+use crate::selection::{BlockedPackages, Selection};
+use crate::unit_planning::{undecided_problems, with_required_young, UnitWork};
+use crate::unit_run::{OpenOnes, Report, UnitRun};
+use crate::waits::Waits;
+
+#[derive(Drop)]
+pub struct Flow<'a, W: Work + Drop> {
+    pub work: W,
+    pub desk: IssueDesk<'a>,
+    pub now: Moment,
+}
+
+/// What a run's issues are made from, besides its units.
+#[derive(Clone, Copy)]
+struct Planned<'r> {
+    look: &'r dyn OnBase,
+    selection: &'r Selection,
+    open: OpenOnes<'r>,
+}
+
+/// The open pull requests after those taken early whose versions have all waited were closed.
+#[derive(Drop)]
+struct Kept {
+    own: Vec<PullRequest>,
+    /// The packages of those that couldn't be closed. Their units wait, so that no second pull request opens beside one.
+    stuck: BTreeSet<String>,
+}
+
+impl<W: Work + Drop> Flow<'_, W> {
+    fn publication(&self) -> &Publication<'_> {
+        &self.desk.publication
+    }
+
+    pub(crate) fn warn(&self, what: &str, fields: Vec<(&str, Json)>) {
+        self.publication().log.write(Level::Warn, &format!("secure-it: {}", what), fields);
+    }
+
+    #[unconfined]
+    pub fn run(&self) -> Outcome<Object> {
+        self.work.on_base(&self.publication().copy.head, |look| self.run_on(look))
+    }
+
+    #[unconfined]
+    fn run_on(&self, look: &dyn OnBase) -> Outcome<Object> {
+        let found = look.found();
+        let mut errors = undecided_problems(&found.fixes);
+        if !found.incomplete.is_empty() {
+            let mut result = summary("incomplete", found, &found.notes, errors);
+            result.set("incomplete", list_of(&found.incomplete));
+            return Ok(result);
+        }
+        let selection = look.select(&look.work()?)?;
+        errors.extend(selection.undecided.iter().map(|set| set.reason.clone()));
+        let undecided = by_package(undecided_checks(found, &selection));
+
+        let (own, mut taken) = own_open(self.publication().github, &self.publication().records)?;
+        let mut units = with_required_young(selection.units.clone(), |unit| look.plan(unit)).units;
+        let early = EarlyPullRequests::new(&self.desk);
+        let tracking = self.track(&mut units, &Planned { look, selection: &selection, open: OpenOnes { publication: self.publication(), early: &early, all: &own } });
+        let unsynced = tracking.as_ref().err().map(|failure| format!("the issues couldn't be synced: {}", failure.message()));
+        let is_settled = tracking.as_ref().is_ok_and(|tracking| tracking.sync.is_settled);
+        errors.extend(unsynced.clone());
+        let kept = match &tracking {
+            Ok(tracking) => self.without_waited(&own, tracking, &look.waits(), &early)?,
+            Err(_) => Kept { own: own.clone(), stuck: BTreeSet::new() },
+        };
+
+        let branches = AttemptBranches::new();
+        let mut reports = Vec::new();
+        let run = UnitRun {
+            desk: &self.desk,
+            hands: look.hands(),
+            waits: look.waits(),
+            open: OpenOnes { publication: self.publication(), early: &early, all: &kept.own },
+            tracking: tracking.as_ref().map_err(|_| unsynced.as_deref().unwrap_or_default()),
+            branches: &branches,
+            undecided: &undecided,
+            now: self.now,
+            agent_failure: None,
+        };
+        for mut own in units {
+            let unit = own.unit.clone();
+            let plan = own.planned(|unit| look.plan(unit));
+            if plan.is_ok() && unit.work.iter().any(|work| kept.stuck.contains(&work.key())) {
+                reports.push(Report::because(&unit.topic, "deferred", "a PR taken early for its packages couldn't be retired this run"));
+                continue;
+            }
+            // Any of them may be the one in which the agent fails.
+            let agent_failure = self.work.agent_failure();
+            let report = match plan {
+                Ok(plan) => UnitRun { agent_failure: agent_failure.as_deref(), ..run }.unit(&unit, &plan, &mut taken),
+                Err(failure) => Err(failure),
+            };
+            reports.push(report.unwrap_or_else(|failure| self.failed(&unit.topic, &failure)));
+        }
+        if !found.fixes.iter().any(|fix| fix.is_malicious) && look.has_security_floors()? {
+            let topic = "floor-removal";
+            reports.push(match unsynced.as_deref().or(if is_settled { None } else { Some(UNSETTLED) }) {
+                Some(why) => Report::because(topic, "deferred", why),
+                None => {
+                    let report = match look.removal() {
+                        Ok(removal) => run.removal(&removal, &mut taken),
+                        Err(failure) => Err(failure),
+                    };
+                    report.unwrap_or_else(|failure| self.failed(topic, &failure))
+                }
+            });
+        }
+
+        let mut notes = found.notes.clone();
+        if unsynced.is_none() && !is_settled {
+            notes.push(UNSETTLED.to_string());
+        }
+        let mut result = summary(if reports.is_empty() { "nothing-to-fix" } else { "completed" }, found, &notes, errors);
+        result.set("units", Json::List(reports.iter().map(|report| report.to_json()).collect()));
+        result.set("blocked", blocked_json(&selection.blocked));
+        Ok(result)
+    }
+
+    fn failed(&self, topic: &str, failure: &Failure) -> Report {
+        self.warn("a unit failed", vec![("topic", Json::text(topic)), ("error", Json::text(failure.message()))]);
+        Report::because(topic, "failed", failure.message())
+    }
+
+    /// Shows on the issues what this run found, and settles what earlier ones left there. Nothing is carried out without it.
+    #[unconfined]
+    fn track(&self, units: &mut [UnitWork], planned: &Planned) -> Outcome<Tracking> {
+        self.track_all(units, planned).map_err(|failure| {
+            self.warn("the issues couldn't be synced; nothing executes this run", vec![("error", Json::text(failure.message()))]);
+            failure
+        })
+    }
+
+    #[unconfined]
+    fn track_all(&self, units: &mut [UnitWork], planned: &Planned) -> Outcome<Tracking> {
+        let (look, desk) = (planned.look, &self.desk);
+        let found = look.found();
+        let mut is_complete = found.gaps.is_empty();
+        let mut ready = Vec::new();
+        let mut causes: Ordered<String> = Ordered::new();
+        for own in units.iter_mut() {
+            let unit = own.unit.clone();
+            match own.planned(|unit| look.plan(unit)) {
+                Ok(plan) => {
+                    let matching = planned.open.matching(&plan, Some(&unit))?;
+                    let whole = matching.iter().find(|recorded| decision_id(&recorded.plan) == decision_id(&plan));
+                    let pull_request = whole.map(|recorded| PullRequestLink { number: recorded.own.number, url: recorded.own.url.clone() });
+                    ready.push(PlannedUnit { unit, plan, pull_request });
+                }
+                Err(failure) => {
+                    // Its findings stay on their issues, and no issue is closed because of it.
+                    is_complete = false;
+                    for key in own.packages() {
+                        causes.get_or_add(&key, || planning_cause(failure.message()));
+                    }
+                    self.warn("a unit can't be planned for its issue", vec![("topic", Json::text(&unit.topic)), ("error", Json::text(failure.message()))]);
+                }
+            }
+        }
+        let assessment = assessment_of(&AssessmentInputs {
+            base: desk.base(),
+            sha: &self.publication().copy.head,
+            is_complete,
+            observations: look.observations()?,
+            units: &ready,
+            blocked: &planned.selection.blocked,
+            planning_causes: &causes,
+            undecided: &undecided_causes(found, planned.selection),
+            waits: look.waits(),
+            now: self.now,
+        });
+        let sync = sync_issues(desk, &assessment)?;
+        let recovered = desk.recover_attempts(&sync.tracked, &assessment)?;
+        if !recovered.is_empty() {
+            // An attempt may have its pull request only since now.
+            planned.open.early.forget();
+        }
+        for note in sync.notes.iter().chain(&recovered) {
+            self.warn("issues", vec![("note", Json::text(note))]);
+        }
+        let tracking = Tracking { assessment, sync };
+        tracking.notice_inactive_labels(desk)?;
+        Ok(tracking)
+    }
+
+    /// Closes the drafts taken early whose versions have all waited by now, as a review does. This run plans that work again,
+    /// and otherwise it would open a second pull request beside each. One that can't be closed stays as it is.
+    #[unconfined]
+    fn without_waited(&self, own: &[PullRequest], tracking: &Tracking, waits: &Waits, early: &EarlyPullRequests) -> Outcome<Kept> {
+        let mut kept = Kept { own: Vec::new(), stuck: BTreeSet::new() };
+        for own in own {
+            let Some((issue, attempt)) = waited_attempt(own, tracking, waits).filter(|_| own.is_draft) else {
+                kept.own.push(own.clone());
+                continue;
+            };
+            match self.retire(own) {
+                Ok(true) => {
+                    early.remember(own.number, false);
+                    // If this fails, the next run ends it by its pull request.
+                    if let Err(failure) = self.desk.settle_attempt(issue, &attempt, AttemptChange::ended(AttemptOutcome::PrClosed), Some(&tracking.assessment)) {
+                        self.warn("a retired PR's attempt couldn't be ended; the next run ends it", vec![("pr", Json::whole(own.number)), ("error", Json::text(failure.message()))]);
+                    }
+                }
+                Ok(false) => kept.own.push(own.clone()),
+                Err(failure) => {
+                    self.warn("a PR taken early couldn't be retired; it stays as it is this run, and its packages wait", vec![("pr", Json::whole(own.number)), ("error", Json::text(failure.message()))]);
+                    kept.stuck.extend(plan_of(&own.body, self.publication().records.machine)?.map_or(Vec::new(), |plan| plan.packages.clone()));
+                    kept.own.push(own.clone());
+                }
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Whether it's closed now. One that a person pushed to, or marked as ready, isn't touched.
+    #[unconfined]
+    fn retire(&self, own: &PullRequest) -> Outcome<bool> {
+        let publication = self.publication();
+        if !matches!(publication.records.ownership(own)?, Ownership::Ours(_)) {
+            return Ok(false);
+        }
+        let comment = "Every version this PR was taken early for is now past the release-age wait. secure-it retires this draft: this run plans that work again from the base branch, with fresh checks.";
+        publication.close_and_delete(own.number, &own.head_sha, comment, true).or_else(|failure| {
+            // It may have been closed even so, with only what comes after that undone.
+            let is_closed = publication.github.pull_request(&publication.records.repo, own.number).is_ok_and(|now| !now.is_open);
+            if is_closed { Ok(true) } else { Err(failure) }
+        })
+    }
+}
+
+/// The issue and the attempt of a pull request taken early, when all that its grant covers has waited. The issue says what
+/// was early, and not the gate's cooldown, which holds nothing for a version that's only new where it arrives.
+#[unconfined]
+fn waited_attempt(own: &PullRequest, tracking: &Tracking, waits: &Waits) -> Option<(u64, String)> {
+    let number = tracked_by(&own.body)?.issue;
+    let record = &tracking.sync.tracked.iter().find(|tracked| tracked.issue.number == number)?.record;
+    let attempt = record.attempts.iter().find(|attempt| attempt.pull_request == Some(own.number) && attempt.outcome.is_none())?;
+    let grant = record.grant.as_ref().filter(|grant| grant.label_event_id == attempt.grant_event_id)?;
+    if waits.young(&grant.young).is_empty() { Some((number, attempt.id.clone())) } else { None }
+}
+
+fn summary(outcome: &str, found: &Found, notes: &[String], errors: Vec<String>) -> Object {
+    let mut result = Object::of(vec![("outcome", Json::text(outcome)), ("gaps", Json::count(found.gaps.len()))]);
+    if !notes.is_empty() {
+        result.set("notes", list_of(notes));
+    }
+    // A check that failed isn't a refusal, so the run shows as one with errors.
+    if !errors.is_empty() {
+        result.set("errors", list_of(&distinct(errors)));
+    }
+    result
+}
+
+fn blocked_json(blocked: &[BlockedPackages]) -> Json {
+    Json::List(blocked.iter().map(|own| Json::Object(Object::of(vec![("packages", list_of(&own.packages)), ("reasons", list_of(&own.reasons))]))).collect())
+}
+
+/// Each package that a check left undecided, with which check. They keep the open pull requests that move them.
+fn undecided_checks(found: &Found, selection: &Selection) -> Vec<(String, String)> {
+    let mut checks: Vec<(String, String)> = Vec::new();
+    for fix in found.fixes.iter().filter(|fix| matches!(fix.outcome, FixOutcome::Undecided(_))) {
+        checks.push((fix.from.package.key(), if fix.carries.is_some() { "carrier move" } else { "publisher identity" }.to_string()));
+    }
+    for set in &selection.undecided {
+        checks.extend(set.packages.iter().map(|key| (key.clone(), "direct-peer set".to_string())));
+    }
+    checks
+}
+
+/// What failed for each of those packages, for its issue. What a carrier brings waits with it.
+fn undecided_causes(found: &Found, selection: &Selection) -> Ordered<String> {
+    let mut causes: Vec<(String, String)> = Vec::new();
+    for fix in &found.fixes {
+        if let FixOutcome::Undecided(why) = &fix.outcome {
+            let ecosystem: Ecosystem = fix.from.ecosystem();
+            let carried = fix.carries.iter().flatten().map(|carried| carried_key(ecosystem, &carried.name));
+            causes.extend([fix.from.package.key()].into_iter().chain(carried).map(|key| (key, planning_cause(why))));
+        }
+    }
+    for set in &selection.undecided {
+        causes.extend(set.packages.iter().map(|key| (key.clone(), planning_cause(&set.reason))));
+    }
+    let mut joined = Ordered::new();
+    for (key, causes) in by_package(causes).into_entries() {
+        joined.set(&key, causes.join("; "));
+    }
+    joined
+}

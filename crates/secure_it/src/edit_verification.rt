@@ -1,0 +1,194 @@
+//! Verifying an edit, with the two retries that a refusal allows: the agent is asked once more for the same plan, with what
+//! was refused; and then once for the plan without the packages that the problems name. Malware is never reduced, nor is a
+//! cause guessed that no problem names.
+
+use agent::log::{Level, Log};
+use data::failure::Outcome;
+use data::ordered::Ordered;
+use gate::cooldown::Cooldown;
+use gate::package::PackageVersion;
+use gate::shape::list_of;
+use tool_runtime::publication_text::Content;
+
+use crate::hands::{Answer, Details, Hands, Mode};
+use crate::issue_model::YoungVersion;
+use crate::plan::{ChangePlan, OmittedMoves};
+use crate::retry::{named_problems, retry_without_named, ProblemMoves};
+use crate::verify::Verification;
+
+/// An attempt that the agent did, before it's verified.
+#[derive(Clone, Copy)]
+pub struct Attempted<'a> {
+    pub plan: &'a ChangePlan,
+    pub content: &'a Content,
+    pub npm_files: &'a Ordered<String>,
+}
+
+/// What the decision's issue allows. Each question is asked right before the retry that it's about, and gives why it can't
+/// be done now.
+pub trait Allowance {
+    /// The young versions that may be taken, besides those of the packages that the base trusts.
+    fn young(&self) -> &[PackageVersion];
+    /// Those of a `take-early` that are still young, for the warning.
+    fn granted(&self) -> &[YoungVersion];
+    /// Whether the agent may be asked again at all. A review's adaptation would be lost by going back to the base.
+    fn asks_again(&self) -> bool;
+    fn against_again(&self) -> Outcome<Option<String>>;
+    fn against_less(&self) -> Outcome<Option<String>>;
+}
+
+/// Why it stopped without a verdict.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum Stop {
+    /// A retry can't be done now.
+    Deferred(String),
+    /// It takes these young versions, which nothing allows. Nothing else is run with them.
+    Unplanned(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Verified {
+    /// What was verified last, with what it holds.
+    pub plan: ChangePlan,
+    pub content: Content,
+    pub problems: Vec<String>,
+    pub named: Vec<ProblemMoves>,
+    pub left_out: Vec<OmittedMoves>,
+    /// What was refused in the first attempt, when the agent was asked again.
+    pub rejected: Option<Vec<String>>,
+    pub stop: Option<Stop>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Verifier<'a> {
+    pub hands: &'a dyn Hands,
+    pub allowance: &'a dyn Allowance,
+    pub log: &'a dyn Log,
+}
+
+/// What a second attempt came to.
+enum Again {
+    Verified(Content, Verification),
+    /// It never got to be verified, and why.
+    Unverified(String),
+}
+
+impl Verifier<'_> {
+    #[unconfined]
+    pub fn verify(&self, first: &Attempted) -> Outcome<Verified> {
+        let plan = first.plan;
+        let seen = self.hands.verify(plan, Some(first.npm_files))?;
+        let mut result = Verified { plan: plan.clone(), content: first.content.clone(), problems: seen.problems.clone(), named: Vec::new(), left_out: plan.left_out.clone(), rejected: None, stop: None };
+        if self.is_over(&mut result, &seen) {
+            return Ok(result);
+        }
+        let mut unverified = None;
+        if self.allowance.asks_again() {
+            if let Some(why) = self.allowance.against_again()? {
+                result.stop = Some(Stop::Deferred(why));
+                return Ok(result);
+            }
+            self.warn("asking the agent again with the verification's refusal", "problems", &result.problems);
+            result.rejected = Some(result.problems.clone());
+            let details = Details { rejected: result.rejected.clone(), ..Details::default() };
+            match self.again(plan, &details).unwrap_or_else(|failure| Again::Unverified(format!("the attempt failed: {}", failure.message()))) {
+                Again::Verified(content, seen) => {
+                    result.content = content;
+                    result.problems = seen.problems.clone();
+                    if self.is_over(&mut result, &seen) {
+                        return Ok(result);
+                    }
+                }
+                Again::Unverified(why) => {
+                    self.warn("asking again didn't reach a verification", "why", &[why.clone()]);
+                    unverified = Some(why);
+                }
+            }
+        }
+        self.reduce(&mut result)?;
+        // What stopped the second attempt only matters when nothing passed.
+        if let Some(why) = unverified.filter(|_| !result.problems.is_empty()) {
+            result.problems.push(format!("asked again with that refusal, {}", why));
+        }
+        Ok(result)
+    }
+
+    /// Tries `result`'s plan without the packages that its problems name.
+    #[unconfined]
+    fn reduce(&self, result: &mut Verified) -> Outcome<()> {
+        let retry = retry_without_named(&result.plan, &result.problems);
+        result.named = retry.named.clone();
+        result.left_out = retry.left_out.clone();
+        let Some(plan) = retry.plan.clone() else {
+            return Ok(());
+        };
+        if let Some(why) = self.allowance.against_less()? {
+            result.stop = Some(Stop::Deferred(why));
+            return Ok(());
+        }
+        let left: Vec<String> = result.left_out.iter().flat_map(|left| left.moves.iter().map(|own| own.key())).collect();
+        self.warn("retrying the routine without named package groups", "leftOut", &left);
+        let again = match self.again(&plan, &Details::default()) {
+            // Without a second attempt there's no earlier refusal to keep.
+            Err(failure) if result.rejected.is_none() => return Err(failure),
+            Err(failure) => Again::Unverified(format!("retry failed: {}", failure.message())),
+            Ok(Again::Unverified(why)) => Again::Unverified(format!("retry could not apply: {}", why)),
+            Ok(verified) => verified,
+        };
+        result.left_out = plan.left_out.clone();
+        result.plan = plan;
+        match again {
+            Again::Unverified(why) => result.problems = vec![why],
+            Again::Verified(content, seen) => {
+                result.content = content;
+                result.problems = seen.problems.clone();
+                if !self.is_over(result, &seen) {
+                    result.named.extend(named_problems(&result.plan, &seen.problems));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn again(&self, plan: &ChangePlan, details: &Details) -> Outcome<Again> {
+        self.hands.start_over()?;
+        let edit = self.hands.apply(plan, Mode::Apply, details)?;
+        Ok(match &edit.answer {
+            Answer::Refused(why) => Again::Unverified(format!("the agent couldn't apply: {}", why)),
+            Answer::Applied(content) => Again::Verified(content.clone(), self.hands.verify(plan, Some(&edit.npm_files))?),
+        })
+    }
+
+    /// Whether there's nothing left to try: it passed, or it takes something that it may not.
+    #[unconfined]
+    fn is_over(&self, result: &mut Verified, seen: &Verification) -> bool {
+        let unplanned = self.unplanned(seen.cooldown.as_ref());
+        if !unplanned.is_empty() {
+            result.stop = Some(Stop::Unplanned(unplanned));
+            return true;
+        }
+        if seen.problems.is_empty() {
+            self.record_holds(&mut result.plan, seen.cooldown.as_ref());
+            return true;
+        }
+        false
+    }
+
+    fn unplanned(&self, cooldown: Option<&Cooldown>) -> Vec<String> {
+        let held = cooldown.into_iter().flat_map(|cooldown| cooldown.held.iter());
+        held.filter(|held| !self.hands.trusts(&held.version.package) && !self.allowance.young().contains(&held.version)).map(|held| held.version.label()).collect()
+    }
+
+    /// Both come from this verification alone, whatever an earlier one recorded.
+    #[unconfined]
+    fn record_holds(&self, plan: &mut ChangePlan, cooldown: Option<&Cooldown>) {
+        let held = cooldown.map_or(Vec::new(), |cooldown| cooldown.held.clone());
+        plan.granted = self.allowance.granted().iter().filter(|young| !held.iter().any(|held| held.version == young.version)).cloned().collect();
+        plan.cooldown = self.hands.described(&held);
+    }
+
+    fn warn(&self, what: &str, field: &'static str, texts: &[String]) {
+        self.log.write(Level::Warn, &format!("secure-it: {}", what), vec![(field, list_of(texts))]);
+    }
+}

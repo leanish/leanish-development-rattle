@@ -1,0 +1,400 @@
+//! What would resolve without some security floors, tried on a copy of the base. The repository's own code only runs there,
+//! under the agent's sandbox.
+
+use std::collections::BTreeSet;
+
+use data::failure::{fail, Outcome};
+use data::json::Json;
+use data::moment::Moment;
+use data::ordered::Ordered;
+use gate::findings::{compare, findings_of, Finding, Located};
+use gate::floors::{override_at, Floor, Selector, FLOORS_PATH};
+use gate::gate::{inventory_problems, strict_sources, Settings};
+use gate::inventory::{self, Inventory, MissingLockfile, NpmLockfile, TreeSources};
+use gate::npm_lock::{bundle_problems, locked_packages};
+use gate::package::PackageVersion;
+use gate::policy;
+use gate::snapshot::{Scanner, Snapshot};
+use gate::tree::{Tree, WorkingTree};
+use platform::files;
+use platform::paths;
+use tool_runtime::inventories::Inventories;
+use tool_runtime::local_files::{check_local, is_safe, remove_local, write_local};
+use tool_runtime::manifests::object_in;
+
+use crate::floor_gradle::{gradle_floors, inventory_without};
+use crate::floor_removal::{findings_on, package_of, without_overrides, without_records, RemovalProbe};
+use crate::npm_copy::{is_there, other_lockfile, NpmCopy};
+
+#[derive(Clone, Copy)]
+pub struct FloorProbe<'a> {
+    pub base: &'a dyn Tree,
+    /// npm in a new copy of the base, which the probe writes on.
+    pub npm: NpmCopy<'a>,
+    /// Those of that copy.
+    pub inventories: &'a dyn Inventories,
+    pub scanner: &'a dyn Scanner,
+    pub now: Moment,
+}
+
+impl FloorProbe<'_> {
+    #[unconfined]
+    pub fn probe(&self, floors: &[Floor]) -> Outcome<RemovalProbe> {
+        let mut files = self.declarations_without(floors)?;
+        for (path, text) in files.entries() {
+            write_local(self.npm.root, path, text)?;
+        }
+        let sources = strict_sources(self.base)?;
+        let mut unlocked: Vec<NpmLockfile> = Vec::new();
+        for (manifest, text) in files.clone().entries().iter().filter(|(path, _)| path != FLOORS_PATH) {
+            let beside: Vec<&String> = sources.lockfiles.iter().filter(|path| paths::parent(path) == paths::parent(manifest)).collect();
+            let [lockfile] = beside.as_slice() else {
+                return fail(format!("{}: floor removal requires exactly one configured sibling npm lockfile", manifest));
+            };
+            unlocked.push(self.resolve_npm(lockfile)?);
+            if files::read_text(&self.npm.file(manifest))? != *text {
+                return fail(format!("{}: npm rewrote the planned manifest", manifest));
+            }
+            files.set(lockfile, self.read(lockfile)?);
+        }
+        let copy = WorkingTree::new(self.npm.root);
+        let gradle = inventory_without(floors, &copy, self.inventories)?;
+        // A build may write dependency files, so they're read again once all of the repository's code is done.
+        for (path, expected) in files.entries() {
+            if copy.read(path)?.as_ref() != Some(expected) {
+                return fail(format!("{}: the unlocked build changed the computed npm/floor bytes", path));
+            }
+        }
+        let settings = Settings::read(self.base)?;
+        let builds = if gradle.is_some() { sources.gradle_builds.clone() } else { Vec::new() };
+        let mut all = inventory::read(&copy, &TreeSources { gradle_builds: builds, ..sources.clone() }, MissingLockfile::Failure, gradle.as_ref())?;
+        all.npm.extend(unlocked.iter().map(|lock| NpmLockfile { path: format!("{} resolved from scratch", lock.path), ..lock.clone() }));
+        let mut problems = inventory_problems(&all, &settings.config);
+        let packages: Vec<Located> = all.located().into_iter().filter(|own| floors.iter().any(|floor| package_of(floor) == own.version.package)).collect();
+        let snapshot = self.scanner.scan(&versions_of(&packages), &[])?;
+        let mut findings = findings_of(&packages, &snapshot)?;
+        problems.extend(snapshot.gaps.iter().cloned());
+        // That's already enough to keep a floor, whatever the wider lookup says.
+        if problems.is_empty() && !floors.iter().any(|floor| !findings_on(floor, &findings).is_empty()) {
+            let judged = self.judge_unlocked(&sources.lockfiles, &unlocked, floors, &settings)?;
+            findings.extend(judged.recorded.iter().cloned());
+            problems = judged.problems.clone();
+        }
+        Ok(RemovalProbe { files: files.into_entries(), findings, problems })
+    }
+
+    /// The floors' file and the manifests, without `floors`.
+    fn declarations_without(&self, floors: &[Floor]) -> Outcome<Ordered<String>> {
+        let Some(record) = self.base.read(FLOORS_PATH)? else {
+            return fail("floor removal needs recorded security floors".to_string());
+        };
+        if floors.iter().any(|floor| !is_safe(&floor.declared_in)) {
+            return fail("unsafe floor declaration path".to_string());
+        }
+        let mut by_manifest: Ordered<Vec<Floor>> = Ordered::new();
+        for floor in floors {
+            let Selector::Overrides(selected) = &floor.selector else {
+                continue;
+            };
+            let file = &floor.declared_in;
+            if paths::name(file) != "package.json" {
+                return fail("npm security floors must be declared in package.json".to_string());
+            }
+            let Some(text) = self.base.read(file)? else {
+                return fail(format!("floor declaration {} is missing", file));
+            };
+            let manifest = object_in(&text, file)?;
+            if selected.iter().any(|path| override_at(manifest.get("overrides"), path).is_none()) {
+                return fail(format!("{}: the recorded override is absent", floor.package));
+            }
+            by_manifest.get_or_add(file, || Vec::new()).push(floor.clone());
+        }
+        let mut files = Ordered::new();
+        files.set(FLOORS_PATH, without_records(&record, floors)?);
+        for (path, removed) in by_manifest.entries() {
+            files.set(path, without_overrides(&self.base.read(path)?.unwrap_or_default(), removed)?);
+        }
+        Ok(files)
+    }
+
+    #[unconfined]
+    fn read(&self, path: &str) -> Outcome<String> {
+        check_local(self.npm.root, path)?;
+        files::read_text(&self.npm.file(path))
+    }
+
+    /// Resolves twice without the overrides. What's published keeps the base's own lockfile, only without them: one made
+    /// from scratch would move every direct dependency that has something newer. That other one is given back, to be judged:
+    /// the base's lockfile can hold a fixed copy that npm wouldn't pick by itself, such as when `latest` is an affected
+    /// version, and the next one made from scratch would bring the affected one back.
+    #[unconfined]
+    fn resolve_npm(&self, lockfile: &str) -> Outcome<NpmLockfile> {
+        let (root, folder, other) = (self.npm.root, paths::parent(lockfile), other_lockfile(lockfile)?);
+        // Without it, npm would make one from scratch, and that isn't what gets published.
+        if !is_there(&self.npm.file(lockfile))? {
+            return fail(format!("{}: floor removal needs the configured lockfile", lockfile));
+        }
+        let committed = self.read(lockfile)?;
+        remove_local(root, &other)?;
+        self.npm.check_excludes(&folder, "trusted-package exclusions in a floor proof")?;
+        remove_local(root, lockfile)?;
+        self.npm.resolve(&folder, "install", &[])?;
+        // Without a lockfile, npm writes this one whichever is configured.
+        let written = paths::join(&[&folder, "package-lock.json"]);
+        let unlocked = Json::parse(&self.read(&written)?)?;
+        remove_local(root, &written)?;
+        write_local(root, lockfile, &committed)?;
+        self.npm.resolve(&folder, "install", &[])?;
+        if is_there(&self.npm.file(&other))? {
+            return fail(format!("npm wrote {} next to the configured {}", other, lockfile));
+        }
+        Ok(NpmLockfile { path: lockfile.to_string(), packages: locked_packages(&unlocked)?, bundle_problems: bundle_problems(&unlocked)? })
+    }
+
+    /// What the lockfiles made from scratch would bring the next time. The findings on a version that the base doesn't have
+    /// inherit nothing, unlike the gate's: at worst that keeps a floor.
+    #[unconfined]
+    fn judge_unlocked(&self, lockfiles: &[String], unlocked: &[NpmLockfile], floors: &[Floor], settings: &Settings) -> Outcome<Judged> {
+        if unlocked.is_empty() {
+            return Ok(Judged { recorded: Vec::new(), problems: Vec::new() });
+        }
+        let before = inventory::read(self.base, &TreeSources { lockfiles: lockfiles.to_vec(), gradle_builds: Vec::new() }, MissingLockfile::Failure, None)?.npm.clone();
+        let after = before.iter().map(|lock| unlocked.iter().find(|fresh| fresh.path == lock.path).unwrap_or(lock).clone()).collect();
+        let located = |npm: Vec<NpmLockfile>| Inventory { npm, ..Inventory::default() }.located();
+        let (base, head) = (located(before), located(after));
+        let snapshot = self.scanner.scan(&[versions_of(&base), versions_of(&head)].concat(), &[])?;
+        let is_recorded = |finding: &Finding| floors.iter().any(|floor| !findings_on(floor, std::slice::from_ref(finding)).is_empty());
+        let (recorded, others): (Vec<Finding>, Vec<Finding>) = findings_of(&head, &snapshot)?.into_iter().partition(|finding| is_recorded(finding));
+        let known: BTreeSet<String> = base.iter().map(|own| own.version.key()).collect();
+        let (known, new): (Vec<Finding>, Vec<Finding>) = others.into_iter().partition(|finding| known.contains(&finding.version.key()));
+        let mut failures = self.failures(&[], &new, settings, &snapshot);
+        failures.extend(self.failures(&findings_of(&base, &snapshot)?, &known, settings, &snapshot));
+        Ok(Judged { recorded, problems: failures.into_iter().map(|failure| format!("npm without the lockfile: {}", failure)).collect() })
+    }
+
+    fn failures(&self, before: &[Finding], after: &[Finding], settings: &Settings, snapshot: &Snapshot) -> Vec<String> {
+        policy::of_comparison(&compare(before, after), &settings.exceptions, snapshot, &self.now.day()).failures.clone()
+    }
+}
+
+#[derive(Drop)]
+struct Judged {
+    /// Those that a removed floor was there to prevent.
+    recorded: Vec<Finding>,
+    problems: Vec<String>,
+}
+
+fn versions_of(packages: &[Located]) -> Vec<PackageVersion> {
+    packages.iter().map(|own| own.version.clone()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::Mutex;
+
+    use platform::files::TemporaryFolder;
+    use tool_runtime::gradle_reference::GradleTransform;
+    use tool_runtime::inventories::OverlayFile;
+
+    use crate::fake::{advisory, copy_of, done, floor, texts, Files, NpmMachine, NpmRun};
+    use crate::floor_removal::select_removals;
+    use gate::gradle::GradleInventory;
+    use gate::snapshot::Gathered;
+
+    const MANIFEST: &str = r#"{"scripts":{"test":"vitest"},"dependencies":{"parent":"^1.0.0"}}"#;
+    const NEW: &str = r#""node_modules/parent":{"version":"1.1.0"},"node_modules/lib":{"version":"2.1.0"}"#;
+
+    /// Finds an advisory from its nth look on.
+    #[derive(Drop)]
+    struct Advisories {
+        affected: &'static [(&'static str, &'static str)],
+        since: usize,
+        gap: Option<&'static str>,
+        looks: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl Scanner for Advisories {
+        fn scan(&self, versions: &[PackageVersion], _candidates: &[PackageVersion]) -> Outcome<Snapshot> {
+            let mut looks = self.looks.lock();
+            looks.push(versions.iter().map(|version| version.label()).collect());
+            let mut gathered = Gathered { gaps: self.gap.iter().map(|gap| gap.to_string()).collect(), ..Gathered::default() };
+            for version in versions {
+                let own = self.affected.iter().filter(|(label, _)| looks.len() >= self.since && *label == version.label());
+                gathered.affecting.insert(version.key(), own.map(|(_, id)| advisory(id)).collect());
+            }
+            Ok(Snapshot::new(gathered))
+        }
+    }
+
+    fn finds(affected: &'static [(&'static str, &'static str)]) -> Advisories {
+        Advisories { affected, since: 1, gap: None, looks: Mutex::new(Vec::new()) }
+    }
+
+    #[derive(Drop)]
+    struct NoGradle;
+
+    impl Inventories for NoGradle {
+        fn of_commit(&self, _tree: &dyn Tree, _transform: Option<&GradleTransform>, _overlay: &[OverlayFile]) -> Outcome<Option<GradleInventory>> {
+            panic!()
+        }
+
+        fn of_working_tree(&self, _tree: &dyn Tree, _transform: Option<&GradleTransform>) -> Outcome<Option<GradleInventory>> {
+            panic!()
+        }
+    }
+
+    #[derive(Drop)]
+    struct Repository {
+        folder: TemporaryFolder,
+        base: Files,
+        npm: NpmMachine,
+        excluded: Vec<String>,
+    }
+
+    fn lock_with(packages: &str) -> String {
+        format!(r#"{{"lockfileVersion":3,"packages":{{"":{{"dependencies":{{"parent":"^1.0.0"}}}},{}}}}}"#, packages)
+    }
+
+    impl Repository {
+        /// `lib` has a floor at 1.0.0 in the root's manifest, and there may be another lockfile in `tools`.
+        fn new(lockfile: &str, other: Option<&str>, resolve: fn(&NpmRun) -> Result<String, String>) -> Repository {
+            let configured = if other.is_some() { format!(r#""{}","tools/package-lock.json""#, lockfile) } else { format!("\"{}\"", lockfile) };
+            let own = Json::List(vec![crate::floor_removal::recorded(&own_floor())]).compact();
+            let mut files = vec![
+                (FLOORS_PATH, format!(r#"{{"floors":{}}}"#, own)),
+                ("package.json", MANIFEST.replace("}}", r#"},"overrides":{"lib":"1.0.0"}}"#)),
+                (lockfile, lock_with(r#""node_modules/lib":{"version":"1.0.0"}"#)),
+                (".github/supply-chain.json", format!(r#"{{"npm":{{"lockfiles":[{}]}}}}"#, configured)),
+            ];
+            files.extend(other.map(|packages| ("tools/package-lock.json", lock_with(packages))));
+            let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (*path, text.as_str())).collect();
+            Repository { folder: copy_of(&files), base: Files::of(&files), npm: NpmMachine::new(resolve), excluded: Vec::new() }
+        }
+
+        fn probe(&self, scanner: &Advisories, floors: &[Floor]) -> Outcome<RemovalProbe> {
+            let npm = NpmCopy { machine: &self.npm, root: self.folder.path(), release_age_days: 7, excluded: &self.excluded };
+            FloorProbe { base: &self.base, npm, inventories: &NoGradle, scanner, now: Moment::read("2026-01-31T00:00:00Z").unwrap() }.probe(floors)
+        }
+
+        fn retained(&self, scanner: &Advisories) -> Vec<String> {
+            let found = done(self.probe(scanner, &[own_floor()]));
+            select_removals(&[own_floor()], |_| -> Outcome<RemovalProbe> { Ok(found.clone()) }, |_| -> Option<String> { None }).notes.clone()
+        }
+    }
+
+    fn own_floor() -> Floor {
+        floor("npm", "lib", r#"[["lib"]]"#)
+    }
+
+    /// From scratch it takes `lib` 2.0.5, and otherwise 2.1.0.
+    fn older_from_scratch(run: &NpmRun) -> Result<String, String> {
+        Ok(if run.turn == 1 { r#""node_modules/parent":{"version":"1.2.0"},"node_modules/lib":{"version":"2.0.5"}"# } else { NEW }.to_string())
+    }
+
+    #[test]
+    fn publishes_the_bases_lockfile_without_the_override() {
+        for lockfile in ["package-lock.json", "npm-shrinkwrap.json"] {
+            let mut repository = Repository::new(lockfile, None, |run| {
+                assert!(!run.manifest.compact().contains("overrides"));
+                // First there's no lockfile at all, and then the base's own.
+                assert_eq!(run.version_at("node_modules/lib"), if run.turn == 1 { None } else { Some("1.0.0".to_string()) });
+                Ok(NEW.to_string())
+            });
+            repository.excluded = texts(&["@mine/*"]);
+            // A stale one of the other kind can't take part.
+            done(write_local(repository.folder.path(), &done(other_lockfile(lockfile)), "stale"));
+            let scanner = finds(&[]);
+            let found = done(repository.probe(&scanner, &[own_floor()]));
+            assert_eq!(found.files.iter().map(|(path, _)| path.clone()).collect::<Vec<String>>(), texts(&[FLOORS_PATH, "package.json", lockfile]));
+            assert_eq!((found.files[0].1.as_str(), found.files[1].1.as_str()), (r#"{"floors":[]}"#, MANIFEST));
+            assert!(found.files[2].1.contains("2.1.0") && found.problems.is_empty() && found.findings.is_empty());
+            let install = "install --package-lock-only --ignore-scripts --no-audit --no-fund --min-release-age=7 --min-release-age-exclude=@mine/*";
+            assert_eq!(repository.npm.ran(), texts(&["--version", install, install]));
+            assert_eq!(scanner.looks.lock().len(), 2);
+        }
+    }
+
+    #[test]
+    fn judges_what_npm_takes_from_scratch_too() {
+        let repository = Repository::new("package-lock.json", None, older_from_scratch);
+        assert_eq!(repository.retained(&finds(&[("lib@2.0.5", "CVE-2026-12345")])), texts(&["lib in package.json: floor retained (without it, lib@2.0.5 can be resolved, which has CVE-2026-12345)"]));
+        // Also when only the wider look finds it.
+        let repository = Repository::new("package-lock.json", None, older_from_scratch);
+        let late = Advisories { since: 2, ..finds(&[("lib@2.0.5", "CVE-2026-12345")]) };
+        assert_eq!(repository.retained(&late).len(), 1);
+        for (affected, shown) in [(&[("lib@2.0.5", "CVE-2026-99999")], "lib@2.0.5: CVE-2026-99999"), (&[("parent@1.2.0", "CVE-2026-77777")], "parent@1.2.0: CVE-2026-77777")] {
+            let found = done(Repository::new("package-lock.json", None, older_from_scratch).probe(&finds(affected), &[own_floor()]));
+            assert!(found.problems.len() == 1 && found.problems[0].starts_with(&format!("npm without the lockfile: new: {}", shown)));
+        }
+    }
+
+    #[test]
+    fn a_finding_that_the_base_already_has_does_not_keep_the_floor() {
+        let with = |other: &str, affected: &'static [(&'static str, &'static str)]| {
+            let repository = Repository::new("package-lock.json", Some(other), older_from_scratch);
+            let scanner = finds(affected);
+            let found = done(repository.probe(&scanner, &[own_floor()]));
+            (found.problems.len(), scanner.looks.lock().last().unwrap().clone())
+        };
+        assert_eq!(with(r#""node_modules/lib":{"version":"2.0.5"}"#, &[("lib@2.0.5", "CVE-2026-99999")]).0, 0);
+        // One on another version isn't inherited, though the gate would.
+        assert_eq!(with(r#""node_modules/parent":{"version":"1.1.0"}"#, &[("parent@1.1.0", "CVE-2026-7777"), ("parent@1.2.0", "CVE-2026-7777")]).0, 1);
+        let (_, mut looked) = with(r#""node_modules/untouched":{"version":"1.0.0"}"#, &[]);
+        looked.sort();
+        assert_eq!(looked, texts(&["lib@1.0.0", "lib@2.0.5", "parent@1.2.0", "untouched@1.0.0", "untouched@1.0.0"]));
+    }
+
+    #[test]
+    fn what_can_not_be_told_keeps_the_floor() {
+        let repository = Repository::new("package-lock.json", None, |run| {
+            Ok(if run.turn == 1 { r#""node_modules/parent":{"version":"1.2.0","bundleDependencies":["lib"]},"node_modules/lib":{"version":"2.1.0"}"# } else { NEW }.to_string())
+        });
+        let found = done(repository.probe(&finds(&[]), &[own_floor()]));
+        assert!(found.problems.len() == 1 && found.problems[0].starts_with("package-lock.json resolved from scratch: node_modules/parent ships lib"));
+        let gap = Advisories { gap: Some("unreadable repository advisory"), ..finds(&[]) };
+        let found = done(Repository::new("package-lock.json", None, |_| Ok(NEW.to_string())).probe(&gap, &[own_floor()]));
+        assert_eq!(found.problems, texts(&["unreadable repository advisory"]));
+        assert_eq!(gap.looks.lock().len(), 1);
+    }
+
+    fn refusal(repository: &Repository, floors: &[Floor]) -> String {
+        repository.probe(&finds(&[]), floors).unwrap_err().message().to_string()
+    }
+
+    #[test]
+    fn stops_when_npm_does_something_else() {
+        let missing = Repository::new("package-lock.json", None, |_| Ok(NEW.to_string()));
+        done(remove_local(missing.folder.path(), "package-lock.json"));
+        assert_eq!(refusal(&missing, &[own_floor()]), "package-lock.json: floor removal needs the configured lockfile");
+        assert!(missing.npm.ran().is_empty());
+        let stray = Repository::new("npm-shrinkwrap.json", None, |run| {
+            if run.turn == 2 {
+                done(write_local(&run.folder, "package-lock.json", "{}"));
+            }
+            Ok(NEW.to_string())
+        });
+        assert_eq!(refusal(&stray, &[own_floor()]), "npm wrote package-lock.json next to the configured npm-shrinkwrap.json");
+        let rewritten = Repository::new("package-lock.json", None, |run| {
+            done(write_local(&run.folder, "package.json", "{}"));
+            Ok(NEW.to_string())
+        });
+        assert_eq!(refusal(&rewritten, &[own_floor()]), "package.json: npm rewrote the planned manifest");
+        let failing = Repository::new("package-lock.json", None, |_| Err("no eligible version".to_string()));
+        assert_eq!(refusal(&failing, &[own_floor()]), "npm install in . failed: no eligible version");
+        let mut old = Repository::new("package-lock.json", None, |_| Ok(NEW.to_string()));
+        old.excluded = texts(&["@mine/*"]);
+        old.npm.version = "11.14.1";
+        assert!(refusal(&old, &[own_floor()]).contains("npm >= 11.17.0"));
+        assert_eq!(old.npm.ran(), texts(&["--version"]));
+    }
+
+    #[test]
+    fn refuses_a_floor_declared_elsewhere_before_anything_runs() {
+        let repository = Repository::new("package-lock.json", None, |_| Ok(NEW.to_string()));
+        assert_eq!(refusal(&repository, &[Floor { declared_in: "../package.json".to_string(), ..own_floor() }]), "unsafe floor declaration path");
+        assert_eq!(refusal(&repository, &[Floor { declared_in: "extra.json".to_string(), ..own_floor() }]), "npm security floors must be declared in package.json");
+        assert!(repository.npm.ran().is_empty());
+    }
+}

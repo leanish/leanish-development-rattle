@@ -4,7 +4,7 @@ use std::marker::Unconditional;
 use std::time::Instant;
 
 use data::failure::{fail, Failure, Outcome};
-use pattern::pattern;
+use pattern::{pattern, trim};
 use platform::files;
 use platform::machine::{Machine, Running};
 use platform::process::{Command, Environment, Event};
@@ -69,6 +69,20 @@ pub struct Captured {
     pub errors_tail: Option<String>,
 }
 
+/// Why a program gave no output.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct CaptureFailure {
+    pub failure: Failure,
+    /// Its last line of errors, maybe empty, when it ended with a failing code: it has no login or no quota left, say.
+    pub exit: Option<String>,
+}
+
+impl From<Failure> for CaptureFailure {
+    fn from(failure: Failure) -> CaptureFailure {
+        CaptureFailure { failure, exit: None }
+    }
+}
+
 /// Runs `command` within its time limit. `label` starts the failures' texts. `on_line` gets each line of its output,
 /// without the secrets, as it comes; also when the run then fails. All that it started is gone when this returns.
 #[unconfined]
@@ -78,7 +92,7 @@ pub fn capture<F: FnMut(&str) + Drop + Unconditional>(
     label: &str,
     redactor: &Redactor,
     mut on_line: F,
-) -> Outcome<Captured> {
+) -> Result<Captured, CaptureFailure> {
     let deadline = command.time_limit.map(|limit| Instant::now() + limit);
     let mut running = machine.start(&command.clone().alone()).map_err(|failure| not_started(command, label, failure))?;
     let mut output = Vec::new();
@@ -106,7 +120,7 @@ pub fn capture<F: FnMut(&str) + Drop + Unconditional>(
                     on_line(&redactor.redacted(&text));
                 }
                 let limit = command.time_limit.map_or(0, |limit| limit.as_millis());
-                return fail(format!("{}: '{}' did not return within {}ms", label, command.program, limit));
+                return Err(Failure::new(format!("{}: '{}' did not return within {}ms", label, command.program, limit)).into());
             }
         }
     }
@@ -118,8 +132,13 @@ pub fn capture<F: FnMut(&str) + Drop + Unconditional>(
     let errors = files::text_of(&errors);
     let errors_tail = redactor.redacted(tail(&errors));
     if code != Some(0) {
-        let code = code.map_or("null".to_string(), |code| code.to_string());
-        return fail(format!("{}: '{}' exited with code {}; stderr tail: {}", label, command.program, code, errors_tail));
+        // The last line is where one that repeats its input says why.
+        let reason = trim(trim(&redactor.redacted(&errors)).rsplit('\n').next().unwrap_or("")).to_string();
+        let shown = if reason.is_empty() { String::new() } else { format!(": {}", tail(&reason)) };
+        let ended = code.map_or("null".to_string(), |code| code.to_string());
+        let failure = Failure::new(format!("{}: '{}' exited with code {}{}; stderr tail: {}", label, command.program, ended, shown, errors_tail));
+        // One that a signal ended didn't say anything.
+        return Err(CaptureFailure { exit: code.map(|_| reason), failure });
     }
     Ok(Captured {
         output: redactor.redacted(&files::text_of(&output)),
@@ -213,7 +232,7 @@ mod tests {
         let command = Command::new("sh", &["-c", script]).with_input(input.as_bytes()).limited_to(Duration::from_millis(milliseconds));
         let mut lines = Vec::new();
         let outcome = capture(&ThisMachine::new(), &command, "Test", &secrets, |line| lines.push(line.to_string()));
-        (outcome.map(|captured| captured.output.clone()).map_err(|failure| failure.message().to_string()), lines)
+        (outcome.map(|captured| captured.output.clone()).map_err(|failed| format!("{:?} {}", failed.exit, failed.failure.message())), lines)
     }
 
     #[test]
@@ -228,7 +247,7 @@ mod tests {
     fn gives_lines_as_they_come_without_secrets() {
         let (outcome, lines) = ran("printf 'one\\ntw'; sleep 0.1; printf 'o tok-123\\nthree'; echo bad tok-123 >&2; exit 3", "", 20_000);
         assert_eq!(lines, texts(&["one", "two <redacted:TOKEN>", "three"]));
-        assert_eq!(outcome, Err("Test: 'sh' exited with code 3; stderr tail: bad <redacted:TOKEN>\n".to_string()));
+        assert_eq!(outcome, Err("Some(\"bad <redacted:TOKEN>\") Test: 'sh' exited with code 3: bad <redacted:TOKEN>; stderr tail: bad <redacted:TOKEN>\n".to_string()));
     }
 
     #[test]
@@ -239,7 +258,7 @@ mod tests {
 
     #[test]
     fn ends_what_takes_too_long_with_all_it_started() {
-        let late = Err("Test: 'sh' did not return within 1500ms".to_string());
+        let late = Err("None Test: 'sh' did not return within 1500ms".to_string());
         for script in ["echo $$; exec sleep 60", "sleep 60 & echo $!; wait", "sleep 60 & echo $!; exit 0"] {
             let (outcome, lines) = ran(script, "", 1500);
             assert_eq!(outcome, late);
@@ -269,7 +288,7 @@ mod tests {
     fn says_when_the_program_is_missing() {
         let command = Command::new("no-such-agent", &[]);
         let failure = capture(&ThisMachine::new(), &command, "Test", &Redactor::new(&[]), |_line| {}).unwrap_err();
-        assert_eq!(failure.message(), "Test: 'no-such-agent' not found on PATH — install the coding-agent CLI");
+        assert_eq!(failure.failure.message(), "Test: 'no-such-agent' not found on PATH — install the coding-agent CLI");
     }
 
     #[test]

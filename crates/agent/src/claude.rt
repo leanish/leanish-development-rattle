@@ -57,12 +57,13 @@ const PROXY_FOR_JAVA: &str = include_str!("proxy_for_java.zsh");
 pub fn run(machine: &dyn Machine, call: &Call<'_>) -> Ran {
     let started = Instant::now();
     let mut stream = ClaudeStream::new();
-    let mut has_started = false;
-    let reply = cleaned_run(machine, call, &mut stream, &mut has_started);
+    let mut progress = Progress::default();
+    let reply = cleaned_run(machine, call, &mut stream, &mut progress);
+    let exit = progress.exit.clone();
     let milliseconds = milliseconds_since(started);
     let requested_model = Some(call.model.to_string());
-    if !has_started {
-        return Ran { reply, usage: Usage::none(AGENT, requested_model, None, milliseconds) };
+    if !progress.has_started {
+        return Ran { reply, exit, usage: Usage::none(AGENT, requested_model, None, milliseconds) };
     }
     let used = stream.usage();
     let usage = Usage {
@@ -77,12 +78,18 @@ pub fn run(machine: &dyn Machine, call: &Call<'_>) -> Ran {
         quota: used.quota.clone(),
         gaps: used.gaps.clone(),
     };
-    Ran { reply, usage }
+    Ran { reply, exit, usage }
+}
+
+#[derive(Default, Drop)]
+struct Progress {
+    has_started: bool,
+    exit: Option<String>,
 }
 
 /// Runs it, and removes what the session saved in the user's home.
 #[unconfined]
-fn cleaned_run(machine: &dyn Machine, call: &Call<'_>, stream: &mut ClaudeStream, has_started: &mut bool) -> Outcome<Reply> {
+fn cleaned_run(machine: &dyn Machine, call: &Call<'_>, stream: &mut ClaudeStream, progress: &mut Progress) -> Outcome<Reply> {
     // It would move the login and the session's files to where they aren't looked for.
     require_unset(machine.environment(), "CLAUDE_CONFIG_DIR", "unset it so the CLI uses ~/.claude")?;
     call.check()?;
@@ -93,7 +100,7 @@ fn cleaned_run(machine: &dyn Machine, call: &Call<'_>, stream: &mut ClaudeStream
     let session = time::uuid()?;
     let project = paths::join(&[home, ".claude/projects", &NOT_IN_A_NAME.replace_all(&files::real_path(&call.copy.path)?, |_| "-".to_string())]);
     let session_folder = paths::join(&[&project, &session]);
-    let reply = Run { machine, call, home, session: &session, session_folder: &session_folder }.reply(stream, has_started);
+    let reply = Run { machine, call, home, session: &session, session_folder: &session_folder }.reply(stream, progress);
     let removed = files::remove(&session_folder);
     // Another session may still be using it.
     if files::names_if_there(&project).is_ok_and(|names| names.is_some_and(|names| names.is_empty())) {
@@ -124,7 +131,7 @@ const MOST_REASON: usize = 2000;
 
 impl Run<'_> {
     #[unconfined]
-    fn reply(&self, stream: &mut ClaudeStream, has_started: &mut bool) -> Outcome<Reply> {
+    fn reply(&self, stream: &mut ClaudeStream, progress: &mut Progress) -> Outcome<Reply> {
         let call = self.call;
         let staged = staged(call.skill)?;
         let environment = self.environment(staged.path())?;
@@ -159,13 +166,14 @@ impl Run<'_> {
         ];
         let command = Command::new(PROGRAM, &arguments).within(&call.copy.path).with_environment(environment).limited_to(call.time_limit);
         let redactor = Redactor::new(std::slice::from_ref(call.read_token));
-        *has_started = true;
+        progress.has_started = true;
         let captured = capture(self.machine, &command, "ClaudeCodeRunner", &redactor, |line| stream.accept(line));
-        let captured = captured.map_err(|failure| {
+        let captured = captured.map_err(|failed| {
             // It says why on its output, which the failure's own text doesn't have.
             let reason = without_proxy_password(stream.answer().map_or("", |answer| answer.text.as_str()));
-            let detail = if reason.is_empty() { String::new() } else { format!("; the CLI reported: {}", end_of(&reason)) };
-            Failure::new(format!("{}{}", without_proxy_password(failure.message()), detail))
+            let own = without_proxy_password(failed.failure.message());
+            progress.exit = failed.exit.as_ref().map(|exit| if reason.is_empty() { without_proxy_password(exit) } else { end_of(&reason) });
+            Failure::new(if reason.is_empty() { own } else { format!("ClaudeCodeRunner: the CLI reported: {}; {}", end_of(&reason), own) })
         })?;
         let Some(answer) = stream.answer() else {
             return fail("ClaudeCodeRunner: the CLI ended without a result event".to_string());
@@ -401,8 +409,10 @@ mkdir -p "$HOME/.claude/projects/$(echo "$PWD" | sed 's/[^A-Za-z0-9]/-/g')/$2""#
         let limited = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["limit; proxyPassword=s3cret"]}"#;
         assert_eq!(
             failure(limited, "exit 1"),
-            "ClaudeCodeRunner: 'claude' exited with code 1; stderr tail: ; the CLI reported: limit; proxyPassword=<redacted>"
+            "ClaudeCodeRunner: the CLI reported: limit; proxyPassword=<redacted>; ClaudeCodeRunner: 'claude' exited with code 1; stderr tail: "
         );
+        let exit = |events: &str, then: &str| stage(events, then).run(run, "m", "low").exit.clone();
+        assert_eq!((exit(limited, "exit 1"), exit("", "echo 'no login' >&2; exit 1"), exit(limited, "")), (Some("limit; proxyPassword=<redacted>".to_string()), Some("no login".to_string()), None));
         assert_eq!(failure(limited, ""), "ClaudeCodeRunner: the run ended with error_during_execution: limit; proxyPassword=<redacted>");
         assert_eq!(failure("", ""), "ClaudeCodeRunner: the CLI ended without a result event");
     }

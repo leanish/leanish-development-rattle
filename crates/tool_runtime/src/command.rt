@@ -63,6 +63,10 @@ pub trait Handlers {
 pub trait Asked {
     /// `restored` are the files that the tool put back as they were in the default branch, which `input` doesn't list.
     fn ask(&self, input: &Json, restored: &[FileState]) -> Outcome<Json>;
+    /// Why the agent's own program already failed in this run, in which it's not started again.
+    fn failure(&self) -> Option<String> {
+        None
+    }
 }
 
 /// All that a tool works with.
@@ -124,6 +128,10 @@ impl Asked for RealAgent<'_> {
     fn ask(&self, input: &Json, restored: &[FileState]) -> Outcome<Json> {
         check_agent_workspace(&GitCopy { machine: self.runner.machine, copy: self.copy }, input, restored)?;
         keeping_exceptions(&WorkingTree::new(&self.copy.path), || self.runner.run(&self.skill, input, self.copy))
+    }
+
+    fn failure(&self) -> Option<String> {
+        self.runner.report.agent_failure()
     }
 }
 
@@ -210,7 +218,7 @@ impl<'a> ToolProcess<'a> {
         match self.work(handlers, &request, &log) {
             Ok(done) => {
                 self.finish(&Ending::Done(done));
-                0
+                if self.report.agent_failure().is_some() { FAILED } else { 0 }
             }
             Err(failure) => {
                 log.write(Level::Error, &format!("{} {} failed", self.tool.name(), command), vec![("error", Json::text(failure.message()))]);

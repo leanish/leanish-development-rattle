@@ -47,6 +47,9 @@ pub struct SkillRecord {
     pub cost: Cost,
 }
 
+/// How many characters of the agent's reason for failing are told.
+const MOST_REASON: usize = 500;
+
 /// Gathers what the line says. A signal may end the run at any moment, so it's shared between threads.
 #[derive(Drop)]
 pub struct RunReport {
@@ -60,12 +63,13 @@ struct State {
     skills: Vec<SkillRecord>,
     in_progress: usize,
     is_finished: bool,
+    agent_failure: Option<String>,
 }
 
 impl RunReport {
     #[unconfined]
     pub fn new() -> RunReport {
-        let state = State { identity: Object::new(), skills: Vec::new(), in_progress: 0, is_finished: false };
+        let state = State { identity: Object::new(), skills: Vec::new(), in_progress: 0, is_finished: false, agent_failure: None };
         RunReport { started: Instant::now(), state: Mutex::new(state) }
     }
 
@@ -85,6 +89,15 @@ impl RunReport {
         state.skills.push(record);
     }
 
+    /// The coding agent's own program failed, for this reason. The run ends as a failure then, whatever else it did.
+    pub fn agent_failed(&self, why: &str) {
+        self.state.lock().agent_failure = Some(why.chars().take(MOST_REASON).collect());
+    }
+
+    pub fn agent_failure(&self) -> Option<String> {
+        self.state.lock().agent_failure.clone()
+    }
+
     /// Has `write` write the line, and the ones that go before it. Only the first end counts, and when this returns its
     /// line is written, whichever thread it was.
     #[unconfined]
@@ -100,7 +113,8 @@ impl RunReport {
 
 impl State {
     fn line(&self, now: Moment, ending: &Ending, milliseconds: u64) -> String {
-        let is_done = matches!(ending, Ending::Done(_));
+        let agent_failure = self.agent_failure.as_ref().map(|why| format!("the coding agent failed: {}", why));
+        let is_done = matches!(ending, Ending::Done(_)) && agent_failure.is_none();
         let mut line = Object::of(vec![
             ("ts", Json::text(&now.iso())),
             ("level", Json::text(if is_done { "info" } else { "error" })),
@@ -117,7 +131,7 @@ impl State {
             }
         };
         match ending {
-            Ending::Done(_) => set_end("ok", 0, None),
+            Ending::Done(_) => set_end(if is_done { "ok" } else { "error" }, u8::from(!is_done), agent_failure.as_deref()),
             Ending::Failed { exit_code, error } => set_end("error", *exit_code, Some(error)),
             Ending::Interrupted(signal) => {
                 set_end("interrupted", signal.exit_code, Some(&format!("stopped by {}", signal.name)));

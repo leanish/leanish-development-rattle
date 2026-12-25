@@ -52,7 +52,8 @@ pub fn reference_transform(moves: &[ReferenceMove], floors: &[ReferenceFloor]) -
 /// A declaration without a version, for something else to set.
 pub const UNVERSIONED: &str = "(no version)";
 
-fn configuration_at<'g>(gradle: Option<&'g GradleInventory>, place: &str) -> Option<&'g Configuration> {
+/// The configuration that a `location` names.
+pub fn configuration_at<'g>(gradle: Option<&'g GradleInventory>, place: &str) -> Option<&'g Configuration> {
     configurations(gradle?).into_iter().find(|(build, configuration)| location(build, &configuration.id) == place).map(|(_, configuration)| configuration)
 }
 
@@ -69,7 +70,7 @@ pub fn resolved_at(gradle: Option<&GradleInventory>, place: &str, name: &str) ->
 }
 
 /// What `expected` has and `actual` doesn't, each as many times as it's there.
-fn missing(expected: &[String], actual: &[String]) -> Vec<String> {
+pub fn missing<T: PartialEq + Clone + Drop>(expected: &[T], actual: &[T]) -> Vec<T> {
     let mut left = actual.to_vec();
     let mut missing = Vec::new();
     for entry in expected {

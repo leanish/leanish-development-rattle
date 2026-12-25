@@ -6,14 +6,14 @@
 //! 3. If CI hasn't finished, it waits; if it passed, the pull request is marked as ready.
 //! 4. If CI failed, the agent adapts the change, up to `MOST_ADAPTATIONS` times. After that it's closed.
 //!
-//! A tool may hold one as a draft. If a person marks it as ready, it's theirs, and it's left alone. One that only the gate's
+//! Before 3 marks it, the tool may say that the checks don't hold any more. A tool may hold one as a draft. If a person marks it as ready, it's theirs, and it's left alone. One that only the gate's
 //! cooldown holds waits too, since nothing that the agent does makes a version older. Only 2 and 4 may need a model.
 
 use agent::github::{PullRequest, RequiredChecks};
 use agent::log::Level;
 use agent::workspace::{Prepared, Start};
 use data::failure::Outcome;
-use data::json::Json;
+use data::json::{Json, Object};
 
 use crate::ci_state::{ci_of, failing, is_only_held, unreported, Ci, Unreported};
 use crate::own_pr::{Ownership, State};
@@ -73,6 +73,16 @@ pub struct Entry {
     pub detail: Option<String>,
 }
 
+impl Entry {
+    pub fn to_json(&self) -> Json {
+        let mut entry = Object::of(vec![("number", Json::whole(self.number)), ("url", Json::text(&self.url)), ("outcome", Json::text(self.outcome.name()))]);
+        if let Some(detail) = &self.detail {
+            entry.set("detail", Json::text(detail));
+        }
+        Json::Object(entry)
+    }
+}
+
 /// Whether the review may act on a pull request.
 #[derive(Clone, Debug, PartialEq, Drop)]
 pub enum Disposition {
@@ -114,6 +124,16 @@ pub trait Steps {
 
     /// CI failed, in what `failing` names. The agent adapts the change; `attempt` counts from 1.
     fn adapt(&self, own: &PullRequest, prepared: &Prepared, publication: &Publication, attempt: u64, failing: &[String]) -> Outcome<Adaptation>;
+
+    /// CI passed on a draft. Why it can't be marked as ready even so.
+    fn stale_checks(&self, _own: &PullRequest, _prepared: &Prepared) -> Outcome<Option<String>> {
+        Ok(None)
+    }
+
+    /// Why the agent can't be asked for anything more in this run.
+    fn agent_failure(&self) -> Option<String> {
+        None
+    }
 
     /// A pull request was given up and closed.
     fn closed(&self, _own: &PullRequest) -> Outcome<()> {
@@ -207,6 +227,9 @@ fn review(publication: &Publication, steps: &dyn Steps, own: &PullRequest) -> Ou
     if !own.is_draft {
         return Ok((Reviewed::AlreadyReady, None));
     }
+    if let Some(why) = steps.stale_checks(own, &prepared)? {
+        return because(Reviewed::Held, why);
+    }
     // One that's required and didn't start doesn't stop it: a workflow may start only when the pull request is ready, and
     // waiting for it would never end. GitHub doesn't let it be merged until then, and the outcome says it.
     let (Unreported { missing, unobservable }, unknown) = match required_checks(publication, own.number) {
@@ -242,10 +265,13 @@ fn required_checks(publication: &Publication, number: u64) -> RequiredChecks {
 fn adapt(publication: &Publication, steps: &dyn Steps, own: &PullRequest, prepared: &Prepared, state: &State, failing: &[String]) -> Outcome<Result> {
     let done = state.adaptations;
     if done >= MOST_ADAPTATIONS {
-        let comment = format!("CI still fails after {} adaptation(s); {} is giving this one up. The next run starts over from the current default branch.", done, publication.records.tool.name());
+        let comment = format!("CI still fails after {} adaptation(s); {} is giving this one up. The next run starts over from the current base branch.", done, publication.records.tool.name());
         publication.close_and_delete(own.number, &own.head_sha, &comment, false)?;
         steps.closed(own)?;
         return Ok((Reviewed::Closed, Some(format!("CI failed after {} adaptation(s)", done))));
+    }
+    if let Some(why) = steps.agent_failure() {
+        return Ok((Reviewed::Deferred, Some(format!("the coding agent already failed in this run ({})", why))));
     }
     // Counted before the agent starts, so that one that fails is counted too.
     let attempt = done.saturating_add(1);
@@ -281,10 +307,12 @@ mod tests {
         rebase: Rebase,
         /// It fails without one.
         adaptation: Option<Adaptation>,
+        stale: Option<String>,
+        agent_failure: Option<String>,
     }
 
     fn recorded() -> Recorded {
-        Recorded { calls: Mutex::new(Vec::new()), disposition: Disposition::Proceed, rebase: Rebase::Rebased, adaptation: Some(Adaptation::Published) }
+        Recorded { calls: Mutex::new(Vec::new()), disposition: Disposition::Proceed, rebase: Rebase::Rebased, adaptation: Some(Adaptation::Published), stale: None, agent_failure: None }
     }
 
     impl Recorded {
@@ -317,6 +345,12 @@ mod tests {
                 publication.publish_update(prepared, own.number, &content(own), Some(attempt))?;
             }
             Ok(adaptation)
+        }
+        fn stale_checks(&self, _own: &PullRequest, _prepared: &Prepared) -> Outcome<Option<String>> {
+            Ok(self.stale.clone())
+        }
+        fn agent_failure(&self) -> Option<String> {
+            self.agent_failure.clone()
         }
         fn closed(&self, own: &PullRequest) -> Outcome<()> {
             self.calls.lock().push(format!("closed #{}", own.number));
@@ -426,6 +460,24 @@ mod tests {
         let graduated = Recorded { disposition: Disposition::Graduated("it aged".to_string()), ..recorded() };
         assert_eq!(reviewed(&world, &graduated), (Reviewed::Graduated, "it aged".to_string()));
         assert!(world.noted().is_empty());
+    }
+
+    #[test]
+    fn keeps_a_draft_whose_checks_are_stale() {
+        let world = world(0);
+        let steps = Recorded { stale: Some("an exception expired".to_string()), ..recorded() };
+        assert_eq!(reviewed(&world, &steps), (Reviewed::Held, "an exception expired".to_string()));
+        assert!(world.now().is_draft);
+    }
+
+    #[test]
+    fn an_agent_that_failed_costs_no_attempt() {
+        let world = world(1);
+        *world.checks.lock() = checks(vec![run_of("check", "failure")]);
+        let steps = Recorded { agent_failure: Some("no quota left".to_string()), ..recorded() };
+        assert_eq!(reviewed(&world, &steps), (Reviewed::Deferred, "the coding agent already failed in this run (no quota left)".to_string()));
+        assert_eq!(adaptations(&world), 1);
+        assert!(steps.calls().is_empty());
     }
 
     #[test]

@@ -101,6 +101,9 @@ impl World {
 }
 
 impl Work for &World {
+    fn agent_failure(&self) -> Option<String> {
+        None
+    }
     fn with_hands<R: Drop, F: FnOnce(&dyn Hands) -> Outcome<R> + Drop + Unconditional>(&self, _base: &str, act: F) -> Outcome<R> {
         act(*self)
     }

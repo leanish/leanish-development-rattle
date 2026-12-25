@@ -4,9 +4,11 @@
 use std::collections::BTreeSet;
 
 use data::failure::Outcome;
+use data::moment::Moment;
 use data::order::sorted;
 use data::ordered::distinct;
 use gate::age::has_aged;
+use gate::config::Config;
 use gate::npm_lock::locked_packages;
 use gate::npm_registry::NpmRegistry;
 use gate::package::PackageVersion;
@@ -15,7 +17,6 @@ use versions::scheme::Ecosystem;
 
 use crate::locks::Locks;
 use crate::plan::ChangePlan;
-use crate::sources::Sources;
 
 const AT_ONCE: usize = 8;
 
@@ -26,11 +27,12 @@ pub struct NpmWindow {
     pub notes: Vec<String>,
 }
 
-/// `locks` are the base's.
+/// `locks` and `config` are the base's.
 #[unconfined]
-pub fn npm_window(plan: &ChangePlan, locks: &Locks, sources: &Sources) -> Outcome<NpmWindow> {
-    let mut excluded = sources.config.trusted.npm_scopes.clone();
-    if sources.config.release_age_days == 0 {
+pub fn npm_window(plan: &ChangePlan, locks: &Locks, config: &Config, registry: &NpmRegistry, now: Moment) -> Outcome<NpmWindow> {
+    let mut excluded = config.trusted.npm_scopes.clone();
+    let days = config.release_age_days;
+    if days == 0 {
         return Ok(NpmWindow { excluded: sorted(distinct(excluded)), notes: Vec::new() });
     }
     excluded.extend(plan.required_npm.iter().filter(|required| required.target.is_exempt).map(|required| required.target.node.name.clone()));
@@ -45,7 +47,7 @@ pub fn npm_window(plan: &ChangePlan, locks: &Locks, sources: &Sources) -> Outcom
             affected.insert(locks.at(location)?.lock.path.clone());
         }
     }
-    for (target, reason) in unaged(&targets, sources)? {
+    for (target, reason) in unaged(&targets, registry, days, now)? {
         excluded.push(target.name().to_string());
         notes.push(format!("{}: npm's window excludes {} because {}; verification still requires the planned target", target.label(), target.name(), reason));
     }
@@ -58,7 +60,7 @@ pub fn npm_window(plan: &ChangePlan, locks: &Locks, sources: &Sources) -> Outcom
             }
         }
     }
-    for (copy, reason) in unaged(&copies, sources)? {
+    for (copy, reason) in unaged(&copies, registry, days, now)? {
         excluded.push(copy.name().to_string());
         notes.push(format!("{}: npm's window excludes its locked {} because {}; exact targets and compare still gate publication", copy.name(), copy.version, reason));
     }
@@ -67,8 +69,7 @@ pub fn npm_window(plan: &ChangePlan, locks: &Locks, sources: &Sources) -> Outcom
 
 /// Those that the window would hold, each with why.
 #[unconfined]
-fn unaged(versions: &[PackageVersion], sources: &Sources) -> Outcome<Vec<(PackageVersion, &'static str)>> {
-    let (registry, days, now) = (sources.registry, sources.config.release_age_days, sources.now);
+fn unaged(versions: &[PackageVersion], registry: &NpmRegistry, days: u64, now: Moment) -> Outcome<Vec<(PackageVersion, &'static str)>> {
     let reasons = map_limited(versions, AT_ONCE, |version: &PackageVersion| {
         // A date that can't be read is no reason to refuse a target that was already chosen, or what the base has.
         Ok(match published(registry, version) {
@@ -81,16 +82,21 @@ fn unaged(versions: &[PackageVersion], sources: &Sources) -> Outcome<Vec<(Packag
 }
 
 #[unconfined]
-fn published(registry: &NpmRegistry, version: &PackageVersion) -> Outcome<data::moment::Moment> {
+fn published(registry: &NpmRegistry, version: &PackageVersion) -> Outcome<Moment> {
     registry.packument(version.name())?.published(&version.version)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::Sources;
     use crate::fake::{done, npm_move, plan_with, required, texts, World};
 
     const LOCK: &str = r#"{"node_modules/lib":{"version":"1.0.0"},"node_modules/recent":{"version":"1.0.0"},"node_modules/unknown":{"version":"1.0.0"},"node_modules/old":{"version":"1.0.0"}}"#;
+
+    fn window(plan: &ChangePlan, locks: &Locks, sources: &Sources) -> NpmWindow {
+        done(npm_window(plan, locks, sources.config, sources.registry, sources.now))
+    }
 
     fn world() -> World {
         World::new().publishes("lib", "1.0.0 1.0.1~").publishes("recent", "1.0.0~").publishes("old", "1.0.0 1.0.1").publishes("outside", "1.0.0~")
@@ -99,7 +105,7 @@ mod tests {
     #[test]
     fn excludes_what_is_young() {
         let files = [("package-lock.json", LOCK), ("tools/package-lock.json", r#"{"node_modules/outside":{"version":"1.0.0"}}"#)];
-        let window = world().plan(&files, |sources, locks| done(npm_window(&plan_with(vec![npm_move("lib"), npm_move("old")]), locks, sources)));
+        let window = world().plan(&files, |sources, locks| window(&plan_with(vec![npm_move("lib"), npm_move("old")]), locks, sources));
         assert_eq!(window.excluded, texts(&["lib", "recent", "unknown"]));
         assert_eq!(window.notes, texts(&[
             "lib@1.0.1: npm's window excludes lib because it is younger than the release window; verification still requires the planned target",
@@ -114,8 +120,8 @@ mod tests {
         world.config.trusted.npm_scopes = texts(&["@own/*"]);
         let mut plan = plan_with(Vec::new());
         plan.required_npm = vec![required("lib", "tool", "needed")];
-        assert_eq!(world.plan(&[], |sources, locks| done(npm_window(&plan, locks, sources))), NpmWindow { excluded: texts(&["@own/*", "tool"]), notes: Vec::new() });
+        assert_eq!(world.plan(&[], |sources, locks| window(&plan, locks, sources)), NpmWindow { excluded: texts(&["@own/*", "tool"]), notes: Vec::new() });
         world.config.release_age_days = 0;
-        assert_eq!(world.plan(&[], |sources, locks| done(npm_window(&plan, locks, sources))).excluded, texts(&["@own/*"]));
+        assert_eq!(world.plan(&[], |sources, locks| window(&plan, locks, sources)).excluded, texts(&["@own/*"]));
     }
 }

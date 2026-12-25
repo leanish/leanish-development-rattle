@@ -61,6 +61,8 @@ pub struct Reply {
 #[derive(Drop)]
 pub struct Ran {
     pub reply: Outcome<Reply>,
+    /// Why the agent's own program failed, when it ended with a failing code. An answer that's refused isn't that.
+    pub exit: Option<String>,
     pub usage: Usage,
 }
 

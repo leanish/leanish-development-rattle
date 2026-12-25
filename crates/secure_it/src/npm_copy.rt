@@ -1,0 +1,79 @@
+//! npm in a copy of the repository, under the agent's sandbox. It only resolves lockfiles, and runs no scripts.
+
+use data::failure::{fail, Outcome};
+use pattern::trim;
+use platform::files;
+use platform::machine::Machine;
+use platform::paths;
+use platform::process::{Command, Finished};
+use tool_runtime::npm_exact::check_excludes;
+
+const LOCKFILES: [&str; 2] = ["package-lock.json", "npm-shrinkwrap.json"];
+
+#[derive(Clone, Copy)]
+pub struct NpmCopy<'a> {
+    pub machine: &'a dyn Machine,
+    /// The copy's root.
+    pub root: &'a str,
+    pub release_age_days: u64,
+    /// The packages, and scopes, that don't have to wait.
+    pub excluded: &'a [String],
+}
+
+impl NpmCopy<'_> {
+    pub fn file(&self, path: &str) -> String {
+        paths::join(&[self.root, path])
+    }
+
+    #[unconfined]
+    fn run(&self, folder: &str, arguments: &[String]) -> Outcome<Finished> {
+        let command = Command { arguments: arguments.to_vec(), ..Command::new("npm", &[]) };
+        self.machine.run(&command.within(&self.file(folder)))
+    }
+
+    /// Fails when this npm would ignore the exclusions, which are of `reason`.
+    #[unconfined]
+    pub fn check_excludes(&self, folder: &str, reason: &str) -> Outcome<()> {
+        if self.excluded.is_empty() {
+            return Ok(());
+        }
+        check_excludes(&self.run(folder, &["--version".to_string()])?, self.excluded, reason)
+    }
+
+    /// `npm install`, or `npm update` of those `names`, of the lockfile alone.
+    #[unconfined]
+    pub fn resolve(&self, folder: &str, command: &str, names: &[String]) -> Outcome<()> {
+        let mut arguments = vec![command.to_string()];
+        arguments.extend(names.iter().cloned());
+        arguments.extend(["--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"].map(|argument| argument.to_string()));
+        arguments.push(format!("--min-release-age={}", self.release_age_days));
+        arguments.extend(self.excluded.iter().map(|excluded| format!("--min-release-age-exclude={}", excluded)));
+        let finished = self.run(folder, &arguments)?;
+        if finished.code == 0 {
+            return Ok(());
+        }
+        let (errors, output) = (finished.errors_text(), finished.output_text());
+        let shown = [command].into_iter().chain(names.iter().map(|name| name.as_str())).collect::<Vec<&str>>().join(" ");
+        fail(format!("npm {} in {} failed: {}", shown, folder, if trim(&errors).is_empty() { trim(&output) } else { trim(&errors) }))
+    }
+}
+
+/// npm's other lockfile, next to this one. It would hide it, or be hidden by it.
+pub fn other_lockfile(lockfile: &str) -> Outcome<String> {
+    let name = match paths::name(lockfile) {
+        "package-lock.json" => "npm-shrinkwrap.json",
+        "npm-shrinkwrap.json" => "package-lock.json",
+        _ => return fail(format!("unsupported lockfile {}", lockfile)),
+    };
+    Ok(paths::join(&[&paths::parent(lockfile), name]))
+}
+
+pub fn is_lockfile(path: &str) -> bool {
+    LOCKFILES.contains(&paths::name(path))
+}
+
+/// Whether there's anything at all at that path, a broken link included.
+#[unconfined]
+pub fn is_there(path: &str) -> Outcome<bool> {
+    Ok(files::link_entry(path)?.is_some())
+}

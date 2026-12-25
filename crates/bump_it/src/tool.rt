@@ -46,15 +46,8 @@ impl Handlers for BumpIt {
     #[unconfined]
     fn review(&self, context: &ToolRun) -> Outcome<Object> {
         with_flow(context, |flow| {
-            let entries = review_open(&flow.publication, flow)?;
-            let reviewed = entries.iter().map(|entry| {
-                let mut shown = Object::of(vec![("number", Json::whole(entry.number)), ("url", Json::text(&entry.url)), ("outcome", Json::text(entry.outcome.name()))]);
-                if let Some(detail) = &entry.detail {
-                    shown.set("detail", Json::text(detail));
-                }
-                Json::Object(shown)
-            });
-            Ok(Object::of(vec![("outcome", Json::text("reviewed")), ("reviewed", Json::List(reviewed.collect()))]))
+            let reviewed = review_open(&flow.publication, flow)?.iter().map(|entry| entry.to_json()).collect();
+            Ok(Object::of(vec![("outcome", Json::text("reviewed")), ("reviewed", Json::List(reviewed))]))
         })
     }
 }
@@ -96,6 +89,10 @@ impl RealWork<'_> {
 }
 
 impl Work for RealWork<'_> {
+    fn agent_failure(&self) -> Option<String> {
+        self.context.agent.failure()
+    }
+
     #[unconfined]
     fn with_hands<R: Drop, F: FnOnce(&dyn Hands) -> Outcome<R> + Drop + Unconditional>(&self, base: &str, act: F) -> Outcome<R> {
         self.with_real_hands(base, |hands| act(hands))

@@ -1,0 +1,418 @@
+//! What a run does with one unit once the issues are known: its open pull request may be good already; otherwise it's
+//! applied, verified and published, if its issue lets it.
+
+use agent::github::PullRequest;
+use agent::log::Level;
+use data::failure::Outcome;
+use data::json::{Json, Object};
+use data::moment::Moment;
+use data::ordered::distinct;
+use gate::package::PackageVersion;
+use gate::shape::list_of;
+use tool_runtime::branches::{prepare_unit_branch, UnitBranch};
+use tool_runtime::own_pr::Ownership;
+use tool_runtime::publication::Publication;
+use tool_runtime::undecided_moves::{check_none_undecided, RecordedMove, Undecided};
+
+use crate::decision_issues::EarlyPullRequests;
+use crate::edit_verification::{Allowance, Attempted, Stop, Verified, Verifier};
+use crate::floor_removal::ComputedRemoval;
+use crate::hands::{Answer, Details, Hands, Mode};
+use crate::issue_assessment::decision_id;
+use crate::issue_attempts::AttemptChange;
+use crate::issue_desk::IssueDesk;
+use crate::issue_model::{AttemptOutcome, PullRequestLink, YoungVersion};
+use crate::issue_text::{tracked_by, tracking, with_tracked_issue};
+use crate::issue_tracking::{AttemptBranches, Disposition, TrackedExecution, Tracking};
+use crate::plan::{ChangePlan, OmittedMoves, PlannedMove};
+use crate::plan_block::{plan_of, with_plan};
+use crate::retry::ProblemMoves;
+use crate::selection::SecurityUnit;
+use crate::waits::Waits;
+
+pub const EARLY_IS_WHOLE: &str = "a decision taken early is retried whole or not at all";
+
+/// What a run did with a unit.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Report {
+    pub topic: String,
+    pub outcome: &'static str,
+    pub packages: Vec<String>,
+    pub notes: Vec<String>,
+    /// Why, when it isn't a problem of the edit.
+    pub detail: Option<String>,
+    pub problems: Vec<String>,
+    pub named: Vec<ProblemMoves>,
+    pub left_out: Vec<OmittedMoves>,
+    /// What was refused in the first attempt, when the agent was asked again.
+    pub rejected: Option<Vec<String>>,
+    pub pull_request: Option<PullRequestLink>,
+}
+
+impl Report {
+    pub fn new(topic: &str, outcome: &'static str) -> Report {
+        Report { topic: topic.to_string(), outcome, packages: Vec::new(), notes: Vec::new(), detail: None, problems: Vec::new(), named: Vec::new(), left_out: Vec::new(), rejected: None, pull_request: None }
+    }
+
+    pub fn because(topic: &str, outcome: &'static str, detail: &str) -> Report {
+        Report { detail: Some(detail.to_string()), ..Report::new(topic, outcome) }
+    }
+
+    pub fn of_plan(plan: &ChangePlan, outcome: &'static str) -> Report {
+        Report { packages: plan.packages.clone(), notes: plan.notes.clone(), ..Report::new(&plan.topic, outcome) }
+    }
+
+    fn with(self, own: &PullRequest) -> Report {
+        Report { pull_request: Some(link(own)), ..self }
+    }
+
+    pub fn to_json(&self) -> Json {
+        let mut report = Object::of(vec![("topic", Json::text(&self.topic)), ("outcome", Json::text(self.outcome))]);
+        if let Some(detail) = &self.detail {
+            report.set("detail", Json::text(detail));
+        }
+        for (name, texts) in [("packages", &self.packages), ("notes", &self.notes), ("problems", &self.problems)] {
+            if !texts.is_empty() {
+                report.set(name, list_of(texts));
+            }
+        }
+        if !self.named.is_empty() {
+            report.set("named", named_json(&self.named));
+        }
+        if !self.left_out.is_empty() {
+            report.set("leftOut", left_out_json(&self.left_out));
+        }
+        if let Some(rejected) = &self.rejected {
+            report.set("rejected", list_of(rejected));
+        }
+        if let Some(own) = &self.pull_request {
+            report.set("pullRequest", Json::text(&own.url));
+        }
+        Json::Object(report)
+    }
+}
+
+fn keys(moves: &[PlannedMove]) -> Json {
+    list_of(&distinct(moves.iter().map(|own| own.key()).collect()))
+}
+
+pub fn named_json(named: &[ProblemMoves]) -> Json {
+    Json::List(named.iter().map(|own| Json::Object(Object::of(vec![("problem", Json::text(&own.problem)), ("packages", keys(&own.moves))]))).collect())
+}
+
+pub fn left_out_json(left_out: &[OmittedMoves]) -> Json {
+    Json::List(left_out.iter().map(|own| Json::Object(Object::of(vec![("packages", keys(&own.moves)), ("problems", list_of(&own.problems))]))).collect())
+}
+
+fn link(own: &PullRequest) -> PullRequestLink {
+    PullRequestLink { number: own.number, url: own.url.clone() }
+}
+
+/// An open pull request of the tool, with the plan that it records.
+#[derive(Clone, Debug, Drop)]
+pub struct Recorded {
+    pub own: PullRequest,
+    pub plan: ChangePlan,
+}
+
+/// The open pull requests, those that are still the tool's apart from the rest.
+#[derive(Clone, Copy)]
+pub struct OpenOnes<'r> {
+    pub publication: &'r Publication<'r>,
+    pub early: &'r EarlyPullRequests<'r>,
+    pub all: &'r [PullRequest],
+}
+
+impl OpenOnes<'_> {
+    /// Those that carry `plan`, for a run to go on with. One from an early attempt carries only its exact decision.
+    #[unconfined]
+    pub fn matching(&self, plan: &ChangePlan, unit: Option<&SecurityUnit>) -> Outcome<Vec<Recorded>> {
+        let records = &self.publication.records;
+        let mut found = Vec::new();
+        for own in self.all {
+            // One whose state someone took out, or that someone pushed to, is a person's now.
+            if !matches!(records.ownership(own)?, Ownership::Ours(_)) {
+                continue;
+            }
+            let Some(recorded) = plan_of(&own.body, records.machine)?.filter(|recorded| recorded.kind == plan.kind) else {
+                continue;
+            };
+            let is_match = if self.early.has(own, &recorded)? {
+                decision_id(&recorded) == decision_id(plan)
+            } else {
+                recorded.topic == plan.topic && !unit.is_some_and(|unit| unit.is_young) && !is_taken_early(own)
+            };
+            if is_match {
+                found.push(Recorded { own: own.clone(), plan: recorded });
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether a person marked one taken early for this decision as ready. It's theirs even if its state isn't there now.
+    #[unconfined]
+    fn has_ready_early(&self, plan: &ChangePlan) -> Outcome<bool> {
+        for own in self.all.iter().filter(|own| !own.is_draft) {
+            let recorded = plan_of(&own.body, self.publication.records.machine)?;
+            if let Some(recorded) = recorded.filter(|recorded| recorded.kind == plan.kind && decision_id(recorded) == decision_id(plan)) {
+                if self.early.has(own, &recorded)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub fn is_taken_early(own: &PullRequest) -> bool {
+    tracked_by(&own.body).is_some_and(|tracks| tracks.is_early)
+}
+
+/// A run, once its issues are known or couldn't be.
+#[derive(Clone, Copy)]
+pub struct UnitRun<'r> {
+    pub desk: &'r IssueDesk<'r>,
+    pub hands: &'r dyn Hands,
+    pub waits: Waits<'r>,
+    pub open: OpenOnes<'r>,
+    /// Or why nothing can be carried out.
+    pub tracking: Result<&'r Tracking, &'r str>,
+    pub branches: &'r AttemptBranches,
+    pub undecided: &'r Undecided,
+    pub now: Moment,
+    pub agent_failure: Option<&'r str>,
+}
+
+impl UnitRun<'_> {
+    fn publication(&self) -> &Publication<'_> {
+        &self.desk.publication
+    }
+
+    fn warn(&self, what: &str, issue: u64, why: &str) {
+        self.publication().log.write(Level::Warn, &format!("secure-it: {}", what), vec![("issue", Json::whole(issue)), ("error", Json::text(why))]);
+    }
+
+    #[unconfined]
+    pub fn unit(&self, unit: &SecurityUnit, plan: &ChangePlan, taken: &mut Vec<String>) -> Outcome<Report> {
+        let deferred = |why: &str| Ok(Report { detail: Some(why.to_string()), ..Report::of_plan(plan, "deferred") });
+        let owned = self.open.matching(plan, Some(unit))?;
+        let already = owned.iter().find(|own| own.plan.identity() == plan.identity());
+        if self.open.has_ready_early(plan)? {
+            return deferred("a person marked the early PR ready");
+        }
+        if let Some(reused) = already.or(owned.first()) {
+            let moves: Vec<RecordedMove> = reused.plan.moves.iter().map(|own| RecordedMove { ecosystem: own.from.ecosystem().name().to_string(), name: own.name().to_string() }).collect();
+            check_none_undecided(&moves, self.undecided)?;
+        }
+        if let Some(already) = already {
+            self.refresh_text(already, plan, self.issue_to_name(already, plan)?)?;
+            return Ok(Report::of_plan(plan, "already-open").with(&already.own));
+        }
+        // Before its issue is asked, since a unit that can't run mustn't use up a person's `take-early`.
+        if let Some(why) = self.agent_failure {
+            return deferred(&format!("the coding agent already failed in this run ({})", why));
+        }
+        let reusable = owned.first().map(|owned| &owned.own);
+        let tracking = match self.tracking {
+            Ok(tracking) => tracking,
+            Err(why) => return deferred(why),
+        };
+        let tracked = match tracking.disposition(plan, self.desk, self.now, self.branches, reusable.map(|own| own.head_ref.as_str()))? {
+            Disposition::Defer(why) => return deferred(&why),
+            Disposition::Proceed(tracked) => tracked.clone(),
+        };
+        let Some(attempt) = &tracked.attempt else {
+            return self.publish(plan, reusable, &tracked, tracking, taken);
+        };
+        let settled = self.publish(plan, reusable, &tracked, tracking, taken).and_then(|report| {
+            self.desk.settle_attempt(tracked.issue, &attempt.id, change_of(&report), Some(&tracking.assessment))?;
+            Ok(report)
+        });
+        if settled.is_err() {
+            // The pull request may be there even so, and then it's the attempt's, still under way.
+            if let Err(failure) = self.desk.end_attempt(tracked.issue, &attempt.id, &tracking.assessment) {
+                self.warn("an early attempt couldn't be ended", tracked.issue, failure.message());
+            }
+        }
+        settled
+    }
+
+    #[unconfined]
+    fn publish(&self, plan: &ChangePlan, reusable: Option<&PullRequest>, tracked: &TrackedExecution, tracking: &Tracking, taken: &mut Vec<String>) -> Outcome<Report> {
+        let publication = self.publication();
+        let reserved = tracked.attempt.as_ref().filter(|_| reusable.is_none()).map(|attempt| attempt.branch.as_str());
+        let prepared = prepare_unit_branch(publication, &UnitBranch { topic: &plan.topic, reserved, reusable, base: &publication.copy.head, now: self.now }, taken)?;
+        let edit = self.hands.apply(plan, Mode::Apply, &Details::default())?;
+        let content = match &edit.answer {
+            Answer::Refused(why) => return Ok(Report { detail: Some(why.clone()), ..Report::of_plan(plan, "cannot-apply") }),
+            Answer::Applied(content) => content,
+        };
+        // Those of trusted packages need no warning.
+        let granted = if tracked.attempt.is_some() { self.waits.young(&tracked.young) } else { Vec::new() };
+        let allowance = RunAllowance { run: self, plan, tracked, tracking, granted };
+        let verifier = Verifier { hands: self.hands, allowance: &allowance, log: publication.log };
+        let verified = verifier.verify(&Attempted { plan, content, npm_files: &edit.npm_files })?;
+        let report = |outcome: &'static str| Report { problems: verified.problems.clone(), named: verified.named.clone(), left_out: verified.left_out.clone(), rejected: verified.rejected.clone(), ..Report::of_plan(&verified.plan, outcome) };
+        match &verified.stop {
+            Some(Stop::Unplanned(young)) => return self.unplanned(young, tracked, report("deferred")),
+            Some(Stop::Deferred(why)) => return Ok(Report { detail: Some(why.clone()), ..report("deferred") }),
+            None if !verified.problems.is_empty() => return Ok(report("verification-failed")),
+            None => {}
+        }
+        let content = tracked_content(&verified, tracked.issue, tracked.attempt.is_some(), publication)?;
+        let (outcome, own) = match reusable {
+            Some(reusable) => ("updated", Some(publication.publish_update(&prepared, reusable.number, &content, Some(0))?.pull_request.clone())),
+            None => match publication.publish_new(&prepared, &content)? {
+                Some(own) => ("published", Some(own)),
+                None => ("nothing-changed", None),
+            },
+        };
+        let Some(own) = own else {
+            return Ok(report(outcome));
+        };
+        // Only when it carries the whole decision, which a retry can reduce. The next run's sync shows it otherwise.
+        if tracked.attempt.is_none() && decision_id(&verified.plan) == decision_id(plan) {
+            if let Err(failure) = self.desk.show_pull_request(tracked.issue, &link(&own), &tracking.assessment) {
+                self.warn("a published PR couldn't be shown on its issue; the next run's sync shows it", tracked.issue, failure.message());
+            }
+        }
+        Ok(report(outcome).with(&own))
+    }
+
+    /// The verification found young versions that the plan didn't have, as one that npm chose. The issue didn't allow them.
+    #[unconfined]
+    fn unplanned(&self, young: &[String], tracked: &TrackedExecution, report: Report) -> Outcome<Report> {
+        let next = if tracked.attempt.is_none() {
+            "a run tries again, and goes ahead once they're past the wait"
+        } else {
+            "this `take-early` attempt has ended; a new reason and label authorize another, or a run goes ahead once they're past the wait"
+        };
+        let notice = format!("secure-it applied this decision, but verification found young versions it didn't plan: {}. Nothing was published; {}.", quoted(young), next);
+        self.desk.post_notice(tracked.issue, &format!("unplanned-young:{}", young.join(",")), &notice)?;
+        Ok(Report { detail: Some(format!("verification found young versions its issue #{} doesn't allow: {}", tracked.issue, young.join(", "))), ..report })
+    }
+
+    /// The issue that an open pull request should name now. One taken early names its attempt's, whatever happens.
+    #[unconfined]
+    fn issue_to_name(&self, already: &Recorded, plan: &ChangePlan) -> Outcome<Option<u64>> {
+        if is_taken_early(&already.own) || self.open.early.has(&already.own, &already.plan)? {
+            return Ok(None);
+        }
+        Ok(self.tracking.ok().and_then(|tracking| tracking.current_issue(plan)))
+    }
+
+    /// Rewrites the text of a pull request that already carries `plan`, when its notes or its issue are others now. What its
+    /// verification recorded, as the cooldown, stays, since a plan that's only computed has none of it.
+    #[unconfined]
+    fn refresh_text(&self, already: &Recorded, plan: &ChangePlan, issue: Option<u64>) -> Outcome<()> {
+        let (publication, own) = (self.publication(), &already.own);
+        let machine = publication.records.machine;
+        let refreshed = with_notes_of(&already.plan, plan);
+        let named = issue.map_or(own.body.clone(), |issue| with_tracked_issue(&own.body, issue));
+        // Written both ways, as evidence that doesn't fit beside the notes is left out.
+        let text = with_plan(&named, &refreshed, machine)?;
+        if text != with_plan(&own.body, &already.plan, machine)? {
+            // The body is the one just read: the rewrite fails when the pull request changed meanwhile.
+            publication.rewrite_text(own.number, &own.head_sha, |_| text.clone())?;
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn removal(&self, removal: &ComputedRemoval, taken: &mut Vec<String>) -> Outcome<Report> {
+        let Some(plan) = &removal.plan else {
+            return Ok(Report { notes: removal.notes.clone(), ..Report::new("floor-removal", "nothing-to-remove") });
+        };
+        let publication = self.publication();
+        let report = |outcome: &'static str| Report { notes: removal.notes.clone(), ..Report::of_plan(plan, outcome) };
+        let owned = self.open.matching(plan, None)?;
+        if let Some(already) = owned.iter().find(|own| own.plan.identity() == plan.identity()) {
+            self.refresh_text(already, plan, None)?;
+            return Ok(report("already-open").with(&already.own));
+        }
+        let reusable = owned.first().map(|owned| &owned.own);
+        let prepared = prepare_unit_branch(publication, &UnitBranch { topic: &plan.topic, reserved: None, reusable, base: &publication.copy.head, now: self.now }, taken)?;
+        let content = self.hands.remove_floors(removal)?;
+        let problems = self.hands.verify(plan, None)?.problems.clone();
+        if !problems.is_empty() {
+            return Ok(Report { problems, ..report("verification-failed") });
+        }
+        if let Some(reusable) = reusable {
+            return Ok(report("updated").with(&publication.publish_update(&prepared, reusable.number, &content, Some(0))?.pull_request));
+        }
+        Ok(match publication.publish_new(&prepared, &content)? {
+            Some(own) => report("published").with(&own),
+            None => report("nothing-changed"),
+        })
+    }
+}
+
+/// The text to publish of a verified edit, with its issue and its plan.
+#[unconfined]
+pub fn tracked_content(verified: &Verified, issue: u64, is_early: bool, publication: &Publication) -> Outcome<tool_runtime::publication_text::Content> {
+    let content = tracking(&verified.content, issue, is_early);
+    let body = with_plan(&content.body, &verified.plan, publication.records.machine)?;
+    Ok(tool_runtime::publication_text::Content { body, ..content.clone() })
+}
+
+pub fn quoted(labels: &[String]) -> String {
+    labels.iter().map(|label| format!("`{}`", label)).collect::<Vec<String>>().join(", ")
+}
+
+fn with_notes_of(published: &ChangePlan, computed: &ChangePlan) -> ChangePlan {
+    let mut refreshed = ChangePlan { notes: computed.notes.clone(), ..published.clone() };
+    if let (Some(removal), Some(own)) = (refreshed.floor_removal.as_mut(), &computed.floor_removal) {
+        removal.notes = own.notes.clone();
+    }
+    refreshed
+}
+
+/// How what a unit came to ends its early attempt, or not.
+fn change_of(report: &Report) -> AttemptChange {
+    match (&report.pull_request, report.outcome) {
+        (Some(own), _) => AttemptChange { pull_request: Some(own.number), outcome: None },
+        (None, "cannot-apply") => AttemptChange::ended(AttemptOutcome::AgentRefused),
+        (None, "deferred") => AttemptChange::ended(AttemptOutcome::Deferred),
+        (None, _) => AttemptChange::ended(AttemptOutcome::Failed),
+    }
+}
+
+/// A run asks its issue again before each retry, since a person may have changed it meanwhile.
+#[derive(Drop)]
+struct RunAllowance<'r> {
+    run: &'r UnitRun<'r>,
+    plan: &'r ChangePlan,
+    tracked: &'r TrackedExecution,
+    tracking: &'r Tracking,
+    granted: Vec<YoungVersion>,
+}
+
+impl Allowance for RunAllowance<'_> {
+    fn young(&self) -> &[PackageVersion] {
+        &self.tracked.young
+    }
+
+    fn granted(&self) -> &[YoungVersion] {
+        &self.granted
+    }
+
+    fn asks_again(&self) -> bool {
+        true
+    }
+
+    #[unconfined]
+    fn against_again(&self) -> Outcome<Option<String>> {
+        let run = self.run;
+        Ok(match self.tracking.disposition(self.plan, run.desk, run.now, run.branches, None)? {
+            Disposition::Proceed(_) => None,
+            Disposition::Defer(why) => Some(why.clone()),
+        })
+    }
+
+    /// A reduced plan is another decision, which nobody allowed to be taken early.
+    #[unconfined]
+    fn against_less(&self) -> Outcome<Option<String>> {
+        let why = self.against_again()?;
+        Ok(why.or(if self.tracking.is_eligible(self.plan) { None } else { Some(EARLY_IS_WHOLE.to_string()) }))
+    }
+}

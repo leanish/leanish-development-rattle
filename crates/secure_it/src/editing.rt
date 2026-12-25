@@ -1,0 +1,211 @@
+//! Writing a plan into the working copy: npm's files first, from npm itself, and then the agent, which gets told what it may
+//! touch.
+
+use agent::log::Level;
+use agent::sandbox::Sandboxed;
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::ordered::Ordered;
+use gate::config::Config;
+use gate::floors::FLOORS_PATH;
+use gate::npm_registry::NpmRegistry;
+use gate::shape::{list_of, object};
+use gate::tree::{Tree, WorkingTree};
+use platform::paths;
+use tool_runtime::command::ToolRun;
+use tool_runtime::git_copies::{FileState, GitCopy};
+use tool_runtime::local_files::write_local;
+use tool_runtime::manifests::with_planned_dependencies;
+use tool_runtime::plan_blocks::check_no_marker;
+use tool_runtime::publication_text::Content;
+use versions::scheme::Ecosystem;
+
+use crate::floor_gradle::gradle_floors;
+use crate::floor_removal::ComputedRemoval;
+use crate::hands::{copy_at, Answer, Details, Edit, Mode};
+use crate::locks::Locks;
+use crate::npm_copy::NpmCopy;
+use crate::npm_floor_history::reconciled;
+use crate::npm_materialize::materialize;
+use crate::npm_window::npm_window;
+use crate::plan::{ChangePlan, PlannedMove};
+use crate::plan_block::with_plan;
+use crate::plan_record::carried_json;
+
+const REMOVAL_TITLE: &str = "removing redundant security floors";
+
+#[derive(Clone, Copy)]
+pub struct Editor<'a> {
+    pub context: &'a ToolRun<'a>,
+    pub base: &'a dyn Tree,
+    /// The base's.
+    pub config: &'a Config,
+    pub registry: &'a NpmRegistry<'a>,
+}
+
+/// npm's part of an edit.
+#[derive(Drop)]
+struct Written {
+    files: Ordered<String>,
+    /// What the agent has to let npm take too, if it installs anything.
+    excluded: Vec<String>,
+}
+
+impl Editor<'_> {
+    fn root(&self) -> &str {
+        &self.context.copy.path
+    }
+
+    fn git(&self) -> GitCopy<'_> {
+        GitCopy { machine: self.context.machine, copy: &self.context.copy }
+    }
+
+    #[unconfined]
+    pub fn apply(&self, plan: &ChangePlan, mode: Mode, details: &Details) -> Outcome<Edit> {
+        let mut restored = details.restored.clone();
+        let written = self.npm_files(plan)?;
+        self.write(plan, &written.files)?;
+        for state in restored.iter_mut().filter(|state| written.files.has(&state.path)) {
+            // Git's index keeps what was restored.
+            *state = FileState { index: state.index.clone(), ..self.git().file_state(&state.path)? };
+        }
+        let input = self.input(plan, mode, &written, details);
+        let answer = answer_of(&self.context.agent.ask(&input, &restored)?)?;
+        Ok(Edit { npm_files: written.files.clone(), answer })
+    }
+
+    /// The npm floors keep what the pull request had recorded of them.
+    #[unconfined]
+    pub fn write_again(&self, plan: &ChangePlan) -> Outcome<Ordered<String>> {
+        let mut files = self.npm_files(plan)?.files.clone();
+        if let (Some(computed), Some(merged)) = (files.get(FLOORS_PATH).cloned(), WorkingTree::new(self.root()).read(FLOORS_PATH)?) {
+            files.set(FLOORS_PATH, reconciled(&computed, &merged)?);
+        }
+        self.write(plan, &files)?;
+        Ok(files)
+    }
+
+    #[unconfined]
+    fn npm_files(&self, plan: &ChangePlan) -> Outcome<Written> {
+        let context = self.context;
+        let window = npm_window(plan, &Locks::read(self.base)?, self.config, self.registry, context.now)?;
+        for note in &window.notes {
+            context.log.write(Level::Warn, "secure-it: npm release-age exclusion", vec![("detail", Json::text(note))]);
+        }
+        let excluded = window.excluded.clone();
+        if !plan.moves.iter().any(|own| own.from.ecosystem() == Ecosystem::Npm) {
+            return Ok(Written { files: Ordered::new(), excluded });
+        }
+        let exported = self.git().export(self.base.id())?;
+        let copy = copy_at(&context.copy, exported.file("tree"));
+        let machine = Sandboxed { machine: context.machine, policy: context.policy, copy: &copy };
+        let npm = NpmCopy { machine: &machine, root: &copy.path, release_age_days: self.config.release_age_days, excluded: &excluded };
+        let files = materialize(plan, self.base, &npm, context.now)?;
+        Ok(Written { files, excluded })
+    }
+
+    /// A major's adaptation may have changed the rest of a manifest, which stays.
+    #[unconfined]
+    fn write(&self, plan: &ChangePlan, files: &Ordered<String>) -> Outcome<()> {
+        let is_major = plan.moves.iter().any(|own| own.is_major);
+        for (path, text) in files.entries() {
+            let current = if is_major && paths::name(path) == "package.json" { WorkingTree::new(self.root()).read(path)? } else { None };
+            let text = match current {
+                Some(current) => with_planned_dependencies(&current, text, path)?,
+                None => text.clone(),
+            };
+            write_local(self.root(), path, &text)?;
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn restore(&self, path: &str) -> Outcome<Option<FileState>> {
+        let Some(text) = self.base.read(path)? else {
+            return Ok(None);
+        };
+        write_local(self.root(), path, &text)?;
+        self.git().file_state(path).map(Some)
+    }
+
+    /// The agent is only needed for what a Gradle build declares.
+    #[unconfined]
+    pub fn remove_floors(&self, removal: &ComputedRemoval) -> Outcome<Content> {
+        let Some(plan) = &removal.plan else {
+            return fail("there are no floors to remove".to_string());
+        };
+        for (path, text) in &removal.files {
+            write_local(self.root(), path, text)?;
+        }
+        let floors = plan.floor_removal.as_ref().map_or(Vec::new(), |removal| removal.floors.clone());
+        if !gradle_floors(&floors).is_empty() {
+            let mut files = Ordered::new();
+            for (path, text) in &removal.files {
+                files.set(path, text.clone());
+            }
+            let input = self.input(plan, Mode::Apply, &Written { files, excluded: Vec::new() }, &Details::default());
+            if let Answer::Refused(why) = answer_of(&self.context.agent.ask(&input, &[])?)? {
+                return fail(format!("the agent couldn't remove the planned Gradle declarations: {}", why));
+            }
+        }
+        let body = with_plan("These security floors aren't needed any more.", plan, self.context.machine)?;
+        Ok(Content { title: REMOVAL_TITLE.to_string(), body, commit_message: REMOVAL_TITLE.to_string() })
+    }
+
+    fn input(&self, plan: &ChangePlan, mode: Mode, written: &Written, details: &Details) -> Json {
+        let mut input = Object::of(vec![
+            ("repo", Json::text(&self.context.records.repo)),
+            ("mode", Json::text(mode.name())),
+            ("today", Json::text(&self.context.now.day())),
+            ("moves", Json::List(plan.moves.iter().map(move_input).collect())),
+            ("floorsFile", Json::text(FLOORS_PATH)),
+            ("npmAgeExclusions", list_of(&written.excluded)),
+            ("toolWritten", Json::List(written.files.entries().iter().map(|(path, _)| Json::text(path)).collect())),
+        ]);
+        if let Some(removal) = &plan.floor_removal {
+            let floors = gradle_floors(&removal.floors).into_iter().map(|(floor, places)| object(vec![
+                ("ecosystem", Some(Json::text(Ecosystem::Maven.name()))),
+                ("package", Some(Json::text(&floor.package))),
+                ("version", Some(Json::text(&floor.version))),
+                ("declaredIn", Some(Json::text(&floor.declared_in))),
+                ("locations", Some(list_of(places))),
+                ("advisories", Some(list_of(&floor.advisories))),
+            ]));
+            input.set("floorRemovals", Json::List(floors.collect()));
+        }
+        for (name, texts) in [("failingChecks", &details.failing_checks), ("conflicted", &details.conflicted), ("rejected", &details.rejected)] {
+            if let Some(texts) = texts {
+                input.set(name, list_of(texts));
+            }
+        }
+        Json::Object(input)
+    }
+}
+
+fn move_input(own: &PlannedMove) -> Json {
+    let said = |text: &str| Some(Json::text(text));
+    object(vec![
+        ("ecosystem", said(own.from.ecosystem().name())),
+        ("name", said(own.name())),
+        ("from", said(&own.from.version)),
+        ("to", said(&own.to)),
+        ("mechanism", said(own.mechanism.name())),
+        ("locations", Some(list_of(&own.locations))),
+        ("advisories", Some(list_of(&own.advisories))),
+        ("major", Some(Json::Bool(own.is_major))),
+        ("commitSha", own.commit.as_ref().map(|commit| Json::text(commit))),
+        ("declaredAs", own.declared_as.as_ref().map(|alias| Json::text(alias))),
+        ("carries", own.carries.as_ref().map(|carried| Json::List(carried.iter().map(carried_json).collect()))),
+    ])
+}
+
+fn answer_of(answer: &Json) -> Outcome<Answer> {
+    let text = |value: Option<&Json>| value.and_then(|value| value.as_text()).unwrap_or_default().to_string();
+    let publication = answer.get("publication").filter(|publication| publication.as_object().is_some());
+    let Some(publication) = publication.filter(|_| text(answer.get("outcome")) == "applied") else {
+        return Ok(Answer::Refused(text(answer.get("summary"))));
+    };
+    let body = text(publication.get("body"));
+    check_no_marker(&body)?;
+    Ok(Answer::Applied(Content { title: text(publication.get("title")), body, commit_message: text(publication.get("commitMessage")) }))
+}

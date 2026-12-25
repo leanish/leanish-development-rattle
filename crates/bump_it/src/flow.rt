@@ -44,6 +44,8 @@ pub trait Hands {
 pub trait Work {
     fn with_hands<R: Drop, F: FnOnce(&dyn Hands) -> Outcome<R> + Drop + Unconditional>(&self, base: &str, act: F) -> Outcome<R>;
     fn on_base<R: Drop, F: FnOnce(&dyn OnBase) -> Outcome<R> + Drop + Unconditional>(&self, base: &str, act: F) -> Outcome<R>;
+    /// Why the agent's own program already failed in this run.
+    fn agent_failure(&self) -> Option<String>;
 }
 
 /// A run of the tool.
@@ -392,6 +394,10 @@ impl<W: Work + Drop> Flow<'_, W> {
 }
 
 impl<W: Work + Drop> Steps for Flow<'_, W> {
+    fn agent_failure(&self) -> Option<String> {
+        self.work.agent_failure()
+    }
+
     #[unconfined]
     fn rebase(&self, own: &PullRequest, prepared: &Prepared, publication: &Publication) -> Outcome<Rebase> {
         self.work.on_base(&prepared.base, |look| self.rebase_on(look, own, prepared, publication))

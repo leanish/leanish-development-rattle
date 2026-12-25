@@ -13,6 +13,7 @@ use gate::carrier_candidates::CarriedPackage;
 use gate::changes::VersionCatalog;
 use gate::config::Config;
 use gate::exceptions::Exceptions;
+use gate::floors::Floor;
 use gate::gradle::{Build, Configuration, Constraint, Coordinates, Declaration, Edge, GradleInventory};
 use gate::gradle_sources::GradleSources;
 use gate::inventory::NpmLockfile;
@@ -26,9 +27,12 @@ use gate::snapshot::{Advisory, Gathered, Scanner, Snapshot, Source};
 use gate::source_repos::npm_package_url;
 use gate::tree::Tree;
 use gate::young_fixes::RecordedVetoes;
+use platform::files::{self, TemporaryFolder};
 use platform::http::{Request, Response, Unanswered};
 use platform::machine::Machine;
+use platform::paths;
 use platform::process::{Command, Environment, Finished};
+use tool_runtime::local_files::write_local;
 use versions::scheme::Ecosystem;
 
 use crate::locks::{Lock, Locks};
@@ -323,6 +327,123 @@ pub fn inventory(configurations: &[(&str, &str, &str)]) -> GradleInventory {
         }
     };
     GradleInventory { tree: "tree".to_string(), builds: vec![Build { path: ".".to_string(), configurations: configurations.iter().map(configuration).collect() }] }
+}
+
+/// That inventory, with a reason for every declaration of the package.
+pub fn because(mut inventory: GradleInventory, name: &str, reason: &str) -> GradleInventory {
+    for declaration in inventory.builds.iter_mut().flat_map(|build| build.configurations.iter_mut()).flat_map(|configuration| configuration.declared.iter_mut()) {
+        if declaration.constraint.coordinates() == name {
+            declaration.reason = Some(reason.to_string());
+        }
+    }
+    inventory
+}
+
+/// One for `CVE-2026-12345`, at 1.0.0.
+pub fn floor(ecosystem: &str, package: &str, selector: &str) -> Floor {
+    let file = if ecosystem == "npm" { "package.json" } else { "build.gradle" };
+    let record = format!(
+        r#"{{"floors":[{{"ecosystem":"{}","package":"{}","version":"1.0.0","declaredIn":"{}","selector":{},"purpose":"security","advisories":["CVE-2026-12345"],"reason":"a security fix","added":"2026-01-02"}}]}}"#,
+        ecosystem, package, file, selector,
+    );
+    done(gate::floors::read(&Json::parse(&record).unwrap())).remove(0)
+}
+
+/// Those files in a folder of their own.
+pub fn copy_of(content: &[(&str, &str)]) -> TemporaryFolder {
+    let folder = done(TemporaryFolder::new("secure-it-test-"));
+    for (path, text) in content {
+        done(files::make_folders(&folder.file(&paths::parent(path))));
+        done(write_local(folder.path(), path, text));
+    }
+    folder
+}
+
+/// A run of `npm install`, or of `npm update` of some names.
+#[derive(Drop)]
+pub struct NpmRun {
+    pub command: String,
+    /// From 1, counting only the installs.
+    pub turn: usize,
+    pub folder: String,
+    pub manifest: Json,
+    /// Those of the lockfile that it found.
+    packages: Json,
+}
+
+impl NpmRun {
+    pub fn asked(&self, field: &str, name: &str) -> String {
+        self.manifest.dig(&[field, name]).and_then(|spec| spec.as_text()).unwrap_or("").to_string()
+    }
+
+    pub fn version_at(&self, path: &str) -> Option<String> {
+        self.packages.dig(&[path, "version"]).and_then(|version| version.as_text()).map(|version| version.to_string())
+    }
+}
+
+/// npm. What `resolve` says replaces the entries of the lockfile in place, or of a new `package-lock.json`.
+#[derive(Drop)]
+pub struct NpmMachine {
+    pub version: &'static str,
+    resolve: fn(&NpmRun) -> Result<String, String>,
+    environment: Environment,
+    ran: Mutex<Vec<String>>,
+}
+
+impl NpmMachine {
+    pub fn new(resolve: fn(&NpmRun) -> Result<String, String>) -> NpmMachine {
+        NpmMachine { version: "11.20.0", resolve, environment: Environment::new(), ran: Mutex::new(Vec::new()) }
+    }
+
+    /// Each run's arguments.
+    pub fn ran(&self) -> Vec<String> {
+        self.ran.lock().clone()
+    }
+}
+
+impl Machine for NpmMachine {
+    fn environment(&self) -> &Environment {
+        &self.environment
+    }
+
+    fn run(&self, command: &Command) -> Outcome<Finished> {
+        assert_eq!(command.program, "npm");
+        self.ran.lock().push(command.arguments.join(" "));
+        let finished = |code: i32, output: &str, errors: &str| Ok(Finished { code, output: output.as_bytes().to_vec(), errors: errors.as_bytes().to_vec() });
+        if command.arguments == texts(&["--version"]) {
+            return finished(0, self.version, "");
+        }
+        let folder = command.directory.clone().unwrap();
+        let read = |name: &str| done(files::read_text_if_there(&format!("{}/{}", folder, name)));
+        let name = if read("npm-shrinkwrap.json").is_some() { "npm-shrinkwrap.json" } else { "package-lock.json" };
+        let lock = read(name).map(|text| Json::parse(&text).unwrap());
+        let mut packages = lock.as_ref().and_then(|lock| lock.get("packages")).and_then(|packages| packages.as_object()).cloned().unwrap_or_default();
+        let manifest = Json::parse(&read("package.json").unwrap()).unwrap();
+        let words: Vec<String> = command.arguments.iter().take_while(|argument| !argument.starts_with("--")).cloned().collect();
+        let run = NpmRun { command: words.join(" "), turn: self.ran().iter().filter(|ran| ran.starts_with("install")).count(), folder: folder.clone(), packages: Json::Object(packages.clone()), manifest: manifest.clone() };
+        match (self.resolve)(&run) {
+            Ok(entries) => {
+                packages.set("", manifest);
+                for (path, entry) in Json::parse(&format!("{{{}}}", entries)).unwrap().as_object().unwrap().entries() {
+                    packages.set(path, entry.clone());
+                }
+                let lock = Json::Object(Object::of(vec![("lockfileVersion", Json::count(3)), ("packages", Json::Object(packages))]));
+                done(write_local(&folder, name, &lock.compact()));
+                finished(0, "", "")
+            }
+            Err(errors) => finished(1, "", &errors),
+        }
+    }
+
+    fn request(&self, _request: &Request) -> Result<Response, Unanswered> {
+        panic!("npm asks for itself")
+    }
+
+    fn now(&self) -> Moment {
+        Moment::read("2026-01-31T00:00:00Z").unwrap()
+    }
+
+    fn pause(&self, _duration: Duration) {}
 }
 
 // ---- Registries ----

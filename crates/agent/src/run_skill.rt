@@ -1,6 +1,6 @@
 //! One run of a skill, from its input to its checked answer, with a record of what it consumed however it ends.
 
-use data::failure::{Failure, Outcome};
+use data::failure::{fail, Failure, Outcome};
 use data::json::{Json, Object};
 use platform::machine::Machine;
 use platform::time;
@@ -32,9 +32,13 @@ pub struct SkillRunner<'a> {
 }
 
 impl SkillRunner<'_> {
-    /// Has the agent do what the skill says in the working copy, and gives its answer.
+    /// Has the agent do what the skill says in the working copy, and gives its answer. Once the agent's own program failed,
+    /// it isn't started again, since the next one would fail the same way: it has no login or no quota left.
     #[unconfined]
     pub fn run(&self, skill: &Skill, input: &Json, copy: &WorkingCopy) -> Outcome<Json> {
+        if let Some(why) = self.report.agent_failure() {
+            return fail(format!("the coding agent wasn't started again: it already failed in this run ({})", why));
+        }
         skill.require_agent(self.agent.name())?;
         let problems = skill.input_problems(input);
         if !problems.is_empty() {
@@ -59,6 +63,10 @@ impl SkillRunner<'_> {
             CodingAgent::Codex => codex::run(self.machine, &call),
             CodingAgent::ClaudeCode => claude::run(self.machine, &call),
         };
+        if let Some(exit) = &ran.exit {
+            let why = if exit.is_empty() { ran.reply.as_ref().err().map_or("", |failure| failure.message()) } else { exit };
+            self.report.agent_failed(why);
+        }
         let (outcome, answer) = match &ran.reply {
             Err(failure) => ("runner-failed", Err(failure.clone())),
             Ok(reply) => {
@@ -137,6 +145,23 @@ mod tests {
         report.finish(stage.machine.now(), &Ending::Done(Object::new()), |text| line = text.to_string());
         let logged = log.0.lock().join(", ");
         (answer.map(|answer| answer.compact()).map_err(|failure| failure.message().to_string()), logged, done(Json::parse(&line)))
+    }
+
+    #[test]
+    fn a_program_that_failed_isnt_started_again() {
+        let stage = Stage::new();
+        stage.install("claude", "echo 'no quota left' >&2; exit 1");
+        let (log, report) = (Lines(Mutex::new(Vec::new())), RunReport::new());
+        let token = Secret { name: "GH_TOKEN".to_string(), value: "read-token".to_string() };
+        let runner = SkillRunner { machine: &stage.machine, log: &log, report: &report, prices: &[], agent: CodingAgent::ClaudeCode, model: "m", effort: "low", read_token: &token, policy: &stage.policy };
+        let failure = || runner.run(&done(Skill::read("ask", SKILL)), &done(Json::parse("{}")), &stage.copy).unwrap_err().message().to_string();
+        assert!(failure().contains("exited with code 1: no quota left"));
+        assert_eq!(failure(), "the coding agent wasn't started again: it already failed in this run (no quota left)");
+        let mut line = String::new();
+        report.finish(stage.machine.now(), &Ending::Done(Object::new()), |text| line = text.to_string());
+        let line = done(Json::parse(&line));
+        let text = |name: &str| line.get(name).unwrap().compact();
+        assert_eq!((text("status"), text("exitCode"), text("error"), text("result")), (r#""error""#.to_string(), "1".to_string(), r#""the coding agent failed: no quota left""#.to_string(), "{}".to_string()));
     }
 
     fn outcome(line: &Json) -> String {

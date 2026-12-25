@@ -11,7 +11,7 @@ use platform::paths;
 use versions::scheme::Ecosystem;
 
 use crate::actions_changes::ActionsCatalog;
-use crate::catalogs::{MavenCatalog, NpmCatalog};
+use crate::catalogs::{MavenCatalog, RegistryCatalog};
 use crate::changes::VersionCatalog;
 use crate::config::Config;
 use crate::exceptions::Exceptions;
@@ -82,23 +82,25 @@ impl<'a> Planning<'a> {
     }
 }
 
+impl Planning<'_> {
+    fn catalog(&self) -> RegistryCatalog<'_> {
+        RegistryCatalog {
+            npm: &self.registry,
+            maven: MavenCatalog { machine: self.environment.machine, repositories: &self.config().maven_repositories, dates: &self.dates },
+            actions: ActionsCatalog { github: &self.state.actions },
+        }
+    }
+}
+
 impl VersionCatalog for Planning<'_> {
     #[unconfined]
     fn versions(&self, package: &Package) -> Outcome<Option<Vec<String>>> {
-        match package.ecosystem {
-            Ecosystem::Npm => NpmCatalog { registry: &self.registry }.versions(package),
-            Ecosystem::Maven => MavenCatalog { machine: self.environment.machine, repositories: &self.config().maven_repositories, dates: &self.dates }.versions(package),
-            Ecosystem::Actions => ActionsCatalog { github: &self.state.actions }.versions(package),
-        }
+        self.catalog().versions(package)
     }
 
     #[unconfined]
     fn published(&self, version: &PackageVersion) -> Outcome<Option<Moment>> {
-        match version.ecosystem() {
-            Ecosystem::Npm => NpmCatalog { registry: &self.registry }.published(version),
-            Ecosystem::Maven => self.dates.published(version),
-            Ecosystem::Actions => ActionsCatalog { github: &self.state.actions }.published(version),
-        }
+        self.catalog().published(version)
     }
 }
 
