@@ -31,6 +31,7 @@ use crate::report::{config_digest, escaped, Mode, Report};
 use crate::security_candidates;
 use crate::shape::parsed;
 use crate::tree::{Commit, Tree, WorkingTree, WORKING_TREE};
+use crate::verdict::Verdict;
 
 const USAGE: &str = "usage:
   supply-chain candidates --rule security|bump [--head <rev> | --head worktree] [--head-gradle <file>] [--repo <dir>] [--out <file>]
@@ -160,8 +161,7 @@ impl Call<'_> {
             head_sha: self.option("head").unwrap_or("HEAD").to_string(),
             started_at,
             completed_at: started_at,
-            is_completed: false,
-            passes: false,
+            verdict: Verdict::Incomplete,
             failures: Vec::new(),
             warnings: Vec::new(),
             notes: Vec::new(),
@@ -169,12 +169,12 @@ impl Call<'_> {
             error: None,
             cooldown: None,
         };
-        match self.judged(mode, &mut report) {
+        let judged = self.judged(mode, &mut report);
+        report.verdict = Verdict::of(&judged);
+        match judged {
             Ok(outcome) => {
                 report.osv_scanner = Some(outcome.scanner_version);
                 report.config_digest = config_digest(outcome.config_text.as_deref());
-                report.is_completed = true;
-                report.passes = outcome.failures.is_empty();
                 report.failures = outcome.failures;
                 report.warnings = outcome.warnings;
                 report.notes = outcome.notes;
@@ -192,11 +192,7 @@ impl Call<'_> {
         if let Some(path) = self.variable("GITHUB_STEP_SUMMARY") {
             files::append(path, report.markdown().as_bytes())?;
         }
-        Ok(match (report.is_completed, report.passes) {
-            (false, _) => INCOMPLETE,
-            (true, true) => PASSES,
-            (true, false) => FAILS,
-        })
+        Ok(report.verdict.exit_code())
     }
 
     /// Writes down the commits and the cooldown as they're known.
@@ -536,8 +532,7 @@ mod tests {
             head_sha: head.clone(),
             started_at: FakeMachine::new(Vec::new()).now(),
             completed_at: FakeMachine::new(Vec::new()).now(),
-            is_completed: true,
-            passes: true,
+            verdict: Verdict::Passes,
             failures: Vec::new(),
             warnings: Vec::new(),
             notes: Vec::new(),

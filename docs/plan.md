@@ -37,7 +37,7 @@ They describe the finished rewrite. Two parts don't exist yet: the recorded comp
    - Docker has to be running. In CI, the same program runs its commands itself.
 9. **Read and write the original's compressed plans.** It compresses a large plan with brotli, and uncompressed ones wouldn't fit. The tools already need Node to run npm, so the port asks Node's zlib for it.
 10. **Keep Gradle init scripts, skill instructions, JSON schemas and shell guards as they are.** They're data for Gradle, the agents and the shell, not TypeScript. Node is still required to run npm.
-11. **Prove one small property that matters: incomplete evidence can't give a pass.** The gate's worst possible bug is a false pass, and proving is what Rattle is for. The port works without it, so it comes only after the gate matches the original.
+11. **Prove one small property that matters: incomplete evidence can't give a pass.** The gate's worst possible bug is a false pass, and proving is what Rattle is for. Done in [`verdict.rt`](../crates/gate/src/verdict.rt), from what the run gives: an error or a failure can't become a pass, nor exit code 0. That a check gives an error when it lacks evidence is tested, not proved.
 12. **Leave out** npm packaging and publishing, release automation, the agent benchmark and the acceptance fixtures' upkeep. They serve the original project's releases, which this one doesn't replace.
 
 ## What must never change

@@ -1,5 +1,5 @@
 //! The run's report: JSON for machines (secure-it and the `cooldown` job read it), and for people, GitHub's annotations
-//! and a step summary in Markdown. `is_completed` says whether the gate ran to its end; one that didn't never passes.
+//! and a step summary in Markdown. A run that didn't get to its end has no other verdict.
 
 use codec::sha2;
 use data::json::{Json, Object};
@@ -7,6 +7,7 @@ use data::moment::Moment;
 
 use crate::cooldown::Cooldown;
 use crate::shape::list_of;
+use crate::verdict::Verdict;
 
 /// Version 2 has the cooldown of a comparison.
 pub const REPORT_SCHEMA_VERSION: u32 = 2;
@@ -37,8 +38,7 @@ pub struct Report {
     pub head_sha: String,
     pub started_at: Moment,
     pub completed_at: Moment,
-    pub is_completed: bool,
-    pub passes: bool,
+    pub verdict: Verdict,
     pub failures: Vec<String>,
     pub warnings: Vec<String>,
     pub notes: Vec<String>,
@@ -57,8 +57,12 @@ pub fn config_digest(text: Option<&str>) -> String {
 }
 
 impl Report {
-    fn verdict(&self) -> &'static str {
-        if self.passes { "pass" } else { "fail" }
+    fn verdict_text(&self) -> &'static str {
+        if self.verdict == Verdict::Passes { "pass" } else { "fail" }
+    }
+
+    fn is_completed(&self) -> bool {
+        self.verdict != Verdict::Incomplete
     }
 
     /// The file's content.
@@ -76,8 +80,8 @@ impl Report {
         report.set("headSha", Json::text(&self.head_sha));
         report.set("startedAt", Json::text(&self.started_at.iso()));
         report.set("completedAt", Json::text(&self.completed_at.iso()));
-        report.set("completed", Json::Bool(self.is_completed));
-        report.set("verdict", Json::text(self.verdict()));
+        report.set("completed", Json::Bool(self.is_completed()));
+        report.set("verdict", Json::text(self.verdict_text()));
         report.set("failures", list_of(&self.failures));
         report.set("warnings", list_of(&self.warnings));
         report.set("notes", list_of(&self.notes));
@@ -98,16 +102,16 @@ impl Report {
         lines.extend(self.warnings.iter().map(|text| marked("warning", "!", text)));
         lines.extend(self.gaps.iter().map(|gap| format!("? gap: {}", gap)));
         lines.extend(self.notes.iter().map(|note| format!("· {}", note)));
-        let ending = if self.is_completed { "" } else { " (didn't complete)" };
-        lines.push(format!("supply-chain {}: {}{}", self.mode.name(), self.verdict(), ending));
+        let ending = if self.is_completed() { "" } else { " (didn't complete)" };
+        lines.push(format!("supply-chain {}: {}{}", self.mode.name(), self.verdict_text(), ending));
         lines
     }
 
     pub fn markdown(&self) -> String {
-        let outcome = match (self.is_completed, self.passes) {
-            (false, _) => "❌ didn't complete",
-            (true, true) => "✅ pass",
-            (true, false) => "❌ fail",
+        let outcome = match self.verdict {
+            Verdict::Incomplete => "❌ didn't complete",
+            Verdict::Passes => "✅ pass",
+            Verdict::Fails => "❌ fail",
         };
         let against = self.base_sha.as_ref().map_or(String::new(), |base| format!(" against `{}`", short(base)));
         let mut text = format!("## supply-chain {}: {}\n", self.mode.name(), outcome);
@@ -166,8 +170,7 @@ mod tests {
             head_sha: "a".repeat(40),
             started_at: Moment::read("2026-10-10T00:00:00Z").unwrap(),
             completed_at: Moment::read("2026-10-10T00:00:05Z").unwrap(),
-            is_completed: true,
-            passes: false,
+            verdict: Verdict::Fails,
             failures: texts(&["a|b 100%\nmore"]),
             warnings: texts(&["careful"]),
             notes: texts(&["fixed: x"]),
@@ -191,7 +194,7 @@ mod tests {
 
     #[test]
     fn logs_for_people_or_for_github() {
-        let stopped = Report { is_completed: false, error: Some("no network".to_string()), gaps: texts(&["x"]), ..report() };
+        let stopped = Report { verdict: Verdict::Incomplete, error: Some("no network".to_string()), gaps: texts(&["x"]), ..report() };
         assert_eq!(stopped.log_lines(false).join("|"), "✗ a|b 100%\nmore|✗ no network|! careful|? gap: x|· fixed: x|supply-chain compare: fail (didn't complete)");
         assert_eq!(stopped.log_lines(true)[..3].join(" "), "::error::a|b 100%25%0Amore ::error::no network ::warning::careful");
     }
@@ -200,9 +203,9 @@ mod tests {
     fn summarizes_in_markdown() {
         let expected = "## supply-chain compare: ❌ fail\n`aaaaaaaaaaaa` against `bbbbbbbbbbbb`, advisories as of 2026-10-10T00:00:00.000Z.\n\n### Failures (1)\n\n- a\\|b 100%\nmore\n\n### Warnings (1)\n\n- careful\n\n### Notes (1)\n\n- fixed: x\n\n";
         assert_eq!(report().markdown(), expected);
-        let held = Report { cooldown: Some(holding_one()), passes: true, ..report() }.markdown();
+        let held = Report { cooldown: Some(holding_one()), verdict: Verdict::Passes, ..report() }.markdown();
         assert!(held.starts_with("## supply-chain compare: ✅ pass\n") && held.contains("\n### Held by the 7-day cooldown (1)\n\n- npm vite@8.3.3: published"));
-        let stopped = Report { is_completed: false, error: Some("no".to_string()), base_sha: None, ..report() }.markdown();
+        let stopped = Report { verdict: Verdict::Incomplete, error: Some("no".to_string()), base_sha: None, ..report() }.markdown();
         assert!(stopped.starts_with("## supply-chain compare: ❌ didn't complete\n`aaaaaaaaaaaa`, advisories as of 2026-10-10T00:00:00.000Z.\n\n**Error:** no\n"));
     }
 

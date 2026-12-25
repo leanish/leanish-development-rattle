@@ -56,6 +56,7 @@ pub mod snapshot;
 pub mod source_repos;
 pub mod take_snapshot;
 pub mod tree;
+pub mod verdict;
 pub mod young_fixes;
 pub mod young_versions;
 #[cfg(test)]
