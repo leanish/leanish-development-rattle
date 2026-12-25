@@ -1,11 +1,11 @@
-// Starts a program in its container, and runs on this Mac the commands that it asks for. It decides nothing: which
-// commands, with what environment and for how long is all the program's.
+// Starts a program in its container, and does on this Mac what it asks for: running commands, and reading and writing
+// files. It decides nothing: which commands, with what environment and for how long is all the program's.
 //
 // Both sides write frames: a line of JSON, and after it as many bytes as its `bytes` says. The program's side is
 // crates/platform/src/remote.rt.
 import { spawn } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { constants, homedir, tmpdir } from "node:os";
+import * as fs from "node:fs";
+import { constants } from "node:os";
 import { pathToFileURL } from "node:url";
 
 const SIGNALS = ["SIGHUP", "SIGINT", "SIGTERM"];
@@ -63,6 +63,45 @@ function killGroup(id) {
     process.kill(-id, "SIGKILL");
   } catch {
     // It's gone already.
+  }
+}
+
+const KINDS = [["file", "isFile"], ["folder", "isDirectory"], ["link", "isSymbolicLink"]];
+
+function entry(stats) {
+  return { kind: KINDS.find(([, is]) => stats[is]())?.[0] ?? "other", size: stats.size, mode: stats.mode & 0o7777 };
+}
+
+/** Each gives the answer's fields, or the bytes that were read. crates/platform/src/disk.rt says what they mean. */
+const DISK = {
+  read: ({ path }) => fs.readFileSync(path),
+  write: ({ path }, payload) => fs.writeFileSync(path, payload),
+  append: ({ path }, payload) => fs.appendFileSync(path, payload),
+  writeNewPrivate: ({ path }, payload) => fs.writeFileSync(path, payload, { flag: "wx", mode: 0o600 }),
+  link: ({ path, to }) => fs.symlinkSync(to, path),
+  linkTarget: ({ path }) => ({ path: fs.readlinkSync(path) }),
+  setMode: ({ path, mode }) => fs.chmodSync(path, mode),
+  entry: ({ path }) => entry(fs.statSync(path)),
+  linkEntry: ({ path }) => entry(fs.lstatSync(path)),
+  names: ({ path }) => ({ names: fs.readdirSync(path) }),
+  realPath: ({ path }) => ({ path: fs.realpathSync.native(path) }),
+  makeFolders: ({ path }) => void fs.mkdirSync(path, { recursive: true }),
+  makePrivateFolders: ({ path }) => void fs.mkdirSync(path, { recursive: true, mode: 0o700 }),
+  makeTemporaryFolder: ({ path }) => void fs.mkdirSync(path, { mode: 0o700 }),
+  rename: ({ path, to }) => fs.renameSync(path, to),
+  removeFile: ({ path }) => fs.unlinkSync(path),
+  removeFolder: ({ path }) => fs.rmSync(path, { recursive: true }),
+};
+
+/** The header of the answer and its payload. */
+export function onDisk(request, payload) {
+  try {
+    const answer = DISK[request.disk](request, payload);
+    return Buffer.isBuffer(answer) ? [{ event: "done" }, answer] : [{ event: "done", ...answer }];
+  } catch (error) {
+    // Node ends the message with the call and the paths, which the program adds by itself.
+    const reason = error.syscall === undefined ? error.message : error.message.split(`, ${error.syscall}`)[0];
+    return [{ event: "failed", reason, isMissing: error.code === "ENOENT" || error.code === "ENOTDIR" }];
   }
 }
 
@@ -130,6 +169,10 @@ export function commandRunner(send, print) {
     const { id } = header;
     const child = children.get(id);
     if (header.print) print(payload);
+    else if (header.disk) {
+      const [answer, bytes] = onDisk(header, payload);
+      send({ id, ...answer }, bytes);
+    }
     else if (header.killGroups) for (const group of groups) killGroup(group);
     else if (header.run) run(id, header.run, payload);
     else if (header.endGroup) void endGroup(id, child);
@@ -142,32 +185,17 @@ export function commandRunner(send, print) {
   return { handle, killAll };
 }
 
-function isInside(path, folder) {
-  return path === folder || path.startsWith(`${folder}/`);
-}
-
-/** The folders that the program works in. One inside another comes with it. */
-export function sharedFolders(folders) {
-  const real = [...new Set(folders.map((folder) => realpathSync(folder)))];
-  return real.filter((folder) => !real.some((other) => other !== folder && isInside(folder, other)));
-}
-
-export function containerArguments(image, program, args, folders) {
-  // It could ask for any command, so that it can write in all of these isn't what keeps anything safe.
-  const mounts = folders.flatMap((folder) => ["--mount", `type=bind,source=${folder},target=${folder}`]);
+export function containerArguments(image, program, args) {
   return [
     ...["run", "--rm", "-i", "--platform", "linux/amd64", "--network", "none", "--read-only", "--cap-drop", "ALL"],
-    ...["--security-opt", "no-new-privileges", "--user", `${process.getuid()}:${process.getgid()}`, "--env", "LEANISH_HELPER=1"],
-    ...mounts,
+    ...["--security-opt", "no-new-privileges", "--user", "65534:65534", "--env", "LEANISH_HELPER=1"],
     ...["--mount", `type=bind,source=${program},target=/program,readonly`, image, "/program", ...args],
   ];
 }
 
 async function main([image, program, ...args]) {
-  const home = process.env.HOME || homedir();
-  const folders = sharedFolders([home, tmpdir(), "/tmp"]);
   // Docker's own settings may come from the environment; the program gets the environment in the first frame.
-  const container = spawn("docker", containerArguments(image, program, args, folders), {
+  const container = spawn("docker", containerArguments(image, program, args), {
     // Away from the terminal's Ctrl-C, which would end it before it cleans up.
     detached: true,
     stdio: ["pipe", "pipe", "inherit"],
@@ -202,4 +230,4 @@ async function main([image, program, ...args]) {
   process.stdout.write("", () => process.exit());
 }
 
-if (import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) await main(process.argv.slice(2));
+if (import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) await main(process.argv.slice(2));

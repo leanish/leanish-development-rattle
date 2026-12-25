@@ -1,17 +1,9 @@
 //! Files and folders by their paths as text. Failures read as Node's do.
 
-use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use data::failure::{Failure, Outcome};
 
-use data::failure::{fail, Failure, Outcome};
-
+use crate::disk::{Done, Operation, Refusal};
 use crate::{paths, process, time};
-
-const NO_SUCH_FILE: i32 = 2;
-/// Something on the way to the file isn't a folder, so there's no such file either.
-const NOT_A_FOLDER: i32 = 20;
 
 /// What is at a path.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,13 +24,13 @@ pub enum Kind {
 
 #[unconfined]
 pub fn read(path: &str) -> Outcome<Vec<u8>> {
-    fs::read(path).map_err(|error| failure(&error, "open", path))
+    Ok(did(Operation::Read, path)?.bytes.clone())
 }
 
 /// Nothing when there's no such file.
 #[unconfined]
 pub fn read_if_there(path: &str) -> Outcome<Option<Vec<u8>>> {
-    unless_missing(fs::read(path), "open", path)
+    Ok(did_if_there(Operation::Read, path)?.map(|done| done.bytes.clone()))
 }
 
 /// Bytes that aren't UTF-8 become replacement characters, as they do in Node.
@@ -58,148 +50,106 @@ pub fn text_of(bytes: &[u8]) -> String {
 
 #[unconfined]
 pub fn write(path: &str, bytes: &[u8]) -> Outcome<()> {
-    fs::write(path, bytes).map_err(|error| failure(&error, "open", path))
+    did(Operation::Write(bytes), path).map(|_| ())
 }
 
 #[unconfined]
 pub fn append(path: &str, bytes: &[u8]) -> Outcome<()> {
-    let file = fs::OpenOptions::new().append(true).create(true).open(path);
-    file.and_then(|mut file| file.write_all(bytes)).map_err(|error| failure(&error, "open", path))
+    did(Operation::Append(bytes), path).map(|_| ())
 }
 
 /// Makes `path` a symbolic link to `target`.
 #[unconfined]
 pub fn link(target: &str, path: &str) -> Outcome<()> {
-    std::os::unix::fs::symlink(target, path).map_err(|error| failure(&error, "symlink", path))
+    did(Operation::Link(target), path).map(|_| ())
 }
 
 /// Where a symbolic link points to, as it's written.
 #[unconfined]
 pub fn link_target(path: &str) -> Outcome<String> {
-    let target = fs::read_link(path).map_err(|error| failure(&error, "readlink", path))?;
-    match target.to_str() {
-        Some(target) => Ok(target.to_string()),
-        None => fail(format!("{} points to a path that isn't UTF-8", path)),
-    }
+    Ok(did(Operation::LinkTarget, path)?.path.clone())
 }
 
 #[unconfined]
 pub fn make_executable(path: &str) -> Outcome<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|error| failure(&error, "chmod", path))
+    did(Operation::SetMode(0o755), path).map(|_| ())
 }
 
 /// Lets nobody else read or write the file.
 #[unconfined]
 pub fn make_private(path: &str) -> Outcome<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| failure(&error, "chmod", path))
+    did(Operation::SetMode(0o600), path).map(|_| ())
 }
 
 /// What is at `path`, past any links; nothing when there's nothing.
 #[unconfined]
 pub fn entry(path: &str) -> Outcome<Option<Entry>> {
-    Ok(unless_missing(fs::metadata(path), "stat", path)?.map(|metadata| entry_of(&metadata)))
+    Ok(did_if_there(Operation::Entry, path)?.and_then(|done| done.entry))
 }
 
 /// The same, but a link is itself the entry.
 #[unconfined]
 pub fn link_entry(path: &str) -> Outcome<Option<Entry>> {
-    Ok(unless_missing(fs::symlink_metadata(path), "lstat", path)?.map(|metadata| entry_of(&metadata)))
-}
-
-fn entry_of(metadata: &fs::Metadata) -> Entry {
-    let kind = if metadata.is_file() {
-        Kind::File
-    } else if metadata.is_dir() {
-        Kind::Folder
-    } else if metadata.is_symlink() {
-        Kind::Link
-    } else {
-        Kind::Other
-    };
-    Entry { kind, size: metadata.len(), mode: metadata.permissions().mode() & 0o7777 }
+    Ok(did_if_there(Operation::LinkEntry, path)?.and_then(|done| done.entry))
 }
 
 /// The names in a folder, in no particular order.
 #[unconfined]
 pub fn names(folder: &str) -> Outcome<Vec<String>> {
-    names_from(fs::read_dir(folder).map_err(|error| failure(&error, "scandir", folder))?, folder)
+    Ok(did(Operation::Names, folder)?.names.clone())
 }
 
 /// The same; nothing when there's no such folder.
 #[unconfined]
 pub fn names_if_there(folder: &str) -> Outcome<Option<Vec<String>>> {
-    match unless_missing(fs::read_dir(folder), "scandir", folder)? {
-        Some(entries) => Ok(Some(names_from(entries, folder)?)),
-        None => Ok(None),
-    }
-}
-
-#[unconfined]
-fn names_from(entries: fs::ReadDir, folder: &str) -> Outcome<Vec<String>> {
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| failure(&error, "scandir", folder))?;
-        names.push(entry.file_name().to_string_lossy().to_string());
-    }
-    Ok(names)
+    Ok(did_if_there(Operation::Names, folder)?.map(|done| done.names.clone()))
 }
 
 /// The path with every link followed.
 #[unconfined]
 pub fn real_path(path: &str) -> Outcome<String> {
-    path_text(fs::canonicalize(path).map_err(|error| failure(&error, "realpath", path))?, path)
+    Ok(did(Operation::RealPath, path)?.path.clone())
 }
 
 /// The same; nothing when there's nothing at its end, or a link on the way is broken.
 #[unconfined]
 pub fn real_path_if_there(path: &str) -> Outcome<Option<String>> {
-    match unless_missing(fs::canonicalize(path), "realpath", path)? {
-        Some(real) => Ok(Some(path_text(real, path)?)),
-        None => Ok(None),
-    }
-}
-
-fn path_text(real: PathBuf, path: &str) -> Outcome<String> {
-    match real.to_str() {
-        Some(real) => Ok(real.to_string()),
-        None => fail(format!("the real path of {} isn't text", path)),
-    }
+    Ok(did_if_there(Operation::RealPath, path)?.map(|done| done.path.clone()))
 }
 
 /// Makes the folder and those above it. It may be there already.
 #[unconfined]
 pub fn make_folders(path: &str) -> Outcome<()> {
-    fs::create_dir_all(path).map_err(|error| failure(&error, "mkdir", path))
+    did(Operation::MakeFolders, path).map(|_| ())
 }
 
 /// The same, but nobody else can look into those that it makes.
 #[unconfined]
 pub fn make_private_folders(path: &str) -> Outcome<()> {
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(path).map_err(|error| failure(&error, "mkdir", path))
+    did(Operation::MakePrivateFolders, path).map(|_| ())
 }
 
 /// Makes a file that nobody else can read. It mustn't be there yet.
 #[unconfined]
 pub fn write_new_private(path: &str, bytes: &[u8]) -> Outcome<()> {
-    let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
-    file.and_then(|mut file| file.write_all(bytes)).map_err(|error| failure(&error, "open", path))
+    did(Operation::WriteNewPrivate(bytes), path).map(|_| ())
 }
 
 /// Gives a file another name, at once: whoever opens `to` finds all of the old one or all of the new.
 #[unconfined]
 pub fn rename(from: &str, to: &str) -> Outcome<()> {
-    fs::rename(from, to).map_err(|error| failure(&error, "rename", from))
+    did(Operation::Rename(to), from).map(|_| ())
 }
 
 /// Removes a file, or a folder and all it holds, if it's there.
 #[unconfined]
 pub fn remove(path: &str) -> Outcome<()> {
-    let removed = match link_entry(path)? {
+    let removal = match link_entry(path)? {
         None => return Ok(()),
-        Some(Entry { kind: Kind::Folder, .. }) => fs::remove_dir_all(path),
-        Some(_) => fs::remove_file(path),
+        Some(Entry { kind: Kind::Folder, .. }) => Operation::RemoveFolder,
+        Some(_) => Operation::RemoveFile,
     };
-    removed.map_err(|error| failure(&error, "rm", path))
+    did(removal, path).map(|_| ())
 }
 
 /// The folder for temporary files, with links followed.
@@ -218,11 +168,8 @@ impl TemporaryFolder {
     #[unconfined]
     pub fn new(prefix: &str) -> Outcome<TemporaryFolder> {
         let path = paths::join(&[&temporary_root()?, &format!("{}{}", prefix, time::uuid()?)]);
-        fs::create_dir(path.as_str()).map_err(|error| failure(&error, "mkdtemp", &path))?;
-        let folder = TemporaryFolder { path, is_kept: false };
-        // Only this user may look inside.
-        fs::set_permissions(folder.path.as_str(), fs::Permissions::from_mode(0o700)).map_err(|error| failure(&error, "chmod", &folder.path))?;
-        Ok(folder)
+        did(Operation::MakeTemporaryFolder, &path)?;
+        Ok(TemporaryFolder { path, is_kept: false })
     }
 
     pub fn path(&self) -> &str {
@@ -250,30 +197,23 @@ impl Drop for TemporaryFolder {
     }
 }
 
-fn unless_missing<T>(result: io::Result<T>, call: &str, path: &str) -> Outcome<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if matches!(error.raw_os_error(), Some(NO_SUCH_FILE | NOT_A_FOLDER)) => Ok(None),
-        Err(error) => Err(failure(&error, call, path)),
+#[unconfined]
+fn did(operation: Operation, path: &str) -> Outcome<Done> {
+    operation.on(path).map_err(|refusal| failure(&refusal, operation, path))
+}
+
+/// Nothing when there's nothing at `path`.
+#[unconfined]
+fn did_if_there(operation: Operation, path: &str) -> Outcome<Option<Done>> {
+    match operation.on(path) {
+        Ok(done) => Ok(Some(done)),
+        Err(refusal) if refusal.is_missing => Ok(None),
+        Err(refusal) => Err(failure(&refusal, operation, path)),
     }
 }
 
-fn failure(error: &io::Error, call: &str, path: &str) -> Failure {
-    let reason = match error.raw_os_error() {
-        Some(1) => "EPERM: operation not permitted",
-        Some(NO_SUCH_FILE) => "ENOENT: no such file or directory",
-        Some(13) => "EACCES: permission denied",
-        Some(17) => "EEXIST: file already exists",
-        Some(NOT_A_FOLDER) => "ENOTDIR: not a directory",
-        Some(21) => "EISDIR: illegal operation on a directory",
-        Some(28) => "ENOSPC: no space left on device",
-        Some(30) => "EROFS: read-only file system",
-        Some(36) => "ENAMETOOLONG: name too long",
-        Some(39) => "ENOTEMPTY: directory not empty",
-        Some(40) => "ELOOP: too many symbolic links encountered",
-        _ => return Failure::new(format!("{}, {} '{}'", error, call, path)),
-    };
-    Failure::new(format!("{}, {} '{}'", reason, call, path))
+fn failure(refusal: &Refusal, operation: Operation, path: &str) -> Failure {
+    Failure::new(format!("{}, {} '{}'", refusal.reason, operation.call(), path))
 }
 
 #[cfg(test)]

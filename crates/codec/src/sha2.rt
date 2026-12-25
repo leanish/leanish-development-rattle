@@ -93,8 +93,7 @@ fn padded(rest: &[u8], block: usize, place: usize, length: &[u8]) -> Vec<u8>
 
 /// The high half of a word.
 fn high(word: u64) -> u32 {
-    let [first, second, third, fourth, _, _, _, _] = word.to_be_bytes();
-    u32::from_be_bytes([first, second, third, fourth])
+    (word >> 32) as u32
 }
 
 fn mix256(state: &mut [u32; 8], block: &[u8; 64]) {

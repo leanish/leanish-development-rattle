@@ -67,14 +67,15 @@ struct Report {
     outcome: &'static str,
     pull_request: Option<String>,
     detail: Option<String>,
-    notes: Vec<String>,
+    /// Nothing for a unit whose plan wasn't settled.
+    notes: Option<Vec<String>>,
     /// What was refused in the first attempt, when the agent was asked again.
     rejected: Option<Vec<String>>,
 }
 
 impl Report {
     fn new(unit: &Unit, outcome: &'static str) -> Report {
-        Report { topic: unit.topic.clone(), outcome, pull_request: None, detail: None, notes: Vec::new(), rejected: None }
+        Report { topic: unit.topic.clone(), outcome, pull_request: None, detail: None, notes: None, rejected: None }
     }
 
     fn to_json(&self) -> Json {
@@ -84,8 +85,8 @@ impl Report {
                 report.set(name, Json::text(text));
             }
         }
-        if !self.notes.is_empty() {
-            report.set("notes", list(&self.notes));
+        if let Some(notes) = &self.notes {
+            report.set("notes", list(notes));
         }
         if let Some(rejected) = &self.rejected {
             report.set("rejected", list(rejected));
@@ -260,7 +261,7 @@ impl<W: Work + Drop> Flow<'_, W> {
                 return fail(format!("an override raise can't be decided; keeping the PR: {}", computed.undecided_overrides.join("; ")));
             }
         }
-        let report = |outcome: &'static str| Report { notes: plan.notes.clone(), ..Report::new(unit, outcome) };
+        let report = |outcome: &'static str| Report { notes: Some(plan.notes.clone()), ..Report::new(unit, outcome) };
         if let Some(blocked) = &computed.blocked {
             return Ok(Report { detail: Some(blocked.clone()), ..report("blocked") });
         }

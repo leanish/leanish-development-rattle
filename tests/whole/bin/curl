@@ -1,0 +1,6 @@
+#!/bin/bash
+# The real curl, with GitHub's API at @GITHUB@.
+set -euo pipefail
+settings=$(cat; printf x)
+settings=${settings%x}
+printf '%s' "${settings//https:\/\/api.github.com/@GITHUB@}" | /usr/bin/curl "$@"

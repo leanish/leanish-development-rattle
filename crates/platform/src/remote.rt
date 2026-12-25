@@ -1,5 +1,8 @@
-//! Starting programs on the machine that runs this one's container. A Mac can't run what Rattle compiles, so there this
-//! program is in a container with neither network nor programs, and `local/helper.mjs` runs its commands outside.
+//! The machine that runs this one's container: its programs and its disk. A Mac can't run what Rattle compiles, so there
+//! this program is in a container with nothing in it, and `local/helper.mjs` does outside what it asks for.
+//!
+//! The container doesn't share folders with the Mac because what it saw there could be old: now and then a file that had
+//! just been replaced still had what it had before.
 //!
 //! Both sides write frames: a line of JSON, and after it as many bytes as its `bytes` says.
 
@@ -13,6 +16,8 @@ use data::failure::{fail, Outcome};
 use data::json::{Json, Object};
 
 use crate::direct;
+use crate::disk::{Done, Operation, Refusal};
+use crate::files::{Entry, Kind};
 use crate::process::{Command, Environment, Event};
 
 /// Set in the container.
@@ -41,6 +46,8 @@ enum Message {
     Told(Event),
     GroupEnded,
     Signal(i32),
+    /// Of an operation on a file.
+    Answered(Result<Done, Refusal>),
 }
 
 /// The messages for one reader. Waiting for one with a deadline needs a file, so the pipe has a byte in it whenever there's
@@ -142,8 +149,35 @@ fn message_of(frame: &Frame) -> Option<Message> {
         "closed" => Message::Told(Event::Closed),
         "group-ended" => Message::GroupEnded,
         "signal" => Message::Signal(whole("number")?),
+        "done" => Message::Answered(done_of(frame).ok_or_else(|| refused("the helper gave an answer that can't be read"))),
+        "failed" => Message::Answered(Err(Refusal {
+            reason: frame.header.get("reason")?.as_text()?.to_string(),
+            is_missing: frame.header.get("isMissing")?.as_bool()?,
+        })),
         _ => return None,
     })
+}
+
+fn done_of(frame: &Frame) -> Option<Done> {
+    let names = match frame.header.get("names") {
+        Some(names) => names.as_list()?.iter().map(|name| name.as_text().map(|name| name.to_string())).collect::<Option<Vec<String>>>()?,
+        None => Vec::new(),
+    };
+    let entry = match frame.header.get("kind") {
+        Some(kind) => Some(Entry {
+            kind: match kind.as_text()? {
+                "file" => Kind::File,
+                "folder" => Kind::Folder,
+                "link" => Kind::Link,
+                _ => Kind::Other,
+            },
+            size: frame.header.get("size")?.as_whole()?,
+            mode: u32::try_from(frame.header.get("mode")?.as_whole()?).ok()?,
+        }),
+        None => None,
+    };
+    let path = frame.header.get("path").and_then(|path| path.as_text()).unwrap_or("").to_string();
+    Some(Done { bytes: frame.payload.clone(), path, names, entry })
 }
 
 #[derive(Debug, PartialEq, Drop)]
@@ -224,8 +258,9 @@ pub struct Child {
     mailbox: Arc<Mailbox>,
 }
 
+/// A new id, and where what comes for it is left.
 #[unconfined]
-pub fn start(command: &Command, environment: &Environment) -> Outcome<Child> {
+fn listen() -> Outcome<(u64, Arc<Mailbox>)> {
     let id = {
         let mut last = LAST.lock();
         *last = last.saturating_add(1);
@@ -233,6 +268,55 @@ pub fn start(command: &Command, environment: &Environment) -> Outcome<Child> {
     };
     let mailbox = Arc::new(Mailbox::new()?);
     CHILDREN.lock().insert(id, mailbox.clone());
+    Ok((id, mailbox))
+}
+
+fn refused(reason: &str) -> Refusal {
+    Refusal { reason: reason.to_string(), is_missing: false }
+}
+
+/// Does it on the helper's disk.
+#[unconfined]
+pub fn on_disk(operation: Operation, path: &str) -> Result<Done, Refusal> {
+    let (id, mailbox) = listen().map_err(|failure| refused(failure.message()))?;
+    let (name, more, payload) = asked(operation);
+    let mut fields = vec![("id", Json::whole(id)), ("disk", Json::text(name)), ("path", Json::text(path))];
+    fields.extend(more);
+    send(fields, payload);
+    let answer = mailbox.next(None);
+    CHILDREN.lock().remove(&id);
+    match answer {
+        Some(Message::Answered(answer)) => answer,
+        _ => Err(refused("the helper gave no answer")),
+    }
+}
+
+/// The helper's name for it, what it needs and what it writes.
+fn asked(operation: Operation<'_>) -> (&'static str, Vec<(&'static str, Json)>, &[u8]) {
+    match operation {
+        Operation::Read => ("read", Vec::new(), &[]),
+        Operation::Write(bytes) => ("write", Vec::new(), bytes),
+        Operation::Append(bytes) => ("append", Vec::new(), bytes),
+        Operation::WriteNewPrivate(bytes) => ("writeNewPrivate", Vec::new(), bytes),
+        Operation::Link(target) => ("link", vec![("to", Json::text(target))], &[]),
+        Operation::LinkTarget => ("linkTarget", Vec::new(), &[]),
+        Operation::SetMode(mode) => ("setMode", vec![("mode", Json::whole(u64::from(mode)))], &[]),
+        Operation::Entry => ("entry", Vec::new(), &[]),
+        Operation::LinkEntry => ("linkEntry", Vec::new(), &[]),
+        Operation::Names => ("names", Vec::new(), &[]),
+        Operation::RealPath => ("realPath", Vec::new(), &[]),
+        Operation::MakeFolders => ("makeFolders", Vec::new(), &[]),
+        Operation::MakePrivateFolders => ("makePrivateFolders", Vec::new(), &[]),
+        Operation::MakeTemporaryFolder => ("makeTemporaryFolder", Vec::new(), &[]),
+        Operation::Rename(to) => ("rename", vec![("to", Json::text(to))], &[]),
+        Operation::RemoveFile => ("removeFile", Vec::new(), &[]),
+        Operation::RemoveFolder => ("removeFolder", Vec::new(), &[]),
+    }
+}
+
+#[unconfined]
+pub fn start(command: &Command, environment: &Environment) -> Outcome<Child> {
+    let (id, mailbox) = listen()?;
     send(vec![("id", Json::whole(id)), ("run", run_json(command, environment))], &command.input);
     let child = Child { id, is_alone: command.is_alone, has_ended: false, mailbox };
     match child.mailbox.next(None) {
@@ -381,6 +465,19 @@ mod tests {
             scope.spawn(|| mailbox.add(Message::Signal(15)));
             assert_eq!(mailbox.next(None), Some(Message::Signal(15)));
         });
+    }
+
+    #[test]
+    fn reads_what_the_disk_answers() {
+        let answer = |header: &str, payload: &[u8]| message_of(&Frame { header: Json::parse(header).unwrap(), payload: payload.to_vec() });
+        let done = |done: Done| Some(Message::Answered(Ok(done)));
+        assert_eq!(answer(r#"{"event":"done"}"#, b"a\xff"), done(Done { bytes: b"a\xff".to_vec(), ..Done::default() }));
+        assert_eq!(answer(r#"{"event":"done","names":["a","b"]}"#, b""), done(Done { names: vec!["a".to_string(), "b".to_string()], ..Done::default() }));
+        assert_eq!(answer(r#"{"event":"done","kind":"link","size":3,"mode":420}"#, b""), done(Done { entry: Some(Entry { kind: Kind::Link, size: 3, mode: 0o644 }), ..Done::default() }));
+        let refusal = Refusal { reason: "ENOENT: no such file or directory".to_string(), is_missing: true };
+        assert_eq!(answer(r#"{"event":"failed","reason":"ENOENT: no such file or directory","isMissing":true}"#, b""), Some(Message::Answered(Err(refusal))));
+        // A wrong answer isn't an empty one.
+        assert_eq!(answer(r#"{"event":"done","kind":"file"}"#, b""), Some(Message::Answered(Err(refused("the helper gave an answer that can't be read")))));
     }
 
     #[test]

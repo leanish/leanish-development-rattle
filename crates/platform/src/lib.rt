@@ -2,6 +2,7 @@
 //! What the tools need from the machine: other programs, HTTPS, files, time and randomness.
 
 mod direct;
+mod disk;
 pub mod files;
 pub mod git;
 pub mod http;

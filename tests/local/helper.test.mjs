@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync } from "node:fs";
+import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { commandRunner, containerArguments, frame, frameReader, sharedFolders } from "../../local/helper.mjs";
+import { commandRunner, containerArguments, frame, frameReader, onDisk } from "../../local/helper.mjs";
 
 /** A runner whose frames can be waited for. */
 function started() {
@@ -91,16 +91,44 @@ test("ends all that a command started", async () => {
   assert.ok(!isRunning(Number(textOf(2, "output"))));
 });
 
-test("shares each folder once, by its real path", () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "shared-")));
-  for (const name of ["home/tmp", "other"]) mkdirSync(join(root, name), { recursive: true });
-  symlinkSync(join(root, "other"), join(root, "link"));
-  assert.deepEqual(sharedFolders([join(root, "home"), join(root, "home/tmp"), join(root, "link")]), [join(root, "home"), join(root, "other")]);
+test("does on the disk what it's asked", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "disk-")));
+  const at = (name) => join(root, name);
+  const ask = (disk, name, more = {}, payload = "") => {
+    const [answer, bytes] = onDisk({ disk, path: at(name), ...more }, Buffer.from(payload));
+    return bytes === undefined ? answer : bytes.toString();
+  };
+  const done = { event: "done" };
+  assert.deepEqual(ask("makeFolders", "a/b"), done);
+  assert.deepEqual(ask("makeFolders", "a/b"), done);
+  assert.deepEqual(ask("makePrivateFolders", "p/q"), done);
+  assert.equal(ask("entry", "p").mode, 0o700);
+  assert.deepEqual(ask("write", "a/f", {}, "one"), done);
+  assert.deepEqual(ask("append", "a/f", {}, "two"), done);
+  assert.equal(ask("read", "a/f"), "onetwo");
+  assert.deepEqual(ask("setMode", "a/f", { mode: 0o755 }), done);
+  assert.deepEqual(ask("link", "l", { to: "a/f" }), done);
+  assert.deepEqual(ask("linkTarget", "l"), { event: "done", path: "a/f" });
+  assert.deepEqual(ask("realPath", "l"), { event: "done", path: at("a/f") });
+  assert.deepEqual(ask("entry", "l"), { event: "done", kind: "file", size: 6, mode: 0o755 });
+  assert.equal(ask("linkEntry", "l").kind, "link");
+  assert.deepEqual(ask("rename", "a/f", { to: at("a/g") }), done);
+  assert.deepEqual(ask("names", "a").names.toSorted(), ["b", "g"]);
+  assert.deepEqual(ask("writeNewPrivate", "s", {}, "x"), done);
+  assert.equal(ask("entry", "s").mode, 0o600);
+  assert.deepEqual(ask("writeNewPrivate", "s", {}, "y"), { event: "failed", reason: "EEXIST: file already exists", isMissing: false });
+  assert.deepEqual(ask("makeTemporaryFolder", "t"), done);
+  assert.equal(ask("makeTemporaryFolder", "t").event, "failed");
+  assert.deepEqual(ask("removeFile", "l"), done);
+  assert.deepEqual(ask("removeFolder", "a"), done);
+  assert.deepEqual(ask("read", "a/g"), { event: "failed", reason: "ENOENT: no such file or directory", isMissing: true });
+  assert.deepEqual(ask("entry", "s/x"), { event: "failed", reason: "ENOTDIR: not a directory", isMissing: true });
+  assert.deepEqual(ask("read", ""), { event: "failed", reason: "EISDIR: illegal operation on a directory", isMissing: false });
 });
 
-test("gives the container nothing but its folders", () => {
-  const args = containerArguments("image", "/p/x", ["run", "--config=x"], ["/home/dev"]);
+test("gives the container nothing but its program", () => {
+  const args = containerArguments("image", "/p/x", ["run", "--config=x"]);
   assert.ok(args.join(" ").includes("--network none --read-only --cap-drop ALL"));
   assert.deepEqual(args.slice(args.indexOf("image")), ["image", "/program", "run", "--config=x"]);
-  assert.ok(args.includes("type=bind,source=/home/dev,target=/home/dev"));
+  assert.deepEqual(args.filter((argument) => argument.startsWith("type=")), ["type=bind,source=/p/x,target=/program,readonly"]);
 });
