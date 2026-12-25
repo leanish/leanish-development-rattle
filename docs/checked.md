@@ -19,6 +19,8 @@ On 2026-12-25, against `eb8dd9d` (v0.12.2). These are runs of both programs over
 
 The commits' contents, the plans and the tables of the PRs were the same. What the agent writes differs from run to run, and so do the signatures and the plans' digests. The port took between 1.2 and 3 times as long.
 
+**[The reusable workflow](../.github/workflows/supply-chain.yml)**, in this repository: a scan of `main`, and four PRs against a small npm and Gradle project. [One passes](https://github.com/leanish/leanish-development-rattle/pull/3), [one adds vulnerabilities and fails](https://github.com/leanish/leanish-development-rattle/pull/4), [one has an unreadable lockfile and doesn't complete](https://github.com/leanish/leanish-development-rattle/pull/5), and [one is right but has to wait for the cooldown](https://github.com/leanish/leanish-development-rattle/pull/6).
+
 Interrupting `bump-it` while its agent works ends with code 130 and leaves no agent, container or PR behind.
 
 **Not run for real:**
@@ -26,4 +28,4 @@ Interrupting `bump-it` while its agent works ends with code 130 and leaves no ag
 - Codex as the coding agent, and secrets in the real Keychain
 - `setup` on a real installation, its schedules included
 - taking a young security fix early, and removing a floor that's no longer needed
-- the write calls against the real GitHub
+- `bump-it` and `secure-it` writing to the real GitHub
