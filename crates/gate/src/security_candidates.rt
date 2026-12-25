@@ -40,6 +40,8 @@ pub struct SecurityMove {
     pub leaves_line: bool,
     /// What `compare` would still reject about its publisher. Each needs a reviewed exception.
     pub blockers: Vec<String>,
+    /// The gate would hold it, and refuse it early without a `releaseAge` exception that the repository doesn't have.
+    pub needs_exception: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Drop)]
@@ -351,7 +353,7 @@ fn carrier_fix(group: &CarrierGroup, own: Option<&Failing>, planning: &Planning,
                 CarrierOutcome::Undecided(problem) => FixOutcome::Undecided(problem),
                 CarrierOutcome::Move(to) => {
                     fix.vetoes = to.vetoes;
-                    FixOutcome::Move(SecurityMove { version: to.version, line: to.line, has_waited: to.has_waited, leaves_line: to.leaves_line, blockers: Vec::new() })
+                    FixOutcome::Move(SecurityMove { version: to.version, line: to.line, has_waited: to.has_waited, leaves_line: to.leaves_line, blockers: Vec::new(), needs_exception: false })
                 }
             };
         }
@@ -447,7 +449,7 @@ impl Search<'_, '_> {
         let leaves_line = line != self.planning.line(package, &self.from.version)?;
         let vetoes = vetoes_of(self.snapshot, package, &self.from.version, fixable, self.moves)?;
         Ok(Chosen {
-            outcome: FixOutcome::Move(SecurityMove { version: version.to_string(), line, has_waited, leaves_line, blockers: Vec::new() }),
+            outcome: FixOutcome::Move(SecurityMove { version: version.to_string(), line, has_waited, leaves_line, blockers: Vec::new(), needs_exception: false }),
             unfixable: Vec::new(),
             vetoes: nearest_vetoes(&vetoes, order, version)?,
         })
@@ -626,7 +628,7 @@ mod tests {
     }
 
     fn to(version: &str, line: &str, has_waited: bool, leaves_line: bool) -> Option<SecurityMove> {
-        Some(SecurityMove { version: version.to_string(), line: line.to_string(), has_waited, leaves_line, blockers: Vec::new() })
+        Some(SecurityMove { version: version.to_string(), line: line.to_string(), has_waited, leaves_line, blockers: Vec::new(), needs_exception: false })
     }
 
     /// The move of `lib@1.0.0`.

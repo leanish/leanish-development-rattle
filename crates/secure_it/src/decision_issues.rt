@@ -1,0 +1,108 @@
+//! Finds a decision's issue, and whether its `take-early` stands, for runs and reviews. Whether it stands is always read
+//! again. Whether a pull request is an early attempt's is read once for each one: it stays so when the label goes away.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use agent::github::PullRequest;
+use agent::issues::{Issue, Permission};
+use data::failure::Outcome;
+
+use crate::issue_assessment::decision_id;
+use crate::issue_desk::IssueDesk;
+use crate::issue_grant::{grant_of, GrantDecision, GrantInput};
+use crate::issue_model::{Attempt, Grant, IssueRecord, SubjectStatus};
+use crate::issue_text::{current_label, tracked_by};
+use crate::plan::ChangePlan;
+
+/// What a pull request is to the issue that it says it tracks. Only the issue says so, and never the gate's cooldown: what
+/// was taken early for one place may be old elsewhere in the repository.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum Scope {
+    /// It isn't an issue of the tool, or not this decision's.
+    Foreign,
+    Ordinary,
+    /// It's from an attempt that's under way there.
+    Early(EarlyScope),
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct EarlyScope {
+    pub issue: Issue,
+    pub record: IssueRecord,
+    pub attempt: Attempt,
+    pub grant: Grant,
+}
+
+impl IssueDesk<'_> {
+    /// Issue `number` with its record, if it's the tool's and about `plan`'s decision.
+    #[unconfined]
+    pub fn decision_issue(&self, number: u64, plan: &ChangePlan) -> Outcome<Option<(Issue, IssueRecord)>> {
+        let Some(issue) = self.issue(number)?.filter(|issue| self.is_login(&issue.author)) else {
+            return Ok(None);
+        };
+        let record = self.writer.record_of(&issue)?.filter(|record| record.subject.id() == decision_id(plan));
+        Ok(record.map(|record| (issue, record)))
+    }
+
+    #[unconfined]
+    pub fn scope_of(&self, own: &PullRequest, plan: &ChangePlan, number: u64) -> Outcome<Scope> {
+        let Some((issue, record)) = self.decision_issue(number, plan)? else {
+            return Ok(Scope::Foreign);
+        };
+        let attempt = record.attempts.iter().find(|attempt| attempt.pull_request == Some(own.number) && attempt.outcome.is_none()).cloned();
+        let (Some(attempt), Some(grant)) = (attempt, record.grant.clone()) else {
+            return Ok(Scope::Ordinary);
+        };
+        Ok(if grant.label_event_id == attempt.grant_event_id { Scope::Early(EarlyScope { issue, record, attempt, grant }) } else { Scope::Ordinary })
+    }
+
+    /// Whether the issue's label lets its decision run, read now. When something can't be read it fails, and so nothing
+    /// is allowed.
+    #[unconfined]
+    pub fn grant_standing(&self, issue: &Issue, record: &IssueRecord, status: &SubjectStatus) -> Outcome<GrantDecision> {
+        let events = self.issues.events(self.repo(), issue.number)?;
+        let comments = self.issues.comments(self.repo(), issue.number)?;
+        let permission = match current_label(&events).and_then(|label| label.actor.clone()) {
+            Some(actor) => self.issues.permission(self.repo(), &actor)?,
+            None => Permission::None,
+        };
+        Ok(grant_of(&GrantInput { is_open: issue.is_open, labels: &issue.labels, record, status, events: &events, comments: &comments, permission }))
+    }
+}
+
+/// Which pull requests are from an early attempt that's under way.
+#[derive(Drop)]
+pub struct EarlyPullRequests<'a> {
+    desk: &'a IssueDesk<'a>,
+    known: Mutex<BTreeMap<u64, bool>>,
+}
+
+impl<'a> EarlyPullRequests<'a> {
+    pub fn new(desk: &'a IssueDesk<'a>) -> EarlyPullRequests<'a> {
+        EarlyPullRequests { desk, known: Mutex::new(BTreeMap::new()) }
+    }
+
+    #[unconfined]
+    pub fn has(&self, own: &PullRequest, plan: &ChangePlan) -> Outcome<bool> {
+        let known = self.known.lock().get(&own.number).copied();
+        if let Some(known) = known {
+            return Ok(known);
+        }
+        let is_early = match tracked_by(&own.body) {
+            Some(tracks) => matches!(self.desk.scope_of(own, plan, tracks.issue)?, Scope::Early(_)),
+            None => false,
+        };
+        self.remember(own.number, is_early);
+        Ok(is_early)
+    }
+
+    pub fn remember(&self, number: u64, is_early: bool) {
+        self.known.lock().insert(number, is_early);
+    }
+
+    /// For when an attempt may have got its pull request since.
+    pub fn forget(&self) {
+        self.known.lock().clear();
+    }
+}

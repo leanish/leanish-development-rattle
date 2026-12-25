@@ -1,0 +1,341 @@
+//! What becomes of an early attempt once its issue has it: the pull request that it published, and how it ended. Each run
+//! also settles what a crash left, by the pull requests that there are.
+//!
+//! Each write reads the issue again and changes only that attempt. When its pull request closes without merging, the issue
+//! loses the label that it used, so that it doesn't show a permission that no longer works.
+
+use agent::github::PullRequest;
+use agent::issues::IssueChange;
+use data::failure::{fail, Outcome};
+
+use crate::issue_desk::{written, IssueDesk};
+use crate::issue_model::{Assessment, Attempt, AttemptOutcome, IssueRecord, PullRequestLink, SubjectStatus};
+use crate::issue_reconcile::{record_shows, TrackedIssue};
+use crate::issue_text::{current_label, has_label, TAKE_EARLY};
+
+/// What's new about an attempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AttemptChange {
+    pub pull_request: Option<u64>,
+    pub outcome: Option<AttemptOutcome>,
+}
+
+impl AttemptChange {
+    pub fn ended(outcome: AttemptOutcome) -> AttemptChange {
+        AttemptChange { pull_request: None, outcome: Some(outcome) }
+    }
+
+    fn of(own: &PullRequest) -> AttemptChange {
+        let outcome = if own.is_merged { Some(AttemptOutcome::PrMerged) } else if own.is_open { None } else { Some(AttemptOutcome::PrClosed) };
+        AttemptChange { pull_request: Some(own.number), outcome }
+    }
+
+    fn described(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        parts.extend(self.pull_request.map(|number| format!("has PR #{}", number)));
+        parts.extend(self.outcome.map(|outcome| format!("ended ({})", outcome.name())));
+        parts.join(" and ")
+    }
+}
+
+impl IssueDesk<'_> {
+    /// Records `change` on an attempt, unless it had ended. With the run's assessment, the issue's text says it too; a
+    /// review has none, so there the next run's sync does that.
+    #[unconfined]
+    pub fn settle_attempt(&self, number: u64, id: &str, change: AttemptChange, assessment: Option<&Assessment>) -> Outcome<()> {
+        let issue = self.issues.issue(self.repo(), number)?;
+        let Some(mut record) = self.writer.record_of(&issue)? else {
+            return fail(format!("#{}'s record can't be read; attempt {} isn't recorded as {}", number, id, change.described()));
+        };
+        let Some(attempt) = record.attempts.iter_mut().find(|attempt| attempt.id == id && attempt.outcome.is_none()) else {
+            return Ok(());
+        };
+        attempt.pull_request = change.pull_request.or(attempt.pull_request);
+        attempt.outcome = change.outcome;
+        let settled = attempt.clone();
+        let is_closed = settled.outcome == Some(AttemptOutcome::PrClosed);
+        // An issue that's closed, or about to be, keeps the text that it has.
+        let is_current = issue.is_open && record.pending_close.is_none();
+        let body = match assessment.filter(|_| is_current) {
+            // The assessment may be from before the pull request closed.
+            Some(assessment) if is_closed => self.body_with(&issue.body, &record, &without_pull_request(assessment, settled.pull_request))?,
+            Some(assessment) => self.body_with(&issue.body, &record, assessment)?,
+            None => self.writer.with_record(&issue.body, &record)?,
+        };
+        self.change(number, IssueChange::Body(body))?;
+        if is_closed {
+            // That the attempt ended is recorded by now, and each run tries this again.
+            let _ = self.return_label(number, settled.grant_event_id);
+        }
+        Ok(())
+    }
+
+    /// Ends an attempt whose unit failed, unless it published something even so.
+    #[unconfined]
+    pub fn end_attempt(&self, number: u64, id: &str, assessment: &Assessment) -> Outcome<()> {
+        let record = self.writer.record_of(&self.issues.issue(self.repo(), number)?)?;
+        let Some(attempt) = record.iter().flat_map(|record| &record.attempts).find(|attempt| attempt.id == id && attempt.outcome.is_none() && attempt.pull_request.is_none()) else {
+            return Ok(());
+        };
+        let change = self.published_from(&attempt.branch)?.map_or(AttemptChange::ended(AttemptOutcome::Failed), |own| AttemptChange::of(&own));
+        self.settle_attempt(number, id, change, Some(assessment))
+    }
+
+    /// The tool's pull request from `branch` into the base branch, open or not.
+    #[unconfined]
+    fn published_from(&self, branch: &str) -> Outcome<Option<PullRequest>> {
+        let found = self.publication.github.pull_requests_from(self.repo(), branch)?;
+        Ok(found.into_iter().find(|own| self.writer.records.is_from_tool(own) && own.base_ref == self.base()))
+    }
+
+    /// Settles the attempts that an earlier run left under way, on closed issues too, and says what it did. It has to be
+    /// done before anything asks whether it may run.
+    #[unconfined]
+    pub fn recover_attempts(&self, tracked: &[TrackedIssue], assessment: &Assessment) -> Outcome<Vec<String>> {
+        let mut notes = Vec::new();
+        for own in tracked {
+            let number = own.issue.number;
+            for attempt in &own.record.attempts {
+                if attempt.outcome.is_none() {
+                    let change = self.recovered(attempt)?;
+                    if change.outcome.is_some() || change.pull_request != attempt.pull_request {
+                        self.settle_attempt(number, &attempt.id, change, Some(assessment))?;
+                        notes.push(format!("#{}: attempt {} {}", number, attempt.id, change.described()));
+                    }
+                    continue;
+                }
+                // Its label should have gone with it.
+                let is_its_label = has_label(&own.issue.labels, TAKE_EARLY) && own.record.grant.as_ref().is_some_and(|grant| grant.label_event_id == attempt.grant_event_id);
+                if attempt.outcome == Some(AttemptOutcome::PrClosed) && is_its_label {
+                    if let Err(failure) = self.return_label(number, attempt.grant_event_id) {
+                        notes.push(format!("#{}: its `take-early` label couldn't be removed yet ({}); the next run tries again", number, failure.message()));
+                    }
+                }
+            }
+        }
+        Ok(notes)
+    }
+
+    /// Without a pull request into this branch, all that's known is that it was interrupted.
+    #[unconfined]
+    fn recovered(&self, attempt: &Attempt) -> Outcome<AttemptChange> {
+        let own = match attempt.pull_request {
+            Some(number) => Some(self.publication.github.pull_request(self.repo(), number)?).filter(|own| own.base_ref == self.base()),
+            None => self.published_from(&attempt.branch)?,
+        };
+        Ok(own.map_or(AttemptChange::ended(AttemptOutcome::Interrupted), |own| AttemptChange::of(&own)))
+    }
+
+    /// Shows a pull request on its decision's issue as soon as it's published, as the next run's sync would.
+    #[unconfined]
+    pub fn show_pull_request(&self, number: u64, own: &PullRequestLink, assessment: &Assessment) -> Outcome<()> {
+        let issue = self.issues.issue(self.repo(), number)?;
+        let Some(record) = self.writer.record_of(&issue)?.filter(|record| issue.is_open && record.pending_close.is_none()) else {
+            return Ok(());
+        };
+        let id = record.subject.id();
+        let mut shown = assessment.clone();
+        for subject in shown.subjects.iter_mut().filter(|subject| subject.subject.id() == id) {
+            if let SubjectStatus::Eligible { pull_request, .. } = &mut subject.status {
+                *pull_request = Some(own.clone());
+            }
+        }
+        let body = self.body_with(&issue.body, &record, &shown)?;
+        if body == issue.body { Ok(()) } else { self.change(number, IssueChange::Body(body)) }
+    }
+
+    /// The issue's text written again from the assessment. When it can't be, only the record changes, since that must
+    /// never be lost.
+    #[unconfined]
+    fn body_with(&self, body: &str, record: &IssueRecord, assessment: &Assessment) -> Outcome<String> {
+        let id = record.subject.id();
+        if let Some(subject) = assessment.subjects.iter().find(|subject| subject.subject.id() == id && record_shows(record, subject)) {
+            if let Ok(text) = self.writer.render(subject, record, &assessment.sha) {
+                return Ok(text.body.clone());
+            }
+        }
+        self.writer.with_record(body, record)
+    }
+
+    /// Takes the label away if it's still the one that the attempt used. A newer one is another permission.
+    #[unconfined]
+    fn return_label(&self, number: u64, grant_event_id: u64) -> Outcome<()> {
+        let events = self.issues.events(self.repo(), number)?;
+        if current_label(&events).is_some_and(|label| label.id == grant_event_id) {
+            written(self.issues.remove_label(self.repo(), number, TAKE_EARLY))?;
+        }
+        Ok(())
+    }
+}
+
+fn without_pull_request(assessment: &Assessment, number: Option<u64>) -> Assessment {
+    let mut assessment = assessment.clone();
+    for subject in assessment.subjects.iter_mut() {
+        if let SubjectStatus::Eligible { pull_request, .. } = &mut subject.status {
+            if pull_request.as_ref().map(|own| own.number) == number {
+                *pull_request = None;
+            }
+        }
+    }
+    assessment
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::fake::{done, npm_move, plan_with, texts};
+    use crate::hub::{assessed, decision, eligible, finding, Hub};
+    use super::*;
+    use crate::issue_model::{Assessment, Attempt, AttemptOutcome, Grant, PullRequestLink, SubjectAssessment, SubjectStatus};
+    use crate::issue_sync::sync_issues;
+
+    const BRANCH: &str = "secure-it/2026-01-31-take-early-7";
+
+    fn attempt(pull_request: Option<u64>) -> Attempt {
+        Attempt { id: "7-1".to_string(), grant_event_id: 7, branch: BRANCH.to_string(), started_at: "2026-01-31T10:00:00.000Z".to_string(), pull_request, outcome: None }
+    }
+
+    fn waiting() -> Assessment {
+        assessed(vec![decision(&["lib@1.0.1"], vec![finding("lib", "GHSA-1")])])
+    }
+
+    /// Issue 1, labelled and with that attempt under way.
+    fn hub(pull_request: Option<u64>) -> Hub {
+        let hub = Hub::new();
+        done(sync_issues(&hub.desk(), &waiting()));
+        let event = hub.take_early(1);
+        hub.record(1, |record| {
+            record.attempts.push(Attempt { grant_event_id: event, ..attempt(pull_request) });
+            record.grant = Some(Grant { label_event_id: event, reason_comment_id: event - 1, actor: "owner".to_string(), at: "2026-01-31T09:00:00Z".to_string(), young: Vec::new() });
+        });
+        hub.done();
+        hub
+    }
+
+    fn recovered(hub: &Hub) -> (Option<u64>, Option<AttemptOutcome>) {
+        let desk = hub.desk();
+        let sync = done(sync_issues(&desk, &waiting()));
+        done(desk.recover_attempts(&sync.tracked, &waiting()));
+        let attempt = hub.record_at(1).attempts[0].clone();
+        (attempt.pull_request, attempt.outcome)
+    }
+
+    #[test]
+    fn records_what_an_attempt_published() {
+        let hub = hub(None);
+        done(hub.desk().settle_attempt(1, "7-1", AttemptChange { pull_request: Some(9), outcome: None }, Some(&waiting())));
+        assert_eq!(hub.record_at(1).attempts[0].pull_request, Some(9));
+        assert!(hub.issue_at(1).body.contains("**Taken early.**"));
+        assert!(hub.issue_at(1).labels.contains(&"take-early".to_string()));
+    }
+
+    #[test]
+    fn ends_an_attempt_with_its_pull_request_and_takes_its_label_back() {
+        let hub = hub(Some(9));
+        let link = PullRequestLink { number: 9, url: String::new() };
+        let subject = SubjectAssessment { status: SubjectStatus::Eligible { trusted: Vec::new(), pull_request: Some(link) }, ..eligible(&["lib@1.0.1"], vec![finding("lib", "GHSA-1")]) };
+        done(hub.desk().settle_attempt(1, "7-1", AttemptChange::ended(AttemptOutcome::PrClosed), Some(&assessed(vec![subject]))));
+        // The assessment is from while it was open.
+        assert!(hub.issue_at(1).body.contains("**Ready.**") && !hub.issue_at(1).body.contains("In progress"));
+        assert_eq!(hub.done(), texts(&["write #1", "unlabel #1"]));
+        // It ended, whatever comes later.
+        done(hub.desk().settle_attempt(1, "7-1", AttemptChange::ended(AttemptOutcome::Failed), None));
+        assert!(hub.done().is_empty());
+    }
+
+    #[test]
+    fn leaves_a_newer_label() {
+        let hub = hub(Some(9));
+        hub.unlabel(1, "take-early");
+        hub.take_early(1);
+        done(hub.desk().settle_attempt(1, "7-1", AttemptChange::ended(AttemptOutcome::PrClosed), None));
+        assert_eq!(hub.done(), texts(&["write #1"]));
+    }
+
+    #[test]
+    fn fails_on_a_record_that_it_cannot_read() {
+        let hub = hub(None);
+        hub.edit(1, "mine");
+        let failure = hub.desk().settle_attempt(1, "7-1", AttemptChange::ended(AttemptOutcome::Failed), None).unwrap_err();
+        assert_eq!(failure.message(), "#1's record can't be read; attempt 7-1 isn't recorded as ended (failed)");
+        done(hub.desk().show_pull_request(1, &PullRequestLink { number: 9, url: String::new() }, &waiting()));
+        assert!(hub.done().is_empty());
+    }
+
+    #[test]
+    fn ends_a_failed_unit_by_what_it_published() {
+        let plan = plan_with(vec![npm_move("lib")]);
+        let nothing = hub(None);
+        done(nothing.desk().end_attempt(1, "7-1", &waiting()));
+        assert_eq!(nothing.record_at(1).attempts[0].outcome, Some(AttemptOutcome::Failed));
+        let published = hub(None);
+        published.publish(9, BRANCH, &plan, "Tracks #1, taken early.");
+        done(published.desk().end_attempt(1, "7-1", &waiting()));
+        assert_eq!((published.record_at(1).attempts[0].pull_request, published.record_at(1).attempts[0].outcome), (Some(9), None));
+        // Into another branch it isn't this fix.
+        let elsewhere = hub(None);
+        elsewhere.publish(9, BRANCH, &plan, "Tracks #1, taken early.");
+        elsewhere.change_pull_request(9, |own| own.base_ref = "release".to_string());
+        done(elsewhere.desk().end_attempt(1, "7-1", &waiting()));
+        assert_eq!(elsewhere.record_at(1).attempts[0].outcome, Some(AttemptOutcome::Failed));
+    }
+
+    #[test]
+    fn settles_what_a_crash_left() {
+        let plan = plan_with(vec![npm_move("lib")]);
+        assert_eq!(recovered(&hub(None)), (None, Some(AttemptOutcome::Interrupted)));
+        for (known, is_open, is_merged, base, expected) in [
+            (None, true, false, "main", (Some(9), None)),
+            (Some(9), true, false, "main", (Some(9), None)),
+            (None, false, true, "main", (Some(9), Some(AttemptOutcome::PrMerged))),
+            (Some(9), false, false, "main", (Some(9), Some(AttemptOutcome::PrClosed))),
+            (Some(9), false, true, "release", (Some(9), Some(AttemptOutcome::Interrupted))),
+            (None, false, true, "release", (None, Some(AttemptOutcome::Interrupted))),
+        ] {
+            let hub = hub(known);
+            hub.publish(9, BRANCH, &plan, "Tracks #1, taken early.");
+            hub.change_pull_request(9, |own| {
+                own.is_open = is_open;
+                own.is_merged = is_merged;
+                own.base_ref = base.to_string();
+            });
+            assert_eq!(recovered(&hub), expected);
+            assert_eq!(hub.issue_at(1).labels.contains(&"take-early".to_string()), expected.1 != Some(AttemptOutcome::PrClosed));
+        }
+    }
+
+    #[test]
+    fn takes_back_a_label_that_could_not_be_taken_before() {
+        let hub = hub(Some(9));
+        hub.publish(9, BRANCH, &plan_with(vec![npm_move("lib")]), "Tracks #1, taken early.");
+        hub.change_pull_request(9, |own| own.is_open = false);
+        hub.refuse("removeLabel", 502);
+        recovered(&hub);
+        assert!(hub.issue_at(1).labels.contains(&"take-early".to_string()));
+        hub.allow_all();
+        recovered(&hub);
+        assert!(!hub.issue_at(1).labels.contains(&"take-early".to_string()));
+    }
+
+    #[test]
+    fn shows_a_pull_request_as_soon_as_there_is_one() {
+        let hub = Hub::new();
+        let assessment = assessed(vec![eligible(&["lib@1.0.1"], vec![finding("lib", "GHSA-1")])]);
+        done(sync_issues(&hub.desk(), &assessment));
+        hub.done();
+        let link = PullRequestLink { number: 9, url: String::new() };
+        done(hub.desk().show_pull_request(1, &link, &assessment));
+        done(hub.desk().show_pull_request(1, &link, &assessment));
+        assert!(hub.issue_at(1).body.contains("**In progress:** #9."));
+        assert_eq!(hub.done(), texts(&["write #1"]));
+    }
+
+    #[test]
+    fn keeps_the_text_when_it_cannot_write_it_again() {
+        let hub = hub(None);
+        // This would show a young version that the record doesn't have.
+        let wider = assessed(vec![SubjectAssessment { subject: decision(&["lib@1.0.1"], Vec::new()).subject.clone(), ..decision(&["more@2.0.0"], Vec::new()) }]);
+        done(hub.desk().settle_attempt(1, "7-1", AttemptChange::ended(AttemptOutcome::Failed), Some(&wider)));
+        assert_eq!(hub.record_at(1).attempts[0].outcome, Some(AttemptOutcome::Failed));
+        assert!(!hub.issue_at(1).body.contains("more"));
+    }
+}

@@ -418,7 +418,7 @@ fn parent_fixes(work: &[FixWork]) -> Vec<FixWork> {
                     known.fix.locations = sorted(distinct(known.fix.locations.clone()));
                 }
                 None => {
-                    let to = SecurityMove { version: parent.to.clone(), line: parent.line.clone(), has_waited: true, leaves_line: false, blockers: Vec::new() };
+                    let to = SecurityMove { version: parent.to.clone(), line: parent.line.clone(), has_waited: true, leaves_line: false, blockers: Vec::new(), needs_exception: false };
                     found.push(FixWork::companion(parent.from.clone(), vec![parent.location.clone()], to, own.fix.severity.clone()));
                 }
             }

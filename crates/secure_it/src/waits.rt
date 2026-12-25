@@ -1,0 +1,49 @@
+//! Which versions are still younger than the repository's wait, and until when.
+
+use data::failure::Outcome;
+use data::moment::Moment;
+use gate::age::eligible_at;
+use gate::changes::VersionCatalog;
+use gate::config::Config;
+use gate::package::{Package, PackageVersion};
+
+use crate::issue_model::YoungVersion;
+use crate::sources::Sources;
+
+#[derive(Clone, Copy)]
+pub struct Waits<'a> {
+    pub catalog: &'a dyn VersionCatalog,
+    pub config: &'a Config,
+    pub now: Moment,
+}
+
+impl<'a> Waits<'a> {
+    pub fn of(sources: &Sources<'a>) -> Waits<'a> {
+        Waits { catalog: sources.catalog, config: sources.config, now: sources.now }
+    }
+
+    /// Its versions don't wait, and need no grant.
+    pub fn trusts(&self, package: &Package) -> bool {
+        self.config.trusts(package)
+    }
+
+    /// `version` with when its wait ends. One whose date can't be read counts as young, and it's never a failure.
+    #[unconfined]
+    pub fn dated(&self, version: &PackageVersion) -> YoungVersion {
+        YoungVersion { version: version.clone(), eligible_at: self.ends(version).ok().flatten(), needs_exception: false }
+    }
+
+    #[unconfined]
+    fn ends(&self, version: &PackageVersion) -> Outcome<Option<Moment>> {
+        match self.catalog.published(version)? {
+            Some(published) => eligible_at(published, self.config.release_age_days).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Those of `versions` that still need a grant.
+    #[unconfined]
+    pub fn young(&self, versions: &[PackageVersion]) -> Vec<YoungVersion> {
+        versions.iter().filter(|version| !self.trusts(&version.package)).map(|version| self.dated(version)).filter(|own| own.is_young(self.now)).collect()
+    }
+}

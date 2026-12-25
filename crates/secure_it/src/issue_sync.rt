@@ -1,0 +1,365 @@
+//! Makes the issues of one base branch say what a run established: reads them, does what `reconcile` asks for, and starts
+//! over until there's nothing to do.
+//!
+//! GitHub's list of issues takes some seconds to have what was just written, while an issue asked for by its number is
+//! always current. So each one that was written is read by its number from then on.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use agent::issues::{Issue, IssueChange};
+use data::failure::{fail, Outcome};
+use data::moment::Moment;
+use data::ordered::distinct;
+
+use crate::issue_desk::{written, IssueDesk};
+use crate::issue_model::{Assessment, CloseReason, IssueRecord, PendingClose};
+use crate::issue_reconcile::{reconcile, IssueOperation, TrackedIssue};
+use crate::issue_text::{has_label, Reading, HEADING, ISSUE_LABEL};
+
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
+pub struct SyncResult {
+    /// The base branch's issues at the end, open and closed.
+    pub tracked: Vec<TrackedIssue>,
+    /// Open issues of the tool whose record can't be read.
+    pub unreadable: Vec<u64>,
+    pub notes: Vec<String>,
+    /// Whether nothing was left to do.
+    pub is_settled: bool,
+}
+
+const MOST_ROUNDS: u32 = 4;
+/// How far GitHub's clock may be from this one's, when a round confirms that an issue shows a young version. A label from
+/// within that time is refused, since its author may not have seen it.
+pub const CLOCK_MARGIN: i64 = 120_000;
+
+#[unconfined]
+pub fn sync_issues(desk: &IssueDesk, assessment: &Assessment) -> Outcome<SyncResult> {
+    if assessment.base != desk.base() {
+        return fail(format!("an assessment of `{}` can't sync the issues of `{}`", assessment.base, desk.base()));
+    }
+    let mut touched: BTreeSet<u64> = BTreeSet::new();
+    let mut round = 0u32;
+    loop {
+        let read = read_issues(desk, &touched)?;
+        // After reading: what this round confirms as shown was published before then.
+        let now = desk.writer.records.machine.now();
+        let at = Moment::at(now.milliseconds.saturating_add(CLOCK_MARGIN)).expect("two minutes later is a time too");
+        let result = reconcile(&Assessment { at, ..assessment.clone() }, &read.tracked, &desk.writer, &read.unreadable);
+        if result.operations.is_empty() || round == MOST_ROUNDS {
+            let mut notes = result.notes.clone();
+            if !read.branchless.is_empty() {
+                let numbers = read.branchless.iter().map(|number| format!("#{}", number)).collect::<Vec<String>>().join(", ");
+                notes.push(format!("{}: opened before secure-it's issues named their base branch; no run updates or closes them any more, so a person does", numbers));
+            }
+            return Ok(SyncResult { tracked: read.tracked.clone(), unreadable: read.unreadable.clone(), notes: distinct(notes), is_settled: result.operations.is_empty() });
+        }
+        let seen: BTreeMap<u64, &Issue> = read.tracked.iter().map(|own| (own.issue.number, &own.issue)).collect();
+        for operation in &result.operations {
+            touched.insert(match operation {
+                IssueOperation::Create { title, body } => written(desk.issues.create_issue(desk.repo(), title, body, &[ISSUE_LABEL]))?.number,
+                IssueOperation::Update { number, body } => {
+                    if is_unchanged(desk, seen.get(number).copied())? {
+                        desk.change(*number, IssueChange::Body(body.clone()))?;
+                    }
+                    *number
+                }
+                IssueOperation::Close { number, body, pending, comment } => {
+                    if is_unchanged(desk, seen.get(number).copied())? {
+                        close(desk, *number, body, pending, comment)?;
+                    }
+                    *number
+                }
+            });
+        }
+        round = round.saturating_add(1);
+    }
+}
+
+/// Whether GitHub still has what this round read. A person may have labelled the issue since, or the list was late: then
+/// the next round decides on what it is now.
+#[unconfined]
+fn is_unchanged(desk: &IssueDesk, read: Option<&Issue>) -> Outcome<bool> {
+    let Some(read) = read else {
+        return Ok(false);
+    };
+    let labels = |issue: &Issue| issue.labels.iter().cloned().collect::<BTreeSet<String>>();
+    Ok(desk.issue(read.number)?.is_some_and(|now| now.body == read.body && now.is_open == read.is_open && labels(&now) == labels(read)))
+}
+
+/// The record goes first, then the comment and then the closing, so that the next round can finish it after a crash.
+#[unconfined]
+fn close(desk: &IssueDesk, number: u64, body: &str, pending: &PendingClose, comment: &str) -> Outcome<()> {
+    let body = match (pending.after_event, desk.writer.read(body)?) {
+        // The issue's last event so far tells the tool's own closing from those before it.
+        (None, Reading::Own(record)) => {
+            let last = desk.issues.events(desk.repo(), number)?.iter().map(|event| event.id).max();
+            let pending = PendingClose { after_event: Some(last.unwrap_or(0)), ..pending.clone() };
+            desk.writer.with_record(body, &IssueRecord { pending_close: Some(pending), ..record.clone() })?
+        }
+        _ => body.to_string(),
+    };
+    desk.change(number, IssueChange::Body(body))?;
+    desk.post_notice(number, &pending.id, comment)?;
+    desk.change(number, IssueChange::Close(if pending.reason == CloseReason::Resolved { "completed" } else { "not_planned" }))
+}
+
+#[derive(Drop)]
+struct IssuesRead {
+    tracked: Vec<TrackedIssue>,
+    unreadable: Vec<u64>,
+    /// Open ones from before records named their branch.
+    branchless: Vec<u64>,
+}
+
+/// As they're listed, but for those that this sync wrote. One that's gone isn't there, and neither is one that became a
+/// discussion, which GitHub goes on listing as closed.
+#[unconfined]
+fn read_issues(desk: &IssueDesk, touched: &BTreeSet<u64>) -> Outcome<IssuesRead> {
+    let login = &desk.writer.records.login;
+    let mut issues = desk.issues.issues(desk.repo(), login, ISSUE_LABEL)?;
+    issues.retain(|issue| !touched.contains(&issue.number));
+    for number in touched {
+        issues.extend(desk.issue(*number)?.filter(|issue| desk.is_login(&issue.author) && has_label(&issue.labels, ISSUE_LABEL)));
+    }
+    let mut read = IssuesRead { tracked: Vec::new(), unreadable: Vec::new(), branchless: Vec::new() };
+    for issue in issues {
+        match desk.writer.read(&issue.body)? {
+            Reading::Own(record) => {
+                let is_reopened = match &record.pending_close {
+                    Some(pending) => is_reopened(desk, issue.number, pending)?,
+                    None => false,
+                };
+                read.tracked.push(TrackedIssue { issue, record, is_reopened, is_closed_by_person: false });
+            }
+            Reading::Branchless if issue.is_open => read.branchless.push(issue.number),
+            // Whatever branch it says: what can't be read can't say that either.
+            Reading::Unreadable if issue.is_open && (issue.body.contains(HEADING) || issue.title.starts_with("secure-it:")) => read.unreadable.push(issue.number),
+            _ => {}
+        }
+    }
+    // Only a closing that isn't the tool's can dismiss anything. If GitHub can't say whose it is, the sync fails.
+    let undecided = |own: &TrackedIssue| !own.issue.is_open && (own.record.pending_close.is_none() || own.is_reopened);
+    let numbers: Vec<u64> = read.tracked.iter().filter(|own| undecided(own)).map(|own| own.issue.number).collect();
+    if !numbers.is_empty() {
+        let closings: BTreeMap<u64, bool> = desk.issues.latest_closings(desk.repo(), &numbers)?.iter().map(|(number, closing)| (*number, closing.is_by_person)).collect();
+        read.tracked.retain(|own| !undecided(own) || closings.contains_key(&own.issue.number));
+        for own in read.tracked.iter_mut() {
+            own.is_closed_by_person = closings.get(&own.issue.number).copied().unwrap_or(false);
+        }
+    }
+    Ok(read)
+}
+
+/// Whether a person opened the issue again after the tool closed it. The tool's closing is the first one by its account
+/// after the last event that it had seen. Someone who uses that same account can't be told from it.
+#[unconfined]
+fn is_reopened(desk: &IssueDesk, number: u64, pending: &PendingClose) -> Outcome<bool> {
+    let events = desk.issues.events(desk.repo(), number)?;
+    let Some(last) = events.iter().filter(|event| event.event == "reopened").map(|event| event.id).max() else {
+        return Ok(false);
+    };
+    let Some(seen) = pending.after_event else {
+        return Ok(true);
+    };
+    let closing = events.iter().filter(|event| event.event == "closed" && desk.is_login(&event.actor) && event.id > seen).map(|event| event.id).min();
+    Ok(closing.is_some_and(|closing| last > closing))
+}
+
+#[cfg(test)]
+mod tests {
+    use agent::issues::Issue;
+
+    use crate::fake::{done, texts};
+    use crate::hub::{assessed, decision, finding, informational, unreviewed, Hub};
+    use crate::issue_model::{Assessment, SubjectAssessment, SHOWN_PENDING};
+    use super::*;
+    use crate::issue_text::ISSUE_LABEL;
+
+    fn sync(hub: &Hub, subjects: Vec<SubjectAssessment>) -> SyncResult {
+        done(sync_issues(&hub.desk(), &assessed(subjects)))
+    }
+
+    fn fix(version: &str) -> SubjectAssessment {
+        decision(&[&format!("lib@{}", version)], vec![finding("lib", "GHSA-1")])
+    }
+
+    fn reported() -> SubjectAssessment {
+        informational("lib", vec![unreviewed("lib", "GHSA-1")])
+    }
+
+    #[test]
+    fn opens_issues_once_even_when_the_listing_is_late() {
+        for is_late in [false, true] {
+            let hub = Hub::new().late(is_late);
+            let result = sync(&hub, vec![fix("1.0.1"), informational("other", vec![unreviewed("other", "GHSA-2")])]);
+            assert!(result.is_settled);
+            assert_eq!(hub.done(), texts(&["create #1", "create #2", "write #1"]));
+            assert_eq!(hub.issue_at(1).labels, texts(&[ISSUE_LABEL]));
+            // The time that counts is after the round read it back, with some margin for the clocks.
+            assert_eq!(hub.record_at(1).shown.unwrap().since, "2026-01-31T00:02:00.000Z");
+        }
+    }
+
+    #[test]
+    fn closes_a_changed_decision_and_says_why_once() {
+        for is_late in [false, true] {
+            let hub = Hub::new().late(is_late);
+            sync(&hub, vec![fix("1.0.1")]);
+            hub.done();
+            assert!(sync(&hub, vec![fix("1.0.2")]).is_settled);
+            assert_eq!(hub.open_issues(), [2]);
+            assert_eq!(hub.done(), texts(&["create #2", "write #2", "write #1", "comment #1", "close #1 not_planned"]));
+            assert!(hub.comments_on(1)[0].starts_with("secure-it closes this issue: superseded by #2"));
+            sync(&hub, vec![fix("1.0.2")]);
+            assert!(hub.done().is_empty());
+        }
+    }
+
+    #[test]
+    fn goes_by_who_closed_an_issue_last() {
+        // Only what a person closed with nothing behind it is dismissed.
+        let after = |act: fn(&Hub)| {
+            let hub = Hub::new();
+            sync(&hub, vec![reported()]);
+            act(&hub);
+            sync(&hub, vec![reported()]);
+            hub.open_issues()
+        };
+        assert!(after(|hub| hub.close(1, "owner")).is_empty());
+        assert!(after(|hub| hub.close(1, "bot")).is_empty());
+        assert_eq!(after(|hub| hub.close_by_reference(1)), [2]);
+        assert_eq!(after(|hub| { hub.close(1, "owner"); hub.reopen(1); hub.close_by_reference(1) }), [2]);
+        assert!(after(|hub| { hub.close_by_reference(1); hub.reopen(1); hub.close(1, "owner") }).is_empty());
+        // It's still listed, closed by nobody.
+        assert_eq!(after(|hub| hub.make_discussion(1)), [2]);
+    }
+
+    #[test]
+    fn fails_when_it_cannot_tell_who_closed_one() {
+        let hub = Hub::new();
+        sync(&hub, vec![reported()]);
+        hub.close(1, "owner");
+        hub.refuse("latestClosings", 502);
+        assert!(sync_issues(&hub.desk(), &assessed(vec![reported()])).is_err());
+    }
+
+    #[test]
+    fn asks_only_about_the_closings_that_it_did_not_record() {
+        let hub = Hub::new();
+        sync(&hub, vec![fix("1.0.1")]);
+        sync(&hub, Vec::new());
+        assert!(hub.open_issues().is_empty());
+        sync(&hub, vec![reported()]);
+        assert!(hub.asked_closings().is_empty());
+    }
+
+    #[test]
+    fn leaves_an_issue_to_the_person_who_opened_it_again() {
+        let hub = Hub::new();
+        sync(&hub, vec![fix("1.0.1")]);
+        sync(&hub, Vec::new());
+        hub.reopen(1);
+        sync(&hub, vec![fix("1.0.1")]);
+        assert_eq!(hub.open_issues(), [1, 2]);
+        // Closing it then is a dismissal like any other, once there's no other issue about it.
+        hub.close(1, "owner");
+        hub.close(2, "owner");
+        sync(&hub, vec![fix("1.0.1")]);
+        assert!(hub.open_issues().is_empty());
+    }
+
+    #[test]
+    fn finishes_a_closing_that_was_interrupted() {
+        let hub = Hub::new();
+        sync(&hub, vec![fix("1.0.1")]);
+        hub.refuse("createComment", 502);
+        assert!(sync_issues(&hub.desk(), &assessed(Vec::new())).is_err());
+        assert_eq!(hub.open_issues(), [1]);
+        // What a person does meanwhile isn't the tool's own closing.
+        hub.close(1, "owner");
+        hub.reopen(1);
+        hub.allow_all();
+        sync(&hub, Vec::new());
+        assert!(hub.open_issues().is_empty());
+        assert!(hub.comments_on(1)[0].contains("finds none of its advisories"));
+    }
+
+    #[test]
+    fn takes_an_issue_that_went_away_for_gone() {
+        let hub = Hub::new();
+        sync(&hub, vec![reported()]);
+        hub.close(1, "owner");
+        hub.vanish(1);
+        sync(&hub, vec![reported()]);
+        assert_eq!(hub.open_issues(), [2]);
+    }
+
+    #[test]
+    fn leaves_for_the_next_round_an_issue_that_changed_meanwhile() {
+        // The listing doesn't have the label yet, but the issue does.
+        let hub = Hub::new().late(true);
+        sync(&hub, vec![fix("1.0.1")]);
+        let copy = Issue { number: 2, ..hub.issue_at(1) };
+        hub.add_issue(copy);
+        // So that the listing has it.
+        sync(&hub, vec![fix("1.0.1")]);
+        hub.label(2, "owner", "take-early");
+        hub.done();
+        let result = sync(&hub, vec![fix("1.0.1")]);
+        assert_eq!(hub.open_issues(), [1, 2]);
+        assert!(hub.done().is_empty());
+        assert_eq!(result.notes, texts(&["#2: duplicates #1 but carries an authorization; a person closes one of them"]));
+    }
+
+    #[test]
+    fn records_since_when_an_issue_shows_its_young_versions() {
+        let hub = Hub::new();
+        sync(&hub, vec![fix("1.0.1")]);
+        // As a crash leaves it.
+        hub.record(1, |record| record.shown.as_mut().unwrap().since = SHOWN_PENDING.to_string());
+        sync(&hub, vec![fix("1.0.1")]);
+        assert_eq!(hub.record_at(1).shown.unwrap().since, "2026-01-31T00:02:00.000Z");
+    }
+
+    #[test]
+    fn says_what_to_check_when_github_refuses_a_write() {
+        let hub = Hub::new();
+        hub.refuse("createIssue", 403);
+        let failed = |hub: &Hub| sync_issues(&hub.desk(), &assessed(vec![reported()])).unwrap_err().message().to_string();
+        assert!(failed(&hub).contains("check that the write PAT has Issues: read and write"));
+        hub.allow_all();
+        hub.refuse("createIssue", 410);
+        assert!(failed(&hub).contains("Issues are disabled on this repository"));
+    }
+
+    #[test]
+    fn creates_nothing_beside_an_issue_that_it_cannot_read() {
+        let hub = Hub::new();
+        sync(&hub, vec![reported()]);
+        let body = hub.issue_at(1).body.replace("record-sig ", "record-sig A");
+        hub.edit(1, &body);
+        let result = sync(&hub, vec![reported()]);
+        assert_eq!((result.unreadable.clone(), hub.open_issues()), (vec![1], vec![1]));
+        // Closed, it says nothing.
+        hub.close(1, "owner");
+        sync(&hub, vec![reported()]);
+        assert_eq!(hub.open_issues(), [2]);
+    }
+
+    #[test]
+    fn keeps_the_issues_of_each_branch_apart() {
+        let hub = Hub::new();
+        sync(&hub, vec![reported()]);
+        let other = Assessment { base: "release".to_string(), ..assessed(vec![reported()]) };
+        assert!(sync_issues(&hub.desk(), &other).is_err());
+        done(sync_issues(&hub.desk_of("release"), &other));
+        assert_eq!(hub.open_issues(), [1, 2]);
+        // Neither a fix nor a dismissal in one is any in the other.
+        sync(&hub, Vec::new());
+        done(sync_issues(&hub.desk_of("release"), &other));
+        assert_eq!(hub.open_issues(), [2]);
+        hub.close(2, "owner");
+        sync(&hub, vec![reported()]);
+        assert_eq!(hub.open_issues(), [3]);
+    }
+}

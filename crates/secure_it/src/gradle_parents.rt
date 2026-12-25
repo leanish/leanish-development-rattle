@@ -89,7 +89,7 @@ pub fn with_gradle_parents(work: Vec<FixWork>, inputs: &GradleParents) -> Outcom
 /// `work` with the parent carrying the module where it was going to have a floor.
 fn folded(work: Vec<FixWork>, own: &FixWork, floored: &[String], parent: Parent) -> Vec<FixWork> {
     let Parent { from, to, line, locations, carries, induced } = parent;
-    let to = SecurityMove { version: to, line, has_waited: true, leaves_line: false, blockers: Vec::new() };
+    let to = SecurityMove { version: to, line, has_waited: true, leaves_line: false, blockers: Vec::new(), needs_exception: false };
     let is_parent = |entry: &FixWork| entry.fix.from.package == from.package;
     let mut carrier = match work.iter().find(|entry| is_parent(entry)) {
         Some(known) => {

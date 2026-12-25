@@ -1,5 +1,6 @@
 //! What several tests build.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use data::failure::{fail, Outcome};
@@ -60,7 +61,7 @@ pub fn npm(name: &str) -> Package {
 
 /// An npm fix of `GHSA-a` within its line, at the root's `node_modules`. Without a `to`, there's no fix.
 pub fn fix(name: &str, from: &str, to: &str) -> FixWork {
-    let movement = SecurityMove { version: to.to_string(), line: to.split('.').next().unwrap().to_string(), has_waited: true, leaves_line: false, blockers: Vec::new() };
+    let movement = SecurityMove { version: to.to_string(), line: to.split('.').next().unwrap().to_string(), has_waited: true, leaves_line: false, blockers: Vec::new(), needs_exception: false };
     FixWork::new(SecurityFix {
         from: npm(name).at(from),
         locations: vec![format!("node_modules/{}", name)],
@@ -101,6 +102,10 @@ impl FixWork {
 
     pub fn young(self) -> FixWork {
         self.changed(|to| to.has_waited = false)
+    }
+
+    pub fn without_exception(self) -> FixWork {
+        self.changed(|to| to.needs_exception = true)
     }
 
     pub fn major(self) -> FixWork {
@@ -338,11 +343,13 @@ pub struct World {
     /// Those of every root.
     pub overrides: String,
     environment: Environment,
+    /// What was compressed last, which is what decompressing gives back.
+    compressed: Mutex<Vec<u8>>,
 }
 
 impl World {
     pub fn new() -> World {
-        World { packages: Vec::new(), affected: Vec::new(), config: Config::default_one(), overrides: "{}".to_string(), environment: Environment::new() }
+        World { packages: Vec::new(), affected: Vec::new(), config: Config::default_one(), overrides: "{}".to_string(), environment: Environment::new(), compressed: Mutex::new(Vec::new()) }
     }
 
     /// `1.0.0 1.0.1~`: the second was published yesterday. A `+` is for one that has waited, but is later than the others.
@@ -399,8 +406,13 @@ impl Machine for World {
 
     fn run(&self, command: &Command) -> Outcome<Finished> {
         if command.program == "node" {
-            // Whatever compresses a plan, only its size matters here.
-            return Ok(Finished { code: 0, output: b"compressed".to_vec(), errors: Vec::new() });
+            // Only decompressing has the limit as another argument.
+            let is_compressing = command.arguments.len() == 2;
+            if is_compressing {
+                *self.compressed.lock() = command.input.clone();
+            }
+            let output = if is_compressing { b"compressed".to_vec() } else { self.compressed.lock().clone() };
+            return Ok(Finished { code: 0, output, errors: Vec::new() });
         }
         fail(format!("{} isn't here", command.program))
     }

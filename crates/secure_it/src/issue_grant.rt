@@ -1,0 +1,299 @@
+//! Whether an issue's `take-early` label lets the tool carry out its decision before the wait ends.
+//!
+//! It's the label that the open issue has now, put by someone who can write, after their own comment `take-early: <reason>`,
+//! which nobody edited since. It covers the young versions that the issue showed when it was put, or fewer as they age.
+//! It gives one attempt: after that it takes a new comment and a new label, and neither ever replaces an attempt that's
+//! under way. When its author can no longer write, or the comment changed, the attempt stops too.
+//!
+//! The times are GitHub's, in seconds: a comment from the same second as the label counts as before it.
+
+use agent::issues::{Comment, IssueEvent, Permission};
+use data::moment::Moment;
+use pattern::trim;
+
+use crate::issue_model::{Grant, IssueRecord, Subject, SubjectStatus, YoungVersion, SHOWN_PENDING};
+use crate::issue_text::{current_label, has_label, TAKE_EARLY};
+
+#[derive(Drop)]
+pub struct GrantInput<'i> {
+    pub is_open: bool,
+    pub labels: &'i [String],
+    pub record: &'i IssueRecord,
+    pub status: &'i SubjectStatus,
+    pub events: &'i [IssueEvent],
+    pub comments: &'i [Comment],
+    /// Of who put the label, now.
+    pub permission: Permission,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum GrantDecision {
+    /// There's no label, or nothing to authorize.
+    None,
+    Granted(Grant),
+    /// The issue gets a notice of why, once for each label and reason.
+    Refused { notice: String, reason: String },
+}
+
+pub fn grant_of(input: &GrantInput) -> GrantDecision {
+    let Some(label) = current_label(input.events).filter(|_| has_label(input.labels, TAKE_EARLY)) else {
+        return GrantDecision::None;
+    };
+    match decided(input, label) {
+        Ok(Some(grant)) => GrantDecision::Granted(grant),
+        Ok(None) => GrantDecision::None,
+        Err((key, reason)) => GrantDecision::Refused { notice: format!("take-early:{}:{}", label.id, key), reason },
+    }
+}
+
+/// The grant, or the key and the text of why there isn't one.
+fn decided(input: &GrantInput, label: &IssueEvent) -> Result<Option<Grant>, (&'static str, String)> {
+    let refused = |key: &'static str, reason: &str| Err((key, reason.to_string()));
+    let record = input.record;
+    if !input.is_open {
+        return refused("closed", "the issue is closed");
+    }
+    if !matches!(record.subject, Subject::Decision(_)) {
+        return refused("no-decision", "this issue has no fix decision to authorize");
+    }
+    if record.pending_close.is_some() {
+        return refused("closing", "this issue is being superseded or resolved; its label doesn't carry over");
+    }
+    let SubjectStatus::Waiting(young) = input.status else {
+        return Ok(None);
+    };
+    let Some(actor) = label.actor.as_ref().filter(|_| matches!(input.permission, Permission::Admin | Permission::Maintain | Permission::Write)) else {
+        return refused("permission", "whoever added the label has no write access");
+    };
+    let running = record.attempts.iter().any(|attempt| attempt.outcome.is_none());
+    let reason = reason_comment(input.comments, actor, &label.created_at);
+    if let Some(recorded) = record.grant.as_ref().filter(|grant| grant.label_event_id == label.id) {
+        if reason.map(|comment| comment.id) != Some(recorded.reason_comment_id) {
+            return refused("reason-changed", "the reason comment this label was given with was edited or deleted; a new reason and label authorize it again");
+        }
+        let added: Vec<&YoungVersion> = young.iter().filter(|own| !recorded.young.contains(&own.version)).collect();
+        if !added.is_empty() {
+            return Err(("young", format!("the decision now takes {}, which the label didn't cover", described(&added))));
+        }
+        let has_ended = record.attempts.iter().any(|attempt| attempt.grant_event_id == label.id && attempt.outcome.is_some());
+        return if has_ended && !running { refused("spent", "this label's attempt has ended; a new reason and label authorize another") } else { Ok(Some(recorded.clone())) };
+    }
+    if running {
+        return refused("running", "an early attempt is still running under an earlier label");
+    }
+    let all: Vec<&YoungVersion> = young.iter().collect();
+    // Whoever put a new label saw only what the issue showed by then.
+    let shown = match &record.shown {
+        Some(shown) if shown.since == SHOWN_PENDING => return refused("young-pending", "the issue is still being updated with what the decision takes; label it again once it shows that"),
+        Some(shown) if is_by(&shown.since, &label.created_at) => shown,
+        _ => return Err(("young-shown", format!("the decision's young versions changed after the label (now {}); a new reason and label authorize them", described(&all)))),
+    };
+    let unshown: Vec<&YoungVersion> = young.iter().filter(|own| !shown.young.contains(&own.version)).collect();
+    if !unshown.is_empty() {
+        return Err(("young-unshown", format!("the decision takes {}, which its issue didn't show when it was labeled; label it again once it shows that", described(&unshown))));
+    }
+    let Some(reason) = reason else {
+        return Err(("reason", format!("no `{}: <reason>` comment by the labeler before the label, unedited since", TAKE_EARLY)));
+    };
+    if record.grant.as_ref().is_some_and(|recorded| reason.id == recorded.reason_comment_id || is_by(&reason.created_at, &recorded.at)) {
+        return Err(("reason-reused", format!("a new label needs a new `{}: <reason>` comment, written after the earlier authorization", TAKE_EARLY)));
+    }
+    // This one is last because it says that the label counts later. It isn't spent, since no grant is recorded.
+    let unexcused: Vec<&YoungVersion> = young.iter().filter(|own| own.needs_exception).collect();
+    if !unexcused.is_empty() {
+        return Err(("age-exception", format!("the gate would reject {} before its wait ends without a `releaseAge` exception on {}; this label counts once that's merged", described(&unexcused), record.base)));
+    }
+    Ok(Some(Grant { label_event_id: label.id, reason_comment_id: reason.id, actor: actor.clone(), at: label.created_at.clone(), young: young.iter().map(|own| own.version.clone()).collect() }))
+}
+
+/// The last reason that `actor` gave by the time of the label. Edited after it, it isn't what the label was about, and an
+/// older one never stands for it.
+fn reason_comment<'c>(comments: &'c [Comment], actor: &String, labeled_at: &str) -> Option<&'c Comment> {
+    let is_reason = |body: &str| trim(body).strip_prefix(TAKE_EARLY).and_then(|rest| rest.strip_prefix(':')).is_some_and(|reason| !trim(reason).is_empty());
+    let given = comments.iter().filter(|comment| comment.author.as_ref() == Some(actor) && is_by(&comment.created_at, labeled_at) && is_reason(&comment.body));
+    given.max_by_key(|comment| comment.id).filter(|comment| is_by(&comment.updated_at, labeled_at))
+}
+
+/// Whether the first time isn't after the second. Never when one of them can't be read.
+fn is_by(time: &str, limit: &str) -> bool {
+    matches!((Moment::read(time), Moment::read(limit)), (Some(time), Some(limit)) if time <= limit)
+}
+
+fn described(young: &[&YoungVersion]) -> String {
+    young.iter().map(|own| format!("{} {}", own.version.ecosystem().name(), own.version.label())).collect::<Vec<String>>().join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use agent::issues::{Comment, IssueEvent, Permission};
+
+    use crate::fake::texts;
+    use crate::hub::{decision, finding, informational, sha, young};
+    use super::*;
+    use crate::issue_model::{Attempt, AttemptOutcome, CloseReason, Grant, IssueRecord, PendingClose, Shown, SubjectStatus, YoungVersion, SHOWN_PENDING};
+
+    fn at(minute: u32) -> String {
+        format!("2026-01-31T09:{:02}:00Z", minute)
+    }
+
+    fn labelled(id: u64, minute: u32) -> IssueEvent {
+        IssueEvent { id, event: "labeled".to_string(), actor: Some("owner".to_string()), created_at: at(minute), label: Some("take-early".to_string()) }
+    }
+
+    fn comment(id: u64, author: &str, body: &str, minute: u32) -> Comment {
+        Comment { id, author: Some(author.to_string()), body: body.to_string(), created_at: at(minute), updated_at: at(minute) }
+    }
+
+    /// An issue that shows `lib@1.0.1` since 09:00, with a reason at 09:01 and a label at 09:02.
+    #[derive(Clone, Drop)]
+    struct Asked {
+        is_open: bool,
+        labels: Vec<String>,
+        record: IssueRecord,
+        young: Vec<YoungVersion>,
+        events: Vec<IssueEvent>,
+        comments: Vec<Comment>,
+        permission: Permission,
+    }
+
+    fn asked() -> Asked {
+        let mut record = IssueRecord::new("main", decision(&["lib@1.0.1"], Vec::new()).subject.clone(), &sha("a"), Vec::new());
+        record.shown = Some(Shown { young: vec![young("lib", "1.0.1").version.clone()], since: at(0) });
+        Asked { is_open: true, labels: texts(&["take-early"]), record, young: vec![young("lib", "1.0.1")], events: vec![labelled(7, 2)], comments: vec![comment(6, "owner", " take-early: now ", 1)], permission: Permission::Write }
+    }
+
+    impl Asked {
+        fn decision(&self) -> GrantDecision {
+            let status = SubjectStatus::Waiting(self.young.clone());
+            grant_of(&GrantInput { is_open: self.is_open, labels: &self.labels, record: &self.record, status: &status, events: &self.events, comments: &self.comments, permission: self.permission })
+        }
+
+        fn grant(&self) -> Option<Grant> {
+            match self.decision() {
+                GrantDecision::Granted(grant) => Some(grant),
+                _ => None,
+            }
+        }
+
+        /// The notice's key without the label's id.
+        fn refusal(&self) -> String {
+            match self.decision() {
+                GrantDecision::Refused { notice, .. } => notice.rsplit(':').next().unwrap().to_string(),
+                other => format!("{:?}", other),
+            }
+        }
+
+        fn with_grant(mut self) -> Asked {
+            self.record.grant = self.grant();
+            self
+        }
+
+        fn with_attempt(mut self, grant_event_id: u64, outcome: Option<AttemptOutcome>) -> Asked {
+            self.record.attempts.push(Attempt { id: "1".to_string(), grant_event_id, branch: "b".to_string(), started_at: at(3), pull_request: None, outcome });
+            self
+        }
+    }
+
+    #[test]
+    fn grants_the_label_of_a_writer_who_said_why() {
+        let expected = Grant { label_event_id: 7, reason_comment_id: 6, actor: "owner".to_string(), at: at(2), young: vec![young("lib", "1.0.1").version.clone()] };
+        assert_eq!(asked().grant(), Some(expected.clone()));
+        let mut other_case = asked();
+        other_case.labels = texts(&["Take-Early"]);
+        other_case.events[0].label = Some("Take-Early".to_string());
+        assert_eq!(other_case.grant(), Some(expected));
+    }
+
+    #[test]
+    fn has_nothing_to_grant_without_a_label_or_a_wait() {
+        let unlabelled = Asked { labels: Vec::new(), ..asked() };
+        assert_eq!(unlabelled.decision(), GrantDecision::None);
+        let own = asked();
+        let status = SubjectStatus::Eligible { trusted: Vec::new(), pull_request: None };
+        let input = GrantInput { is_open: true, labels: &own.labels, record: &own.record, status: &status, events: &own.events, comments: &own.comments, permission: own.permission };
+        assert_eq!(grant_of(&input), GrantDecision::None);
+    }
+
+    #[test]
+    fn refuses_what_does_not_authorize() {
+        assert_eq!(Asked { permission: Permission::Triage, ..asked() }.refusal(), "permission");
+        assert_eq!(Asked { is_open: false, ..asked() }.refusal(), "closed");
+        let mut closing = asked();
+        closing.record.pending_close = Some(PendingClose { id: String::new(), reason: CloseReason::Resolved, successors: Vec::new(), at: sha("a"), after_event: None });
+        assert_eq!(closing.refusal(), "closing");
+        let mut package = asked();
+        package.record.subject = informational("lib", vec![finding("lib", "GHSA-1")]).subject.clone();
+        assert_eq!(package.refusal(), "no-decision");
+    }
+
+    #[test]
+    fn needs_a_reason_by_the_same_person_from_before_the_label() {
+        let edited = Comment { updated_at: at(5), ..comment(8, "owner", "take-early: b", 1) };
+        for comments in [
+            Vec::new(),
+            vec![comment(6, "owner", "take-early:", 1)],
+            vec![comment(6, "someone", "take-early: now", 1)],
+            vec![comment(6, "owner", "take-early: now", 3)],
+            // The last one is the reason, and it changed. An earlier one doesn't stand for it.
+            vec![comment(6, "owner", "take-early: a", 1), edited],
+            vec![Comment { created_at: "yesterday".to_string(), ..comment(6, "owner", "take-early: a", 1) }],
+        ] {
+            assert_eq!(Asked { comments, ..asked() }.refusal(), "reason");
+        }
+        // GitHub's times are in seconds.
+        assert!(Asked { comments: vec![comment(6, "owner", "take-early: now", 2)], ..asked() }.grant().is_some());
+    }
+
+    #[test]
+    fn covers_only_what_the_issue_showed_when_it_was_labelled() {
+        let mut pending = asked();
+        pending.record.shown.as_mut().unwrap().since = SHOWN_PENDING.to_string();
+        assert_eq!(pending.refusal(), "young-pending");
+        let mut later = asked();
+        later.record.shown.as_mut().unwrap().since = at(3);
+        assert_eq!(later.refusal(), "young-shown");
+        let mut never = asked();
+        never.record.shown = None;
+        assert_eq!(never.refusal(), "young-shown");
+        let mut more = asked();
+        more.young.push(young("more", "2.0.0"));
+        assert_eq!(more.refusal(), "young-unshown");
+    }
+
+    #[test]
+    fn does_not_spend_a_label_that_still_needs_an_exception() {
+        let mut own = asked();
+        own.young[0].needs_exception = true;
+        assert_eq!(own.refusal(), "age-exception");
+    }
+
+    #[test]
+    fn keeps_a_grant_while_what_it_covers_ages() {
+        let own = asked().with_grant();
+        let mut less = own.clone();
+        less.young = Vec::new();
+        assert_eq!(less.grant(), own.record.grant);
+        let mut more = own.clone();
+        more.young.push(young("more", "2.0.0"));
+        assert_eq!(more.refusal(), "young");
+        let mut unexplained = own.clone();
+        unexplained.comments.clear();
+        assert_eq!(unexplained.refusal(), "reason-changed");
+    }
+
+    #[test]
+    fn gives_each_label_one_attempt() {
+        let running = asked().with_grant().with_attempt(7, None);
+        assert!(running.grant().is_some());
+        let mut again = running.clone();
+        again.events.push(labelled(9, 6));
+        assert_eq!(again.refusal(), "running");
+        let mut spent = asked().with_grant().with_attempt(7, Some(AttemptOutcome::Failed));
+        assert_eq!(spent.refusal(), "spent");
+        // A new one needs a new reason.
+        spent.events.push(labelled(9, 6));
+        assert_eq!(spent.refusal(), "reason-reused");
+        spent.comments.push(comment(8, "owner", "take-early: again", 5));
+        assert_eq!(spent.grant().map(|grant| (grant.label_event_id, grant.reason_comment_id)), Some((9, 8)));
+    }
+}

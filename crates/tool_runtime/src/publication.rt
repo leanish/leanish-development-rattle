@@ -97,7 +97,8 @@ impl Publication<'_> {
     }
 
     #[unconfined]
-    fn roots(&self) -> LocalRoots {
+    /// The paths that nothing published may show.
+    pub fn roots(&self) -> LocalRoots {
         LocalRoots { working_copy: with_real_paths(&[&self.copy.path]), others: self.local_roots.clone() }
     }
 

@@ -1,0 +1,431 @@
+//! What a review may do with an open pull request, by its issue.
+//!
+//! - One taken early goes on only while its `take-early` stands. Otherwise it's left to a person, and the issue says so.
+//!   Once all that it took early has waited, the tool closes it, and the next run makes the fix again.
+//! - One without an issue is left to a person.
+//!
+//! The number comes from the pull request's body, which anyone who can edit it can change. So an issue counts only when
+//! it's the tool's, and about the same decision.
+
+use std::collections::BTreeSet;
+
+use agent::github::PullRequest;
+use data::failure::Outcome;
+use gate::package::PackageVersion;
+
+use crate::decision_issues::{EarlyPullRequests, EarlyScope, Scope};
+use crate::issue_assessment::decision_id;
+use crate::issue_attempts::AttemptChange;
+use crate::issue_desk::IssueDesk;
+use crate::issue_grant::GrantDecision;
+use crate::issue_model::{AttemptOutcome, Grant, SubjectStatus, YoungVersion};
+use crate::issue_text::tracked_by;
+use crate::plan::ChangePlan;
+use crate::plan_block::plan_of;
+use crate::waits::Waits;
+
+#[derive(Clone, Copy)]
+pub struct IssueReview<'a> {
+    pub desk: &'a IssueDesk<'a>,
+    pub waits: Waits<'a>,
+    pub early: &'a EarlyPullRequests<'a>,
+}
+
+/// What a review may do with one pull request, this time.
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
+pub struct Permit {
+    pub is_early: bool,
+    /// The young versions that its grant covers.
+    pub young: Vec<PackageVersion>,
+    /// Those of them that are still young, for its warning.
+    pub granted: Vec<YoungVersion>,
+    /// Where notices about it go, when it's its decision's own issue.
+    pub issue: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum Reviewable {
+    Proceed(Permit),
+    /// Until all of its versions have waited, whatever the gate says, it stays a draft. The time is only for people.
+    Hold(String, Permit),
+    Leave(String),
+    /// It was closed because all of its versions have waited.
+    Graduated,
+}
+
+/// Whether a new plan may be put in place of a pull request's.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum Execution {
+    Proceed,
+    Leave(String),
+}
+
+#[derive(Drop)]
+enum Standing {
+    Stands(Grant),
+    Gone { why: String, key: String },
+}
+
+impl IssueReview<'_> {
+    #[unconfined]
+    pub fn disposition(&self, own: &PullRequest, plan: &ChangePlan) -> Outcome<Reviewable> {
+        let Some(tracks) = tracked_by(&own.body) else {
+            return Ok(Reviewable::Leave("it tracks no issue; close it by hand and run secure-it again".to_string()));
+        };
+        let number = tracks.issue;
+        let scope = self.desk.scope_of(own, plan, number)?;
+        self.early.remember(own.number, matches!(scope, Scope::Early(_)));
+        // Nothing says that one taken early is ordinary now, when its issue can't say what it is.
+        let is_ordinary = !tracks.is_early && !self.holds_young(plan);
+        let early = match scope {
+            Scope::Foreign if is_ordinary => return Ok(Reviewable::Proceed(Permit::default())),
+            Scope::Foreign => return Ok(Reviewable::Leave(format!("it tracks #{}, which isn't this decision's issue", number))),
+            Scope::Ordinary if is_ordinary => return Ok(Reviewable::Proceed(Permit { issue: Some(number), ..Permit::default() })),
+            Scope::Ordinary => return Ok(Reviewable::Leave(self.leave(number, &format!("no-attempt:{}", own.number), own, "no running early attempt on its issue is this PR's")?)),
+            Scope::Early(early) => early,
+        };
+        let young = self.waits.young(&early.grant.young);
+        if young.is_empty() {
+            return self.graduated(own, &early);
+        }
+        match self.standing(&early, &young)? {
+            Standing::Stands(grant) => {
+                let last = if young.iter().any(|own| own.eligible_at.is_none()) { None } else { young.iter().filter_map(|own| own.eligible_at).max() };
+                let until = last.map_or("unknown".to_string(), |at| at.iso());
+                Ok(Reviewable::Hold(until, Permit { is_early: true, young: grant.young.clone(), granted: young, issue: Some(number) }))
+            }
+            Standing::Gone { why, key } => Ok(Reviewable::Leave(self.leave(number, &format!("left:{}:{}", own.number, key), own, &why)?)),
+        }
+    }
+
+    /// Whether the plan holds something that needs a grant.
+    fn holds_young(&self, plan: &ChangePlan) -> bool {
+        plan.cooldown.iter().any(|hold| hold.held.eligible_at > self.waits.now && !self.waits.trusts(&hold.held.version.package))
+    }
+
+    #[unconfined]
+    fn graduated(&self, own: &PullRequest, early: &EarlyScope) -> Outcome<Reviewable> {
+        let comment = "Every version this PR was taken early for is now past the release-age wait. secure-it retires this draft: its next run plans that work again from the base branch, with fresh checks.";
+        if !self.desk.publication.close_and_delete(own.number, &own.head_sha, comment, true)? {
+            return Ok(Reviewable::Leave("a person marked the held PR ready".to_string()));
+        }
+        self.desk.settle_attempt(early.issue.number, &early.attempt.id, AttemptChange::ended(AttemptOutcome::PrClosed), None)?;
+        self.early.remember(own.number, false);
+        Ok(Reviewable::Graduated)
+    }
+
+    #[unconfined]
+    fn standing(&self, early: &EarlyScope, young: &[YoungVersion]) -> Outcome<Standing> {
+        let event = early.attempt.grant_event_id;
+        let withdrawn = format!("take-early:{}:withdrawn", event);
+        Ok(match self.desk.grant_standing(&early.issue, &early.record, &SubjectStatus::Waiting(young.to_vec()))? {
+            GrantDecision::Granted(grant) if grant.label_event_id == event => Standing::Stands(grant),
+            GrantDecision::Granted(_) => Standing::Gone { why: "a newer label isn't this attempt's".to_string(), key: withdrawn },
+            GrantDecision::None => Standing::Gone { why: "its `take-early` label was removed".to_string(), key: withdrawn },
+            GrantDecision::Refused { notice, reason } => Standing::Gone { why: reason, key: notice },
+        })
+    }
+
+    /// The decisions of open pull requests that were taken early, whatever became of their grants. They're never reduced.
+    #[unconfined]
+    pub fn early_decisions(&self, open: &[PullRequest]) -> Outcome<BTreeSet<String>> {
+        let mut taken = BTreeSet::new();
+        for own in open {
+            if let Some(plan) = plan_of(&own.body, self.desk.writer.records.machine)? {
+                if tracked_by(&own.body).is_some_and(|tracks| tracks.is_early) || self.early.has(own, &plan)? {
+                    taken.insert(decision_id(&plan));
+                }
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Whether `plan`, made again on a new base, may go in place of `previous`. It has to be the same decision, since the
+    /// body names that one's issue: the next run does any other. And it can't take a young version that no grant covers;
+    /// `young` are the ones that it takes.
+    #[unconfined]
+    pub fn execution(&self, own: &PullRequest, previous: &ChangePlan, plan: &ChangePlan, young: &[YoungVersion]) -> Outcome<Execution> {
+        let tracks = tracked_by(&own.body);
+        let scope = match tracks {
+            Some(tracks) => self.desk.scope_of(own, previous, tracks.issue)?,
+            None => Scope::Foreign,
+        };
+        let is_same = decision_id(plan) == decision_id(previous);
+        let labels = |young: &[YoungVersion]| young.iter().map(|own| own.version.label()).collect::<Vec<String>>();
+        let number = tracks.map_or(0, |tracks| tracks.issue);
+        let (is_foreign, early) = match scope {
+            Scope::Foreign => (true, None),
+            Scope::Ordinary => (false, None),
+            Scope::Early(early) => (false, Some(early)),
+        };
+        if early.is_none() && tracks.is_some_and(|tracks| tracks.is_early) {
+            return Ok(Execution::Leave(format!("its early attempt can't be confirmed on #{}", number)));
+        }
+        let granted = early.map(|early| (self.waits.young(&early.grant.young), early)).filter(|(young, _)| !young.is_empty());
+        let Some((granted, early)) = granted else {
+            // Notices go only on the decision's own issue.
+            let notice = |id: &str, text: &str| if is_foreign { Ok(()) } else { self.desk.post_notice(number, id, text) };
+            if tracks.is_some() && !is_same {
+                notice(&format!("decision:{}:{}", own.number, own.head_sha), &format!("secure-it didn't update #{} on review: on the new base it's a different decision than this issue tracks. Its next run updates it through that decision's issue.", own.number))?;
+                return Ok(Execution::Leave(format!("on the new base it's a different decision than #{} tracks", number)));
+            }
+            if young.is_empty() {
+                return Ok(Execution::Proceed);
+            }
+            let named = labels(young);
+            let quoted = named.iter().map(|label| format!("`{}`", label)).collect::<Vec<String>>().join(", ");
+            notice(&format!("young:{}:{}", own.number, named.join(",")), &format!("secure-it didn't update #{}: on the new base it would take young versions no grant covers: {}. It tries again on a later review.", own.number, quoted))?;
+            return Ok(Execution::Leave(format!("on the new base it would take young versions no grant covers: {}", named.join(", "))));
+        };
+        if !is_same {
+            return Ok(Execution::Leave(self.leave(number, &format!("changed:{}:{}", own.number, own.head_sha), own, "on the new base it's a different decision than the one `take-early` authorized")?));
+        }
+        let grant = match self.standing(&early, &granted)? {
+            Standing::Stands(grant) => grant,
+            Standing::Gone { why, key } => return Ok(Execution::Leave(self.leave(number, &format!("left:{}:{}", own.number, key), own, &why)?)),
+        };
+        // The same moves can take others, as what a parent's move brings now.
+        let beyond: Vec<YoungVersion> = young.iter().filter(|own| !grant.young.contains(&own.version)).cloned().collect();
+        if beyond.is_empty() {
+            return Ok(Execution::Proceed);
+        }
+        let named = labels(&beyond);
+        let why = format!("on the new base it takes young versions its `take-early` label didn't cover: {}", named.join(", "));
+        Ok(Execution::Leave(self.leave(number, &format!("beyond:{}:{}", own.number, named.join(",")), own, &why)?))
+    }
+
+    /// Ends the attempt of a pull request that the review closed.
+    #[unconfined]
+    pub fn closed(&self, own: &PullRequest, plan: &ChangePlan) -> Outcome<()> {
+        let Some(tracks) = tracked_by(&own.body) else {
+            return Ok(());
+        };
+        if let Some((_, record)) = self.desk.decision_issue(tracks.issue, plan)? {
+            if let Some(attempt) = record.attempts.iter().find(|attempt| attempt.pull_request == Some(own.number) && attempt.outcome.is_none()) {
+                self.desk.settle_attempt(tracks.issue, &attempt.id, AttemptChange::ended(AttemptOutcome::PrClosed), None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Says on the issue that the pull request is a person's now, and gives back why.
+    #[unconfined]
+    fn leave(&self, number: u64, id: &str, own: &PullRequest, why: &str) -> Outcome<String> {
+        self.desk.post_notice(number, id, &format!("secure-it leaves #{} to you: {}. It won't update, adapt or mark it ready; close it, or merge it if you still want it.", own.number, why))?;
+        Ok(why.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agent::github::PullRequest;
+    use platform::machine::Machine;
+
+    use crate::decision_issues::{EarlyPullRequests, Scope};
+    use crate::fake::{done, npm, npm_move, plan_with, texts, World};
+    use crate::hub::{assessed, decision, finding, young, Hub};
+    use crate::issue_model::AttemptOutcome;
+    use super::*;
+    use crate::issue_sync::sync_issues;
+    use crate::issue_tracking::{AttemptBranches, Disposition, Tracking};
+    use crate::plan::{ChangePlan, HoldEvidence};
+    use crate::waits::Waits;
+
+    fn plan() -> ChangePlan {
+        plan_with(vec![npm_move("lib")])
+    }
+
+    /// Issue 1 took `lib@1.0.1` early in draft 9. `versions` are lib's, where `1.0.1~` is young.
+    fn hub(versions: &str) -> (Hub, PullRequest) {
+        let hub = Hub::of(World::new().publishes("lib", versions));
+        let assessment = assessed(vec![decision(&["lib@1.0.1"], vec![finding("lib", "GHSA-1")])]);
+        let sync = done(sync_issues(&hub.desk(), &assessment));
+        let tracking = Tracking { assessment, sync };
+        hub.take_early(1);
+        let branch = match done(tracking.disposition(&plan(), &hub.desk(), hub.world.now(), &AttemptBranches::new(), None)) {
+            Disposition::Proceed(execution) => execution.attempt.clone().unwrap().branch,
+            Disposition::Defer(_) => panic!(),
+        };
+        hub.record(1, |record| record.attempts[0].pull_request = Some(9));
+        let own = hub.publish(9, &branch, &plan(), "Tracks #1, taken early.");
+        hub.done();
+        (hub, own)
+    }
+
+    fn young_hub() -> (Hub, PullRequest) {
+        hub("1.0.0 1.0.1~")
+    }
+
+    fn review<R: Drop, F: FnOnce(&IssueReview) -> R + Drop>(hub: &Hub, use_it: F) -> R {
+        let desk = hub.desk();
+        let early = EarlyPullRequests::new(&desk);
+        use_it(&IssueReview { desk: &desk, waits: Waits { catalog: &hub.world, config: &hub.world.config, now: hub.world.now() }, early: &early })
+    }
+
+    fn disposition(hub: &Hub, own: &PullRequest) -> Reviewable {
+        review(hub, |review| done(review.disposition(own, &plan())))
+    }
+
+    fn left(reviewable: &Reviewable) -> String {
+        match reviewable {
+            Reviewable::Leave(reason) => reason.clone(),
+            other => format!("{:?}", other),
+        }
+    }
+
+    fn with_line(own: &PullRequest, line: &str) -> PullRequest {
+        PullRequest { body: own.body.replace("Tracks #1, taken early.", line), ..own.clone() }
+    }
+
+    #[test]
+    fn holds_what_was_taken_early_while_its_label_stands() {
+        let (hub, own) = young_hub();
+        let Reviewable::Hold(until, permit) = disposition(&hub, &own) else { panic!() };
+        assert_eq!(until, "2026-02-06T00:00:00.000Z");
+        assert_eq!((permit.is_early, permit.young.clone(), permit.issue), (true, vec![npm("lib").at("1.0.1")], Some(1)));
+        assert!(hub.done().is_empty());
+    }
+
+    #[test]
+    fn leaves_it_to_a_person_once_the_label_is_gone() {
+        let (hub, own) = young_hub();
+        hub.unlabel(1, "take-early");
+        for _ in 0..2 {
+            assert_eq!(left(&disposition(&hub, &own)), "its `take-early` label was removed");
+        }
+        assert_eq!(hub.done(), texts(&["comment #1"]));
+        assert!(hub.comments_on(1)[1].starts_with("secure-it leaves #9 to you: its `take-early` label was removed."));
+    }
+
+    #[test]
+    fn retires_it_once_all_of_it_has_waited() {
+        let (hub, own) = hub("1.0.0 1.0.1");
+        assert_eq!(disposition(&hub, &own), Reviewable::Graduated);
+        assert_eq!(hub.done(), texts(&["close PR 9", "write #1", "unlabel #1"]));
+        assert_eq!(hub.record_at(1).attempts[0].outcome, Some(AttemptOutcome::PrClosed));
+    }
+
+    #[test]
+    fn does_not_retire_one_that_a_person_marked_ready() {
+        let (hub, own) = hub("1.0.0 1.0.1");
+        hub.change_pull_request(9, |own| own.is_draft = false);
+        assert_eq!(left(&disposition(&hub, &own)), "a person marked the held PR ready");
+        assert!(hub.done().is_empty());
+    }
+
+    #[test]
+    fn goes_by_what_the_issue_says_of_the_pull_request() {
+        let (hub, own) = young_hub();
+        assert_eq!(left(&disposition(&hub, &with_line(&own, "nothing"))), "it tracks no issue; close it by hand and run secure-it again");
+        assert_eq!(left(&disposition(&hub, &with_line(&own, "Tracks #5, taken early."))), "it tracks #5, which isn't this decision's issue");
+        // An ordinary one goes on whatever became of its issue.
+        assert_eq!(disposition(&hub, &with_line(&own, "Tracks #5.")), Reviewable::Proceed(Permit::default()));
+        let other = PullRequest { number: 8, ..with_line(&own, "Tracks #1.") };
+        assert_eq!(disposition(&hub, &other), Reviewable::Proceed(Permit { issue: Some(1), ..Permit::default() }));
+        // Without an attempt that says so, nothing young may go on.
+        let unknown = PullRequest { number: 8, ..own.clone() };
+        assert_eq!(left(&disposition(&hub, &unknown)), "no running early attempt on its issue is this PR's");
+        let mut held = plan();
+        held.cooldown.push(crate::fake::hold("lib", HoldEvidence::Absent));
+        held.cooldown[0].held.eligible_at = data::moment::Moment::read("2026-02-06T00:00:00Z").unwrap();
+        let found = review(&hub, |review| done(review.disposition(&other, &held)));
+        assert_eq!(left(&found), "no running early attempt on its issue is this PR's");
+    }
+
+    #[test]
+    fn fails_when_the_issue_cannot_be_read() {
+        let (hub, own) = young_hub();
+        hub.refuse("listComments", 502);
+        assert!(review(&hub, |review| review.disposition(&own, &plan())).is_err());
+    }
+
+    // ---- A plan made again ----
+
+    fn execution(hub: &Hub, own: &PullRequest, plan_now: &ChangePlan, young_now: &[crate::issue_model::YoungVersion]) -> String {
+        match review(hub, |review| done(review.execution(own, &plan(), plan_now, young_now))) {
+            Execution::Proceed => "proceed".to_string(),
+            Execution::Leave(reason) => reason,
+        }
+    }
+
+    #[test]
+    fn lets_the_same_decision_go_on_with_what_its_label_covers() {
+        let (hub, own) = young_hub();
+        assert_eq!(execution(&hub, &own, &plan(), &[young("lib", "1.0.1")]), "proceed");
+        let more = [young("lib", "1.0.1"), young("more", "2.0.0")];
+        assert_eq!(execution(&hub, &own, &plan(), &more), "on the new base it takes young versions its `take-early` label didn't cover: more@2.0.0");
+        let other = plan_with(vec![npm_move("other")]);
+        assert_eq!(execution(&hub, &own, &other, &[]), "on the new base it's a different decision than the one `take-early` authorized");
+        hub.unlabel(1, "take-early");
+        assert_eq!(execution(&hub, &own, &plan(), &[]), "its `take-early` label was removed");
+        // Someone else's issue can't confirm it.
+        assert_eq!(execution(&hub, &with_line(&own, "Tracks #5, taken early."), &plan(), &[]), "its early attempt can't be confirmed on #5");
+    }
+
+    #[test]
+    fn keeps_an_ordinary_pull_request_to_its_decision() {
+        let (hub, own) = young_hub();
+        let own = PullRequest { number: 8, ..with_line(&own, "Tracks #1.") };
+        hub.done();
+        assert_eq!(execution(&hub, &own, &plan(), &[]), "proceed");
+        let other = plan_with(vec![npm_move("other")]);
+        assert_eq!(execution(&hub, &own, &other, &[]), "on the new base it's a different decision than #1 tracks");
+        assert_eq!(execution(&hub, &own, &plan(), &[young("more", "2.0.0")]), "on the new base it would take young versions no grant covers: more@2.0.0");
+        assert_eq!(hub.done(), texts(&["comment #1", "comment #1"]));
+        // On an issue that isn't its own, it says nothing.
+        execution(&hub, &with_line(&own, "Tracks #5."), &other, &[]);
+        assert!(hub.done().is_empty());
+    }
+
+    #[test]
+    fn ends_the_attempt_of_one_that_was_closed() {
+        let (hub, own) = young_hub();
+        review(&hub, |review| done(review.closed(&own, &plan())));
+        assert_eq!(hub.record_at(1).attempts[0].outcome, Some(AttemptOutcome::PrClosed));
+    }
+
+    // ---- Which ones were taken early ----
+
+    #[test]
+    fn knows_the_decisions_that_were_taken_early() {
+        let (hub, own) = young_hub();
+        let id = crate::issue_assessment::decision_id(&plan());
+        assert_eq!(review(&hub, |review| done(review.early_decisions(&[own.clone()]))), [id.clone()].into_iter().collect());
+        // The issue says it, even when the body lost it.
+        assert_eq!(review(&hub, |review| done(review.early_decisions(&[with_line(&own, "Tracks #1.")]))), [id].into_iter().collect());
+        let other = PullRequest { number: 8, ..with_line(&own, "Tracks #1.") };
+        assert!(review(&hub, |review| done(review.early_decisions(&[other]))).is_empty());
+    }
+
+    #[test]
+    fn reads_each_issue_once_until_it_forgets() {
+        let (hub, own) = young_hub();
+        let desk = hub.desk();
+        let early = EarlyPullRequests::new(&desk);
+        assert!(done(early.has(&own, &plan())));
+        // Taking the label away doesn't make it an ordinary one.
+        hub.unlabel(1, "take-early");
+        hub.refuse("getIssue", 502);
+        assert!(done(early.has(&own, &plan())));
+        early.forget();
+        assert!(early.has(&own, &plan()).is_err());
+        hub.allow_all();
+        assert!(done(early.has(&own, &plan())));
+    }
+
+    #[test]
+    fn finds_only_the_issue_of_the_decision() {
+        let (hub, own) = young_hub();
+        let desk = hub.desk();
+        assert!(done(desk.decision_issue(1, &plan())).is_some());
+        assert!(done(desk.decision_issue(1, &plan_with(vec![npm_move("other")]))).is_none());
+        assert!(done(desk.decision_issue(5, &plan())).is_none());
+        assert_eq!(done(desk.scope_of(&own, &plan(), 5)), Scope::Foreign);
+        // One that says so, but that someone else opened.
+        let mut copied = hub.issue_at(1);
+        copied.number = 2;
+        copied.author = Some("someone".to_string());
+        hub.add_issue(copied);
+        assert!(done(desk.decision_issue(2, &plan())).is_none());
+    }
+}

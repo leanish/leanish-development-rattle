@@ -108,7 +108,7 @@ fn with_companions(unit: SecurityUnit, resolution: Resolution, fixes: &[FixWork]
     for addition in resolution.additions {
         if !omitted.contains(&npm_key(&addition.movement.name)) {
             let own = addition.movement;
-            let to = SecurityMove { version: own.to, line: addition.line, has_waited: addition.has_waited, leaves_line: false, blockers: Vec::new() };
+            let to = SecurityMove { version: own.to, line: addition.line, has_waited: addition.has_waited, leaves_line: false, blockers: Vec::new(), needs_exception: false };
             work.push(FixWork::companion(PackageVersion::new(Ecosystem::Npm, &own.name, &own.from), own.locations, to, None));
         }
     }

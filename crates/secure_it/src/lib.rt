@@ -2,9 +2,19 @@
 //! secure-it, which fixes a repository's vulnerable dependencies in pull requests, and tracks in issues what has to wait.
 
 pub mod advisory_notice;
+pub mod decision_issues;
 pub mod floor_removal;
 pub mod gradle_parents;
+pub mod issue_assessment;
+pub mod issue_attempts;
+pub mod issue_desk;
+pub mod issue_grant;
 pub mod issue_model;
+pub mod issue_reconcile;
+pub mod issue_review;
+pub mod issue_sync;
+pub mod issue_text;
+pub mod issue_tracking;
 pub mod locks;
 pub mod mechanisms;
 pub mod npm_floor_history;
@@ -19,6 +29,9 @@ pub mod retry;
 pub mod selection;
 pub mod sources;
 pub mod texts;
+pub mod waits;
 
 #[cfg(test)]
 mod fake;
+#[cfg(test)]
+mod hub;

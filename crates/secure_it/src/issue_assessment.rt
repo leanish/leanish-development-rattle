@@ -1,0 +1,345 @@
+//! What a run establishes for its issues: a subject for each decision that it planned, whatever its age, and one for each
+//! package with findings that no decision covers. Each finding is in exactly one, so that nothing found goes untracked. One
+//! that an exception allows is tracked too, since the exception only lets the gate pass.
+
+use data::failure::Outcome;
+use data::moment::Moment;
+use data::order::{by_locale, sorted};
+use data::ordered::{distinct, Ordered};
+use gate::findings::{findings_of, Finding, Located};
+use gate::package::{distinct_versions, PackageVersion};
+use gate::security_candidates::severity_rank;
+use gate::snapshot::Snapshot;
+use versions::scheme::Ecosystem;
+
+use crate::issue_model::{Assessment, BlockedReason, DecisionMove, FindingKey, ObservedFinding, PullRequestLink, Subject, SubjectAssessment, SubjectStatus, YoungVersion};
+use crate::plan::ChangePlan;
+use crate::selection::{BlockedPackages, SecurityUnit};
+use crate::waits::Waits;
+
+/// The scan's findings, one for each package and advisory group, with every version and alias seen.
+pub fn observations_of(packages: &[Located], snapshot: &Snapshot) -> Outcome<Vec<ObservedFinding>> {
+    let mut groups: Ordered<Vec<Finding>> = Ordered::new();
+    for finding in findings_of(packages, snapshot)? {
+        groups.get_or_add(&format!("{}|{}", finding.version.package.key(), finding.advisory), || Vec::new()).push(finding);
+    }
+    let mut observed: Vec<ObservedFinding> = groups.into_values().iter().filter_map(|group| observed(group)).collect();
+    let place = |finding: &ObservedFinding| format!("{}|{}", finding.key.package.key(), finding.key.ids.first().map(|id| id.as_str()).unwrap_or(""));
+    observed.sort_by(|left, right| by_locale(&place(left), &place(right)));
+    Ok(observed)
+}
+
+fn observed(group: &[Finding]) -> Option<ObservedFinding> {
+    let first = group.first()?;
+    let severity = group.iter().filter_map(|finding| finding.severity.clone()).max_by_key(|severity| severity_rank(Some(severity)));
+    Some(ObservedFinding {
+        key: FindingKey::new(first.version.package.clone(), group.iter().flat_map(|finding| finding.ids.iter().chain([&finding.advisory]).cloned()).collect()),
+        versions: sorted(distinct(group.iter().map(|finding| finding.version.version.clone()).collect())),
+        is_reviewed: group.iter().any(|finding| finding.is_reviewed),
+        is_malicious: group.iter().any(|finding| finding.is_malicious),
+        severity: severity.filter(|severity| severity_rank(Some(severity)) > severity_rank(None)),
+    })
+}
+
+/// A unit as the run planned it, from metadata only.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct PlannedUnit {
+    pub unit: SecurityUnit,
+    pub plan: ChangePlan,
+    /// The open pull request that records exactly its decision. One that a run would only reuse, as one that a retry
+    /// reduced, isn't it.
+    pub pull_request: Option<PullRequestLink>,
+}
+
+#[derive(Drop)]
+pub struct AssessmentInputs<'i> {
+    pub base: &'i str,
+    pub sha: &'i str,
+    /// Nothing was left unread or unplanned.
+    pub is_complete: bool,
+    pub observations: Vec<ObservedFinding>,
+    pub units: &'i [PlannedUnit],
+    pub blocked: &'i [BlockedPackages],
+    /// Why the planning of a package failed, by its key.
+    pub planning_causes: &'i Ordered<String>,
+    /// Which check failed for a package and left it undecided, by its key. It's never a refusal.
+    pub undecided: &'i Ordered<String>,
+    pub waits: Waits<'i>,
+    pub now: Moment,
+}
+
+#[unconfined]
+pub fn assessment_of(inputs: &AssessmentInputs) -> Assessment {
+    let mut subjects = Vec::new();
+    let mut rest = inputs.observations.clone();
+    for planned in inputs.units {
+        let moves = decision_moves(&planned.plan);
+        if moves.is_empty() {
+            continue;
+        }
+        let mut packages: Vec<String> = moves.iter().map(|own| own.from.package.key()).collect();
+        for own in &planned.plan.moves {
+            packages.extend(own.carries.iter().flatten().map(|carried| carried_key(own.from.ecosystem(), &carried.name)));
+        }
+        let (findings, others): (Vec<ObservedFinding>, Vec<ObservedFinding>) = rest.into_iter().partition(|finding| packages.contains(&finding.key.package.key()));
+        rest = others;
+        let young = young_of(&planned.unit, &planned.plan, &inputs.waits);
+        let status = if young.is_empty() { SubjectStatus::Eligible { trusted: trusted_of(&planned.unit, &inputs.waits), pull_request: planned.pull_request.clone() } } else { SubjectStatus::Waiting(young) };
+        subjects.push(SubjectAssessment { subject: Subject::Decision(moves), findings, status });
+    }
+    let mut packages: Ordered<Vec<ObservedFinding>> = Ordered::new();
+    for finding in rest {
+        packages.get_or_add(&finding.key.package.key(), || Vec::new()).push(finding);
+    }
+    for (key, findings) in packages.into_entries() {
+        let Some(package) = findings.first().map(|finding| finding.key.package.clone()) else { continue };
+        let status = undecided_status(inputs, &key, &findings);
+        subjects.push(SubjectAssessment { subject: Subject::Package(package), findings, status });
+    }
+    Assessment { base: inputs.base.to_string(), sha: inputs.sha.to_string(), at: inputs.now, is_complete: inputs.is_complete, subjects }
+}
+
+pub fn carried_key(ecosystem: Ecosystem, name: &str) -> String {
+    gate::package::Package::new(ecosystem, name).key()
+}
+
+/// Where a package stands whose findings no decision covers.
+fn undecided_status(inputs: &AssessmentInputs, key: &str, findings: &[ObservedFinding]) -> SubjectStatus {
+    // It can be held back for several reasons.
+    let blocks: Vec<&BlockedPackages> = inputs.blocked.iter().filter(|blocked| blocked.packages.iter().any(|own| own == key)).collect();
+    let cause = inputs.planning_causes.get(key);
+    let blocked = |reason: BlockedReason, detail: String| SubjectStatus::Blocked { reason, detail };
+    if let Some(failed) = inputs.undecided.get(key) {
+        let more = cause.map(|cause| format!("; its planning failed too: {}", cause)).unwrap_or_default();
+        return blocked(BlockedReason::Unassessed, format!("a check failed for it this run: {}{}", failed, more));
+    }
+    if findings.iter().all(|finding| !finding.is_reviewed && !finding.is_malicious) && blocks.iter().all(|blocked| blocked.is_only_reported) {
+        return SubjectStatus::Informational;
+    }
+    if !blocks.is_empty() {
+        return blocked(BlockedReason::NotTaken, distinct(blocks.iter().flat_map(|blocked| blocked.reasons.iter().cloned()).collect()).join("; "));
+    }
+    blocked(BlockedReason::Unassessed, match cause {
+        None => "no fix was planned for it this run (malware goes first, or its planning failed)".to_string(),
+        Some(cause) => format!("no fix was planned for it this run: {}", cause),
+    })
+}
+
+/// Exactly what a plan changes, each thing once.
+pub fn decision_moves(plan: &ChangePlan) -> Vec<DecisionMove> {
+    let mut moves: Vec<DecisionMove> = Vec::new();
+    let mut add = |own: DecisionMove| {
+        if own.from.version != own.to && !moves.contains(&own) {
+            moves.push(own);
+        }
+    };
+    for own in &plan.moves {
+        add(DecisionMove { from: own.from.clone(), to: own.to.clone() });
+    }
+    let mut required: Ordered<DecisionMove> = Ordered::new();
+    for own in &plan.required_npm {
+        let node = &own.target.node;
+        required.set(&format!("{}@{}", node.name, node.version), DecisionMove { from: PackageVersion::new(Ecosystem::Npm, &node.name, &format!("required by {}", own.root.name)), to: node.version.clone() });
+    }
+    for own in required.into_values() {
+        add(own);
+    }
+    moves
+}
+
+/// The id of the decision that a plan carries out.
+pub fn decision_id(plan: &ChangePlan) -> String {
+    Subject::Decision(decision_moves(plan)).id()
+}
+
+/// The young versions that a decision takes: those that the rule chose, its young npm companions, and what the proof of a
+/// parent's move resolved. A trusted package's never are.
+#[unconfined]
+pub fn young_of(unit: &SecurityUnit, plan: &ChangePlan, waits: &Waits) -> Vec<YoungVersion> {
+    let chosen = unit.work.iter().filter(|own| own.is_young() && !waits.trusts(&own.fix.from.package)).filter_map(|own| own.fix.movement().map(|to| own.fix.from.package.at(&to.version)));
+    let required = plan.required_npm.iter().filter(|own| own.target.is_exempt).map(|own| PackageVersion::new(Ecosystem::Npm, &own.target.node.name, &own.target.node.version));
+    let mut young: Vec<YoungVersion> = distinct_versions(chosen.chain(required).collect()).iter().map(|version| YoungVersion { needs_exception: needs_exception(unit, version), ..waits.dated(version) }).collect();
+    let induced: Vec<PackageVersion> = unit.work.iter().flat_map(|own| own.induced.iter().cloned()).collect();
+    for own in waits.young(&distinct_versions(induced)) {
+        if !young.iter().any(|known| known.version == own.version) {
+            young.push(own);
+        }
+    }
+    young
+}
+
+/// Whether the gate would refuse every move to `version`. One that it accepts justifies the version for the others.
+fn needs_exception(unit: &SecurityUnit, version: &PackageVersion) -> bool {
+    let mut moves = unit.work.iter().filter(|own| own.fix.from.package == version.package).filter_map(|own| own.fix.movement()).filter(|to| to.version == version.version).peekable();
+    moves.peek().is_some() && moves.all(|to| to.needs_exception)
+}
+
+/// The fixes that didn't wait because their package is trusted. What replaces malware always waited.
+fn trusted_of(unit: &SecurityUnit, waits: &Waits) -> Vec<PackageVersion> {
+    let trusted = unit.work.iter().filter(|own| !own.fix.is_malicious && waits.trusts(&own.fix.from.package));
+    trusted.filter_map(|own| own.fix.movement().map(|to| own.fix.from.package.at(&to.version))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use data::json::Json;
+    use data::ordered::Ordered;
+    use gate::findings::Located;
+    use gate::snapshot::{Advisory, Gathered, Snapshot};
+    use platform::machine::Machine;
+
+    use crate::fake::{advisory, done, fix, npm, npm_move, plan_with, required, texts, World};
+    use crate::hub::{finding, sha, unreviewed};
+    use super::*;
+    use crate::issue_model::{Assessment, BlockedReason, ObservedFinding, Subject, SubjectStatus};
+    use crate::plan::{FixWork, PlanKind};
+    use crate::selection::{select_work, BlockedPackages, SecurityUnit};
+    use crate::waits::Waits;
+
+    fn unit(work: Vec<FixWork>) -> SecurityUnit {
+        SecurityUnit { kind: PlanKind::Routine, topic: "security".to_string(), work, coupled: Vec::new(), is_young: false }
+    }
+
+    fn waits(world: &World) -> Waits<'_> {
+        Waits { catalog: world, config: &world.config, now: world.now() }
+    }
+
+    fn reasons(entries: &[(&str, &str)]) -> Ordered<String> {
+        let mut reasons = Ordered::new();
+        for (key, reason) in entries {
+            reasons.set(key, reason.to_string());
+        }
+        reasons
+    }
+
+    /// What a run finds out with no unit planned.
+    fn assessed(observations: Vec<ObservedFinding>, blocked: &[BlockedPackages], undecided: &[(&str, &str)], causes: &[(&str, &str)]) -> Assessment {
+        let world = World::new();
+        assessment_of(&AssessmentInputs { base: "main", sha: &sha("a"), is_complete: true, observations, units: &[], blocked, planning_causes: &reasons(causes), undecided: &reasons(undecided), waits: waits(&world), now: world.now() })
+    }
+
+    fn status(assessment: &Assessment, name: &str) -> String {
+        let subject = assessment.subjects.iter().find(|own| own.subject == Subject::Package(npm(name))).unwrap();
+        match &subject.status {
+            SubjectStatus::Informational => "informational".to_string(),
+            SubjectStatus::Blocked { reason: BlockedReason::NotTaken, detail } => format!("not taken: {}", detail),
+            SubjectStatus::Blocked { reason: BlockedReason::Unassessed, detail } => format!("unassessed: {}", detail),
+            other => format!("{:?}", other),
+        }
+    }
+
+    // ---- What a scan found ----
+
+    fn located(label: &str, folder: &str) -> Located {
+        let (name, version) = label.rsplit_once('@').unwrap();
+        Located { version: npm(name).at(version), locations: vec![format!("{}/{}", folder, name)] }
+    }
+
+    fn observed(entries: Vec<(&str, Advisory)>) -> Vec<ObservedFinding> {
+        let mut gathered = Gathered::default();
+        let mut packages = Vec::new();
+        for (label, advisory) in entries {
+            let own = located(label, "node_modules");
+            gathered.affecting.insert(own.version.key(), vec![advisory]);
+            packages.push(own);
+        }
+        done(observations_of(&packages, &Snapshot::new(gathered)))
+    }
+
+    fn severe(id: &str, severity: &str) -> Advisory {
+        Advisory { ids: id.split(' ').map(|id| id.to_string()).collect(), severity: Some(severity.to_string()), ..advisory(id.split(' ').next().unwrap()) }
+    }
+
+    #[test]
+    fn observes_each_advisory_of_each_package_once() {
+        let found = observed(vec![("b@1.0.0", severe("GHSA-b CVE-b", "LOW")), ("a@1.0.0", severe("GHSA-a", "HIGH")), ("b@1.0.1", severe("GHSA-b", "HIGH"))]);
+        assert_eq!(found.iter().map(|own| own.key.package.name.clone()).collect::<Vec<String>>(), texts(&["a", "b"]));
+        assert_eq!((found[1].key.ids.clone(), found[1].versions.clone(), found[1].severity.clone()), (texts(&["CVE-b", "GHSA-b"]), texts(&["1.0.0", "1.0.1"]), Some("HIGH".to_string())));
+        assert!(found[0].is_reviewed && !found[0].is_malicious);
+        assert!(observed(vec![("b@1.0.0", severe("MAL-b", "HIGH"))])[0].is_malicious);
+        // A severity that doesn't say anything is none.
+        assert_eq!(observed(vec![("b@1.0.0", advisory("GHSA-b"))])[0].severity, None);
+    }
+
+    // ---- Young versions ----
+
+    #[test]
+    fn counts_what_a_decision_takes_before_it_waited() {
+        let mut world = World::new().publishes("young", "2.0.0~").publishes("old", "2.0.0").publishes("@mine/own", "2.0.0~");
+        world.config = done(gate::config::Config::read(&Json::parse(r#"{"trustedPackages":{"npm":{"scopes":["@mine"]}}}"#).unwrap()));
+        let mut own = fix("parent", "1.0.0", "1.1.0");
+        own.induced = vec![npm("young").at("2.0.0"), npm("old").at("2.0.0"), npm("undated").at("2.0.0"), npm("@mine/own").at("2.0.0")];
+        let found = young_of(&unit(vec![own]), &plan_with(Vec::new()), &waits(&world));
+        let dates: Vec<(String, Option<String>)> = found.iter().map(|own| (own.version.label(), own.eligible_at.map(|at| at.iso()))).collect();
+        assert_eq!(dates, [("young@2.0.0".to_string(), Some("2026-02-06T00:00:00.000Z".to_string())), ("undated@2.0.0".to_string(), None)]);
+        let mut plan = plan_with(vec![npm_move("root")]);
+        plan.required_npm.push(required("root", "companion", "a peer"));
+        assert_eq!(young_of(&unit(Vec::new()), &plan, &waits(&world))[0].version.label(), "companion@2.0.0");
+    }
+
+    #[test]
+    fn goes_by_the_rule_for_what_it_chose() {
+        // Its date says that it waited, but the rule had said that it hadn't.
+        let world = World::new().publishes("lib", "1.0.1");
+        let young = |work: Vec<FixWork>| young_of(&unit(work), &plan_with(Vec::new()), &waits(&world));
+        assert_eq!(young(vec![fix("lib", "1.0.0", "1.0.1").young()]).len(), 1);
+        let needing = || fix("lib", "1.0.0", "1.0.1").young().without_exception();
+        assert!(young(vec![needing()])[0].needs_exception);
+        // One move that the gate accepts is enough.
+        assert!(!young(vec![needing(), fix("lib", "0.9.0", "1.0.1").young()])[0].needs_exception);
+    }
+
+    // ---- Subjects ----
+
+    #[test]
+    fn puts_each_finding_in_one_subject() {
+        let world = World::new().publishes("lib", "1.0.1");
+        let mut own = npm_move("lib");
+        own.carries = Some(vec![crate::fake::carried("brace")]);
+        let planned = PlannedUnit { unit: unit(vec![fix("lib", "1.0.0", "1.0.1")]), plan: plan_with(vec![own]), pull_request: None };
+        let observations = vec![finding("lib", "GHSA-1"), finding("brace", "GHSA-2"), finding("other", "GHSA-3")];
+        let found = assessment_of(&AssessmentInputs { base: "main", sha: &sha("a"), is_complete: true, observations, units: &[planned], blocked: &[], planning_causes: &Ordered::new(), undecided: &Ordered::new(), waits: waits(&world), now: world.now() });
+        assert_eq!(found.subjects.iter().map(|own| own.findings.len()).collect::<Vec<usize>>(), [2, 1]);
+        assert_eq!(found.subjects[0].status, SubjectStatus::Eligible { trusted: Vec::new(), pull_request: None });
+        assert_eq!(status(&found, "other"), "unassessed: no fix was planned for it this run (malware goes first, or its planning failed)");
+    }
+
+    #[test]
+    fn only_reports_what_no_reviewed_source_confirms() {
+        let report = fix("lib", "1.0.0", "").only_reported();
+        let pinned = fix("lib", "1.5.0", "1.6.0").blocked_by("strictly pinned");
+        let only = select_work(&[report.clone()]).blocked.clone();
+        assert_eq!(status(&assessed(vec![unreviewed("lib", "GHSA-1")], &only, &[], &[]), "lib"), "informational");
+        // Anything else that holds it back counts.
+        let both = select_work(&[report, pinned]).blocked.clone();
+        let found = status(&assessed(vec![unreviewed("lib", "GHSA-1")], &both, &[], &[]), "lib");
+        assert!(found.starts_with("not taken: ") && found.contains("strictly pinned") && found.contains("only reported"), "{}", found);
+    }
+
+    #[test]
+    fn says_all_of_the_reasons_once() {
+        let group = |packages: &[&str], reasons: &[&str]| BlockedPackages { packages: texts(packages), reasons: texts(reasons), is_only_reported: false };
+        let blocked = [group(&["npm|lib", "npm|other"], &["strictly pinned"]), group(&["npm|lib"], &["strictly pinned", "no candidate passes"])];
+        assert_eq!(status(&assessed(vec![finding("lib", "GHSA-1")], &blocked, &[], &[]), "lib"), "not taken: strictly pinned; no candidate passes");
+    }
+
+    #[test]
+    fn never_calls_a_failed_check_a_refusal() {
+        let blocked = [BlockedPackages { packages: texts(&["npm|lib"]), reasons: texts(&["pinned"]), is_only_reported: true }];
+        let failed = [("npm|lib", "HTTP 503")];
+        assert_eq!(status(&assessed(vec![unreviewed("lib", "GHSA-1")], &blocked, &failed, &[]), "lib"), "unassessed: a check failed for it this run: HTTP 503");
+        assert_eq!(status(&assessed(vec![finding("lib", "GHSA-1")], &[], &failed, &[("npm|lib", "no lockfile")]), "lib"), "unassessed: a check failed for it this run: HTTP 503; its planning failed too: no lockfile");
+        assert_eq!(status(&assessed(vec![finding("lib", "GHSA-1")], &[], &[], &[("npm|lib", "no lockfile")]), "lib"), "unassessed: no fix was planned for it this run: no lockfile");
+    }
+
+    #[test]
+    fn records_each_change_of_a_plan_once() {
+        let mut plan = plan_with(vec![npm_move("lib"), npm_move("lib")]);
+        plan.required_npm.push(required("lib", "companion", "a peer"));
+        let mut same = npm_move("moved");
+        same.to = "1.0.0".to_string();
+        plan.moves.push(same);
+        let found: Vec<String> = decision_moves(&plan).iter().map(|own| format!("{} -> {}", own.from.label(), own.to)).collect();
+        assert_eq!(found, texts(&["lib@1.0.0 -> 1.0.1", "companion@required by lib -> 2.0.0"]));
+    }
+}

@@ -1,0 +1,456 @@
+//! For tests: a repository on GitHub, with its issues and pull requests, and what people do there.
+
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+use agent::github::{Answer, GitHubClient, GitHubFailure, HeadChecks, NewPullRequest, PullRequest, RequiredChecks};
+use agent::issues::{Closing, Comment, GitHubIssues, Issue, IssueChange, IssueEvent, Permission};
+use agent::log::{Level, Log};
+use agent::workspace::{Deletion, Prepared, Start, Verified, WorkingCopy, Workspace};
+use data::failure::Outcome;
+use data::json::Json;
+use tool_runtime::own_pr::{RecordContext, State, Tool};
+use tool_runtime::publication::Publication;
+use tool_runtime::record_signature::RecordTrust;
+
+use crate::fake::{done, npm, World};
+use crate::issue_desk::IssueDesk;
+use crate::issue_model::{Assessment, DecisionMove, FindingKey, IssueRecord, ObservedFinding, Subject, SubjectAssessment, SubjectStatus, YoungVersion};
+use crate::issue_text::has_label;
+use crate::plan::ChangePlan;
+use crate::plan_block::with_plan;
+use data::moment::Moment;
+
+pub fn sha(letter: &str) -> String {
+    letter.repeat(40)
+}
+
+// ---- What a run establishes ----
+
+/// Its ids are separated by spaces.
+pub fn finding(name: &str, ids: &str) -> ObservedFinding {
+    ObservedFinding { key: FindingKey::new(npm(name), ids.split(' ').map(|id| id.to_string()).collect()), versions: vec!["1.0.0".to_string()], is_reviewed: true, is_malicious: false, severity: Some("HIGH".to_string()) }
+}
+
+pub fn unreviewed(name: &str, ids: &str) -> ObservedFinding {
+    ObservedFinding { is_reviewed: false, ..finding(name, ids) }
+}
+
+pub fn young(name: &str, version: &str) -> YoungVersion {
+    YoungVersion { version: npm(name).at(version), eligible_at: Moment::read("2026-02-05T00:00:00Z"), needs_exception: false }
+}
+
+/// It moves each `lib@1.0.1` from 1.0.0, and all of them are young.
+pub fn decision(moves: &[&str], findings: Vec<ObservedFinding>) -> SubjectAssessment {
+    let to: Vec<(&str, &str)> = moves.iter().map(|label| label.rsplit_once('@').unwrap()).collect();
+    let status = SubjectStatus::Waiting(to.iter().map(|(name, version)| young(name, version)).collect());
+    SubjectAssessment { subject: Subject::Decision(to.iter().map(|(name, version)| DecisionMove { from: npm(name).at("1.0.0"), to: version.to_string() }).collect()), findings, status }
+}
+
+pub fn eligible(moves: &[&str], findings: Vec<ObservedFinding>) -> SubjectAssessment {
+    SubjectAssessment { status: SubjectStatus::Eligible { trusted: Vec::new(), pull_request: None }, ..decision(moves, findings) }
+}
+
+pub fn informational(name: &str, findings: Vec<ObservedFinding>) -> SubjectAssessment {
+    SubjectAssessment { subject: Subject::Package(npm(name)), findings, status: SubjectStatus::Informational }
+}
+
+pub fn assessed(subjects: Vec<SubjectAssessment>) -> Assessment {
+    Assessment { base: "main".to_string(), sha: sha("a"), at: Moment::read("2026-01-31T00:00:00Z").unwrap(), is_complete: true, subjects }
+}
+
+pub fn incomplete(subjects: Vec<SubjectAssessment>) -> Assessment {
+    Assessment { is_complete: false, ..assessed(subjects) }
+}
+
+// ---- GitHub ----
+
+#[derive(Default, Drop)]
+struct Kept {
+    issues: Vec<Issue>,
+    /// As the listing before gave them.
+    listed: Vec<Issue>,
+    comments: Vec<(u64, Comment)>,
+    events: Vec<(u64, IssueEvent)>,
+    permissions: Vec<(String, Permission)>,
+    pull_requests: Vec<PullRequest>,
+    /// Operations that GitHub refuses, and with which status.
+    refused: Vec<(&'static str, u16)>,
+    /// The last closing had a pull request behind it, or was a bot's.
+    closed_by_nobody: BTreeSet<u64>,
+    discussions: BTreeSet<u64>,
+    gone: BTreeSet<u64>,
+    done: Vec<String>,
+    asked_closings: Vec<u64>,
+}
+
+/// `acme/widget`, where the tool is `bot` and `owner` can write. It's 2026-01-31, and people act that day at 09:00.
+#[derive(Drop)]
+pub struct Hub {
+    pub world: World,
+    is_late: bool,
+    kept: Mutex<Kept>,
+    /// The number of the next event or comment.
+    ids: Mutex<u64>,
+}
+
+impl Hub {
+    pub fn new() -> Hub {
+        Hub::of(World::new())
+    }
+
+    pub fn of(world: World) -> Hub {
+        let kept = Kept { permissions: vec![("owner".to_string(), Permission::Write)], ..Kept::default() };
+        Hub { world, is_late: false, kept: Mutex::new(kept), ids: Mutex::new(1000) }
+    }
+
+    /// GitHub's listing has each write one listing late.
+    pub fn late(mut self, is_late: bool) -> Hub {
+        self.is_late = is_late;
+        self
+    }
+
+    pub fn records(&self, base: &str) -> RecordContext<'_> {
+        RecordContext { tool: Tool::SecureIt, repo: "acme/widget".to_string(), base: base.to_string(), login: "bot".to_string(), trust: RecordTrust::Signed(vec![1; 32]), machine: &self.world }
+    }
+
+    pub fn publication(&self, base: &str) -> Publication<'_> {
+        let copy = WorkingCopy { url: String::new(), path: "/work/widget".to_string(), branch: base.to_string(), head: sha("a"), metadata: "/work/.git-dirs/widget".to_string() };
+        Publication { records: self.records(base), github: self, workspace: self, log: self, copy, local_roots: vec!["/home/someone".to_string()] }
+    }
+
+    pub fn desk(&self) -> IssueDesk<'_> {
+        self.desk_of("main")
+    }
+
+    pub fn desk_of(&self, base: &str) -> IssueDesk<'_> {
+        IssueDesk::new(self.publication(base), self)
+    }
+
+    fn next_id(&self) -> u64 {
+        let mut id = self.ids.lock();
+        *id += 1;
+        *id
+    }
+
+    fn event(&self, number: u64, event: &str, actor: &str, label: Option<&str>) -> u64 {
+        let id = self.next_id();
+        let event = IssueEvent { id, event: event.to_string(), actor: Some(actor.to_string()), created_at: "2026-01-31T09:00:00Z".to_string(), label: label.map(|label| label.to_string()) };
+        self.kept.lock().events.push((number, event));
+        id
+    }
+
+    fn change<F: FnOnce(&mut Issue) + Drop>(&self, number: u64, change: F) {
+        change(self.kept.lock().issues.iter_mut().find(|issue| issue.number == number).unwrap());
+    }
+
+    fn check(&self, operation: &'static str) -> Answer<()> {
+        match self.kept.lock().refused.iter().find(|(own, _)| *own == operation) {
+            Some((_, status)) => Err(failed(operation, *status)),
+            None => Ok(()),
+        }
+    }
+
+    pub fn refuse(&self, operation: &'static str, status: u16) {
+        self.kept.lock().refused.push((operation, status));
+    }
+
+    pub fn allow_all(&self) {
+        self.kept.lock().refused.clear();
+    }
+
+    /// What was written since the last time, as `create #1`.
+    pub fn done(&self) -> Vec<String> {
+        std::mem::take(&mut self.kept.lock().done)
+    }
+
+    pub fn asked_closings(&self) -> Vec<u64> {
+        self.kept.lock().asked_closings.clone()
+    }
+
+    pub fn permit(&self, login: &str, permission: Permission) {
+        self.kept.lock().permissions.push((login.to_string(), permission));
+    }
+
+    pub fn comment_by(&self, number: u64, author: &str, body: &str) -> u64 {
+        let at = "2026-01-31T09:00:00Z".to_string();
+        let id = self.next_id();
+        self.kept.lock().comments.push((number, Comment { id, author: Some(author.to_string()), body: body.to_string(), created_at: at.clone(), updated_at: at }));
+        id
+    }
+
+    pub fn delete_comment(&self, id: u64) {
+        self.kept.lock().comments.retain(|(_, comment)| comment.id != id);
+    }
+
+    pub fn comments_on(&self, number: u64) -> Vec<String> {
+        self.kept.lock().comments.iter().filter(|(own, _)| *own == number).map(|(_, comment)| comment.body.clone()).collect()
+    }
+
+    /// Gives back the event's id.
+    pub fn label(&self, number: u64, actor: &str, label: &str) -> u64 {
+        self.change(number, |issue| issue.labels.push(label.to_string()));
+        self.event(number, "labeled", actor, Some(label))
+    }
+
+    pub fn unlabel(&self, number: u64, label: &str) {
+        self.change(number, |issue| issue.labels.retain(|own| own != label));
+        self.event(number, "unlabeled", "owner", Some(label));
+    }
+
+    /// The owner's reason and label. Gives back the label's event.
+    pub fn take_early(&self, number: u64) -> u64 {
+        self.comment_by(number, "owner", "take-early: we need it");
+        self.label(number, "owner", "take-early")
+    }
+
+    pub fn close(&self, number: u64, actor: &str) {
+        self.change(number, |issue| issue.is_open = false);
+        self.kept.lock().closed_by_nobody.remove(&number);
+        self.event(number, "closed", actor, None);
+    }
+
+    /// As a pull request that names it does when it's merged, or a bot.
+    pub fn close_by_reference(&self, number: u64) {
+        self.close(number, "owner");
+        self.kept.lock().closed_by_nobody.insert(number);
+    }
+
+    pub fn reopen(&self, number: u64) {
+        self.change(number, |issue| issue.is_open = true);
+        self.event(number, "reopened", "owner", None);
+    }
+
+    pub fn make_discussion(&self, number: u64) {
+        self.change(number, |issue| issue.is_open = false);
+        self.kept.lock().discussions.insert(number);
+    }
+
+    /// Deletes it, though the listing still has it.
+    pub fn vanish(&self, number: u64) {
+        self.kept.lock().gone.insert(number);
+    }
+
+    pub fn edit(&self, number: u64, body: &str) {
+        self.change(number, |issue| issue.body = body.to_string());
+    }
+
+    pub fn add_issue(&self, issue: Issue) {
+        self.kept.lock().issues.push(issue);
+    }
+
+    pub fn issue_at(&self, number: u64) -> Issue {
+        self.kept.lock().issues.iter().find(|issue| issue.number == number).unwrap().clone()
+    }
+
+    pub fn record_at(&self, number: u64) -> IssueRecord {
+        done(self.desk().writer.record_of(&self.issue_at(number))).unwrap()
+    }
+
+    /// Writes the issue's record as an earlier run would have.
+    pub fn record<F: FnOnce(&mut IssueRecord) + Drop>(&self, number: u64, change: F) {
+        let mut record = self.record_at(number);
+        change(&mut record);
+        self.edit(number, &done(self.desk().writer.with_record(&self.issue_at(number).body, &record)));
+    }
+
+    /// The numbers of the open issues.
+    pub fn open_issues(&self) -> Vec<u64> {
+        self.kept.lock().issues.iter().filter(|issue| issue.is_open).map(|issue| issue.number).collect()
+    }
+
+    /// A draft of the tool's for `plan`, whose body ends with `line`.
+    pub fn publish(&self, number: u64, branch: &str, plan: &ChangePlan, line: &str) -> PullRequest {
+        let body = done(with_plan("why", plan, &self.world).map_err(|failure| failure.into()));
+        let body = format!("{}\n\n{}", body, line);
+        let state = State { head: sha("a"), base: sha("b"), adaptations: 0 };
+        let own = PullRequest {
+            number,
+            node_id: number.to_string(),
+            url: format!("https://github.com/acme/widget/pull/{}", number),
+            title: "title".to_string(),
+            body: done(self.records("main").marked(&body, &state, branch, &body)),
+            is_open: true,
+            is_merged: false,
+            is_draft: true,
+            author: Some("bot".to_string()),
+            labels: vec!["leanish:secure-it".to_string()],
+            base_ref: "main".to_string(),
+            head_sha: sha("a"),
+            head_ref: branch.to_string(),
+            head_repo: Some("acme/widget".to_string()),
+        };
+        self.kept.lock().pull_requests.push(own.clone());
+        own
+    }
+
+    pub fn change_pull_request<F: FnOnce(&mut PullRequest) + Drop>(&self, number: u64, change: F) {
+        change(self.kept.lock().pull_requests.iter_mut().find(|own| own.number == number).unwrap());
+    }
+
+    pub fn pull_request_at(&self, number: u64) -> PullRequest {
+        self.kept.lock().pull_requests.iter().find(|own| own.number == number).unwrap().clone()
+    }
+}
+
+pub fn failed(operation: &'static str, status: u16) -> GitHubFailure {
+    GitHubFailure { operation, reason: if status == 403 { "forbidden".to_string() } else { "refused".to_string() }, status: Some(status) }
+}
+
+impl GitHubIssues for Hub {
+    fn issues(&self, _repo: &str, creator: &str, label: &str) -> Answer<Vec<Issue>> {
+        self.check("listIssues")?;
+        let mut kept = self.kept.lock();
+        let now = kept.issues.clone();
+        let before = std::mem::replace(&mut kept.listed, now.clone());
+        let shown = if self.is_late { before } else { now };
+        Ok(shown.into_iter().filter(|issue| issue.author.as_deref() == Some(creator) && has_label(&issue.labels, label)).collect())
+    }
+    fn issue(&self, _repo: &str, number: u64) -> Answer<Issue> {
+        self.check("getIssue")?;
+        let kept = self.kept.lock();
+        kept.issues.iter().find(|issue| issue.number == number && !kept.gone.contains(&number)).cloned().ok_or_else(|| failed("getIssue", 404))
+    }
+    fn create_issue(&self, _repo: &str, title: &str, body: &str, labels: &[&str]) -> Answer<Issue> {
+        self.check("createIssue")?;
+        let mut kept = self.kept.lock();
+        let number = u64::try_from(kept.issues.len()).unwrap() + 1;
+        let issue = Issue {
+            number,
+            url: format!("https://github.com/acme/widget/issues/{}", number),
+            title: title.to_string(),
+            body: body.to_string(),
+            is_open: true,
+            state_reason: None,
+            author: Some("bot".to_string()),
+            labels: labels.iter().map(|label| label.to_string()).collect(),
+        };
+        kept.issues.push(issue.clone());
+        kept.done.push(format!("create #{}", number));
+        Ok(issue)
+    }
+    fn change_issue(&self, repo: &str, number: u64, changes: &[IssueChange]) -> Answer<Issue> {
+        self.check("updateIssue")?;
+        self.issue(repo, number)?;
+        for change in changes {
+            match change {
+                IssueChange::Body(body) => {
+                    self.edit(number, body);
+                    self.kept.lock().done.push(format!("write #{}", number));
+                }
+                IssueChange::Close(reason) => {
+                    self.close(number, "bot");
+                    self.kept.lock().done.push(format!("close #{} {}", number, reason));
+                }
+                IssueChange::Reopen => panic!(),
+            }
+        }
+        self.issue(repo, number)
+    }
+    fn comments(&self, _repo: &str, number: u64) -> Answer<Vec<Comment>> {
+        self.check("listComments")?;
+        Ok(self.kept.lock().comments.iter().filter(|(own, _)| *own == number).map(|(_, comment)| comment.clone()).collect())
+    }
+    fn comment_issue(&self, repo: &str, number: u64, body: &str) -> Answer<Comment> {
+        self.check("createComment")?;
+        self.comment_by(number, "bot", body);
+        self.kept.lock().done.push(format!("comment #{}", number));
+        Ok(self.comments(repo, number)?.pop().unwrap())
+    }
+    fn events(&self, _repo: &str, number: u64) -> Answer<Vec<IssueEvent>> {
+        self.check("listEvents")?;
+        Ok(self.kept.lock().events.iter().filter(|(own, _)| *own == number).map(|(_, event)| event.clone()).collect())
+    }
+    fn latest_closings(&self, _repo: &str, numbers: &[u64]) -> Answer<Vec<(u64, Closing)>> {
+        self.check("latestClosings")?;
+        let mut kept = self.kept.lock();
+        kept.asked_closings.extend(numbers.iter().copied());
+        let there = numbers.iter().filter(|number| !kept.gone.contains(number) && !kept.discussions.contains(number));
+        Ok(there.map(|number| (*number, Closing { id: "closing".to_string(), is_by_person: !kept.closed_by_nobody.contains(number) })).collect())
+    }
+    fn remove_label(&self, _repo: &str, number: u64, label: &str) -> Answer<()> {
+        self.check("removeLabel")?;
+        self.unlabel(number, label);
+        self.kept.lock().done.push(format!("unlabel #{}", number));
+        Ok(())
+    }
+    fn permission(&self, _repo: &str, login: &str) -> Answer<Permission> {
+        Ok(self.kept.lock().permissions.iter().rfind(|(own, _)| own == login).map(|(_, permission)| *permission).unwrap_or(Permission::None))
+    }
+    fn login(&self) -> Answer<String> {
+        Ok("bot".to_string())
+    }
+}
+
+impl GitHubClient for Hub {
+    fn pull_requests_from(&self, _repo: &str, branch: &str) -> Answer<Vec<PullRequest>> {
+        Ok(self.kept.lock().pull_requests.iter().filter(|own| own.head_ref == branch).cloned().collect())
+    }
+    fn open_pull_requests(&self, _repo: &str) -> Answer<Vec<PullRequest>> {
+        Ok(self.kept.lock().pull_requests.iter().filter(|own| own.is_open).cloned().collect())
+    }
+    fn pull_request(&self, _repo: &str, number: u64) -> Answer<PullRequest> {
+        Ok(self.pull_request_at(number))
+    }
+    fn head_checks(&self, _repo: &str, _sha: &str) -> Answer<HeadChecks> {
+        panic!()
+    }
+    fn required_checks(&self, _repo: &str, _branch: &str) -> Answer<RequiredChecks> {
+        panic!()
+    }
+    fn set_draft(&self, _node_id: &str, _is_draft: bool) -> Answer<()> {
+        Ok(())
+    }
+    fn create_pull_request(&self, _repo: &str, _new: &NewPullRequest) -> Answer<PullRequest> {
+        panic!()
+    }
+    fn update_pull_request(&self, _repo: &str, number: u64, _title: &str, body: &str) -> Answer<PullRequest> {
+        self.change_pull_request(number, |own| own.body = body.to_string());
+        Ok(self.pull_request_at(number))
+    }
+    fn close_pull_request(&self, _repo: &str, number: u64) -> Answer<PullRequest> {
+        self.change_pull_request(number, |own| own.is_open = false);
+        self.kept.lock().done.push(format!("close PR {}", number));
+        Ok(self.pull_request_at(number))
+    }
+    fn add_labels(&self, _repo: &str, _number: u64, _labels: &[&str]) -> Answer<()> {
+        Ok(())
+    }
+    fn comment(&self, _repo: &str, _number: u64, _body: &str) -> Answer<()> {
+        Ok(())
+    }
+    fn delete_branch(&self, _repo: &str, _branch: &str) -> Answer<()> {
+        Ok(())
+    }
+}
+
+impl Workspace for Hub {
+    fn sync(&self, _repo: &str, _url: &str, _branch: &str) -> Outcome<WorkingCopy> {
+        panic!()
+    }
+    fn prepare(&self, _copy: &WorkingCopy, _branch: &str, _start: Start) -> Outcome<Prepared> {
+        panic!()
+    }
+    fn revert_to_base(&self, _copy: &WorkingCopy, _base: &str) -> Outcome<Vec<String>> {
+        panic!()
+    }
+    fn snapshot(&self, _copy: &WorkingCopy) -> Outcome<String> {
+        panic!()
+    }
+    fn verified(&self, _copy: &WorkingCopy, _prepared: &Prepared) -> Outcome<Option<Verified>> {
+        panic!()
+    }
+    fn commit(&self, _copy: &WorkingCopy, _verified: &Verified, _message: &str) -> Outcome<Option<String>> {
+        panic!()
+    }
+    fn push(&self, _copy: &WorkingCopy, _branch: &str, _head: &str) -> Outcome<()> {
+        panic!()
+    }
+    fn delete_branch(&self, _copy: &WorkingCopy, _branch: &str, _head: &str) -> Outcome<Deletion> {
+        Ok(Deletion::Deleted)
+    }
+}
+
+impl Log for Hub {
+    fn write(&self, _level: Level, _message: &str, _fields: Vec<(&str, Json)>) {}
+}
