@@ -1,0 +1,19 @@
+name: dependencies
+
+# This repository's own actions, checked by the gate of the same commit.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  supply-chain:
+    uses: ./.github/workflows/supply-chain.yml
