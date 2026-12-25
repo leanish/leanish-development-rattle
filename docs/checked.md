@@ -17,7 +17,7 @@ On 2026-12-25, against `eb8dd9d` (v0.12.2). These are runs of both programs over
 | A review with green checks | The PRs become ready |
 | Reviews with red checks | Two attempts to adapt, then the PR is closed and its branch deleted |
 
-The commits' contents, the plans and the tables of the PRs were the same. What the agent writes differs from run to run, and so do the signatures and the plans' digests. The port took between 1.2 and 3 times as long.
+The commits' contents, the plans and the tables of the PRs were the same. What the agent writes differs from run to run, and so do the signatures and the plans' digests. The port took between 1.2 and 3 times as long. With nothing to do, its published programs take 7 seconds and the original 4.
 
 **[The reusable workflow](../.github/workflows/supply-chain.yml)**, in this repository: a scan of `main`, and four PRs against a small npm and Gradle project. [One passes](https://github.com/leanish/leanish-development-rattle/pull/3), [one adds vulnerabilities and fails](https://github.com/leanish/leanish-development-rattle/pull/4), [one has an unreadable lockfile and doesn't complete](https://github.com/leanish/leanish-development-rattle/pull/5), and [one is right but has to wait for the cooldown](https://github.com/leanish/leanish-development-rattle/pull/6).
 
