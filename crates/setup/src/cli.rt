@@ -1,0 +1,351 @@
+//! The commands and their arguments.
+
+use agent::agent::CodingAgent;
+use agent::isolation::home_of;
+use data::failure::{fail, Outcome};
+use data::ordered::Ordered;
+use gate::cli::Console;
+use gate::scanner_install::PINNED;
+use pattern::pattern;
+use platform::files;
+use platform::machine::Machine;
+use platform::paths;
+
+use crate::batch::Batch;
+use crate::commands::Commands;
+use crate::contracts::{Row, Rows, Status, USAGE_ERROR};
+use crate::doctor::Doctor;
+use crate::gate::{Adoption, GateOptions};
+use crate::github_release::is_release_tag;
+use crate::installation::Choices;
+use crate::schedule::ScheduleOptions;
+use crate::tools::{agent_named, check_repository, owner_name, tool_named, Installation};
+
+pub const USAGE: &str = "usage: local/setup.sh
+  doctor [--agent codex|claude-code] [--java <major>]
+  release
+  configure <tool> --owner <owner> --repo <owner/repo> [--repo ...] [--agent ... --name ... --email ... --model ... --effort ...]
+  enroll <tool> --owner <owner> --login <github-login>
+  verify-tokens <tool> --owner <owner>
+  gate --repo <owner/repo> --release <tag> [--java <major>] [--confirm-settings]
+  batch <tool> --owner <owner> --release <tag> [--repo <owner/repo>]
+  schedule <tool> --owner <owner> --release <tag> --agent codex|claude-code [--time HH:MM] [--day mon|...|sun]
+  schedule-check <tool> --owner <owner> --release <tag> --agent codex|claude-code [--time HH:MM] [--day mon|...|sun] --task-file <json>
+  test-run <tool> --owner <owner> --release <tag> --repo <owner/repo>";
+
+const WEEKDAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+const LOWEST_JAVA: u64 = 8;
+const CONFIRMS: &str = "confirm-settings";
+
+pattern!(TIME, r"^(\d{2}):(\d{2})$", "");
+pattern!(DIGITS, r"^\d{1,9}$", "");
+
+/// A command's name, whether it takes a tool, and its options.
+const COMMANDS: [(&str, bool, &[&str]); 10] = [
+    ("doctor", false, &["agent", "java"]),
+    ("release", false, &[]),
+    ("configure", true, &["owner", "repo", "agent", "name", "email", "model", "effort"]),
+    ("enroll", true, &["owner", "login"]),
+    ("verify-tokens", true, &["owner"]),
+    ("gate", false, &["repo", "release", "java", CONFIRMS]),
+    ("batch", true, &["owner", "release", "repo"]),
+    ("schedule", true, &["owner", "release", "agent", "time", "day"]),
+    ("schedule-check", true, &["owner", "release", "agent", "time", "day", "task-file"]),
+    ("test-run", true, &["owner", "release", "repo"]),
+];
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+enum Request {
+    Doctor { agent: Option<CodingAgent>, java: Option<u64> },
+    Release,
+    Configure(Installation, Vec<String>),
+    Enroll(Installation, String),
+    VerifyTokens(Installation),
+    Gate(GateOptions, String),
+    Batch { installation: Installation, release: String, repo: Option<String> },
+    Schedule(Installation, ScheduleOptions),
+    ScheduleCheck(Installation, ScheduleOptions, String),
+}
+
+/// The options that were given, all of them the command's.
+#[derive(Drop)]
+struct Given {
+    tool: Option<String>,
+    values: Ordered<Vec<String>>,
+}
+
+fn wrong<T>() -> Outcome<T> {
+    fail(String::new())
+}
+
+impl Given {
+    fn read(name: &str, arguments: &[String]) -> Outcome<Given> {
+        let Some((_, takes_tool, options)) = COMMANDS.iter().find(|(own, _, _)| *own == name) else {
+            return wrong();
+        };
+        let mut given = Given { tool: None, values: Ordered::new() };
+        let mut rest = arguments.iter();
+        while let Some(argument) = rest.next() {
+            let Some(option) = argument.strip_prefix("--") else {
+                if !*takes_tool || given.tool.is_some() {
+                    return wrong();
+                }
+                given.tool = Some(argument.clone());
+                continue;
+            };
+            let (option, inline) = match option.split_once('=') {
+                Some((option, value)) => (option, Some(value.to_string())),
+                None => (option, None),
+            };
+            let is_repeatable = name == "configure" && option == "repo";
+            if !options.contains(&option) || given.values.has(option) && !is_repeatable {
+                return wrong();
+            }
+            let value = match (option == CONFIRMS, inline) {
+                (true, None) => String::new(),
+                (true, Some(_)) => return wrong(),
+                (false, Some(value)) => value,
+                // Another option can't be this one's value.
+                (false, None) => match rest.next().filter(|value| !value.starts_with('-')) {
+                    Some(value) => value.clone(),
+                    None => return wrong(),
+                },
+            };
+            given.values.get_or_add(option, || Vec::new()).push(value);
+        }
+        if *takes_tool && given.tool.is_none() { wrong() } else { Ok(given) }
+    }
+
+    fn text(&self, name: &str) -> Option<String> {
+        self.values.get(name).and_then(|values| values.first()).cloned()
+    }
+
+    fn needed(&self, name: &str) -> Outcome<String> {
+        match self.text(name).filter(|value| !value.is_empty()) {
+            Some(value) => Ok(value),
+            None => wrong(),
+        }
+    }
+
+    fn agent(&self) -> Outcome<Option<CodingAgent>> {
+        self.text("agent").map(|agent| agent_named(&agent)).transpose()
+    }
+
+    fn java(&self) -> Outcome<Option<u64>> {
+        let Some(java) = self.text("java") else {
+            return Ok(None);
+        };
+        match java.parse::<u64>() {
+            Ok(major) if DIGITS.test(&java) && major >= LOWEST_JAVA => Ok(Some(major)),
+            _ => wrong(),
+        }
+    }
+
+    fn release(&self) -> Outcome<String> {
+        let tag = self.needed("release")?;
+        if is_release_tag(&tag) { Ok(tag) } else { fail("--release must be a stable vX.Y.Z tag; prerelease/rc tags and build metadata are not accepted".to_string()) }
+    }
+
+    fn installation(&self) -> Outcome<Installation> {
+        Installation::new(tool_named(self.tool.as_deref().unwrap_or(""))?, &self.needed("owner")?)
+    }
+
+    fn schedule(&self) -> Outcome<ScheduleOptions> {
+        let Some(agent) = self.agent()? else {
+            return wrong();
+        };
+        Ok(ScheduleOptions {
+            release: self.release()?,
+            agent,
+            time: self.text("time").map(|time| time_of(&time)).transpose()?,
+            weekday: self.text("day").map(|day| weekday_of(&day)).transpose()?,
+        })
+    }
+}
+
+fn time_of(value: &str) -> Outcome<(u32, u32)> {
+    let part = |number: usize| TIME.exec(value).and_then(|found| found.group_or_empty(number).parse::<u32>().ok());
+    match (part(1), part(2)) {
+        (Some(hour), Some(minute)) if hour < 24 && minute < 60 => Ok((hour, minute)),
+        _ => fail("--time must be HH:MM in 24-hour local time, from 00:00 to 23:59".to_string()),
+    }
+}
+
+fn weekday_of(value: &str) -> Outcome<u32> {
+    match WEEKDAYS.iter().position(|day| *day == value.to_lowercase()).and_then(|day| u32::try_from(day).ok()) {
+        Some(day) => Ok(day),
+        None => fail(format!("--day must be one of {}", WEEKDAYS.join(", "))),
+    }
+}
+
+/// A failure without a message is only answered with the usage.
+fn read_request(arguments: &[String]) -> Outcome<(Request, Given)> {
+    let Some((name, rest)) = arguments.split_first() else {
+        return wrong();
+    };
+    let given = Given::read(name, rest)?;
+    let repository = |owner: Option<&str>| -> Outcome<String> {
+        let repo = given.needed("repo")?;
+        check_repository(&repo, owner)?;
+        Ok(repo)
+    };
+    let request = match name.as_str() {
+        "doctor" => Request::Doctor { agent: given.agent()?, java: given.java()? },
+        "release" => Request::Release,
+        "gate" => {
+            let java = given.java()?.map(|java| java.to_string());
+            Request::Gate(GateOptions { repo: repository(None)?, java, confirms_settings: given.values.has(CONFIRMS) }, given.release()?)
+        }
+        "configure" => {
+            let installation = given.installation()?;
+            let repos = given.values.get("repo").cloned().unwrap_or(Vec::new());
+            for repo in &repos {
+                check_repository(repo, Some(&installation.owner))?;
+            }
+            if repos.is_empty() {
+                return wrong();
+            }
+            Request::Configure(installation, repos)
+        }
+        "enroll" => Request::Enroll(given.installation()?, owner_name(&given.needed("login")?)?),
+        "verify-tokens" => Request::VerifyTokens(given.installation()?),
+        "schedule" => Request::Schedule(given.installation()?, given.schedule()?),
+        "schedule-check" => Request::ScheduleCheck(given.installation()?, given.schedule()?, given.needed("task-file")?),
+        _ => {
+            let installation = given.installation()?;
+            // Of a test, the person has to say on which one.
+            let repo = if name == "test-run" || given.values.has("repo") { Some(repository(Some(&installation.owner))?) } else { None };
+            Request::Batch { installation, release: given.release()?, repo }
+        }
+    };
+    Ok((request, given))
+}
+
+/// Runs the command that `arguments` give, from the folder `current`, and returns the exit code.
+#[unconfined]
+pub fn run(arguments: &[String], current: &str, machine: &dyn Machine, console: &dyn Console) -> i32 {
+    let rows = Rows::new(console);
+    let named = arguments.first().and_then(|name| COMMANDS.iter().find(|(own, _, _)| own == name)).map_or("setup", |(name, _, _)| *name);
+    let (request, given) = match read_request(arguments) {
+        Ok(read) => read,
+        Err(failure) => {
+            let message = if failure.message().is_empty() { USAGE.to_string() } else { format!("{}\n{}", failure.message(), USAGE) };
+            rows.add(Row::new(named, "arguments", Status::Blocked, &message));
+            return USAGE_ERROR;
+        }
+    };
+    let home = match home_of(machine.environment()) {
+        Ok(home) => home,
+        Err(failure) => {
+            rows.add(Row::new(named, named, Status::Blocked, failure.message()));
+            return 1;
+        }
+    };
+    let setup = Setup { commands: Commands { machine }, home, current, rows: &rows };
+    if let Request::Batch { installation, release, repo } = &request {
+        let mut temporary = vec!["/tmp".to_string()];
+        temporary.extend(files::temporary_root());
+        return Batch { commands: setup.commands, home, console, scanner: PINNED, temporary: &temporary }.run(installation, release, repo.as_deref());
+    }
+    match setup.perform(&request, &given) {
+        Ok(Some(row)) => rows.add(row),
+        Ok(None) => {}
+        Err(failure) => rows.add(Row::new(named, named, Status::Blocked, failure.message())),
+    }
+    rows.exit_code()
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Setup<'a> {
+    commands: Commands<'a>,
+    home: &'a str,
+    current: &'a str,
+    rows: &'a Rows<'a>,
+}
+
+impl Setup<'_> {
+    /// The row to write, unless the command writes its own.
+    #[unconfined]
+    fn perform(&self, request: &Request, given: &Given) -> Outcome<Option<Row>> {
+        let (commands, home) = (&self.commands, self.home);
+        let row = match request {
+            Request::Doctor { agent, java } => {
+                Doctor { commands: self.commands, home }.run(*agent, *java, self.rows);
+                return Ok(None);
+            }
+            Request::Gate(options, tag) => {
+                let release = commands.installed_release(tag, home)?;
+                Adoption { api: commands, options, release: &release, rows: self.rows }.run()?;
+                return Ok(None);
+            }
+            Request::Batch { .. } => return Ok(None),
+            Request::Release => commands.install_release(home)?,
+            Request::Configure(installation, repos) => {
+                let choices = Choices { repos: repos.clone(), agent: given.agent()?, model: given.text("model"), effort: given.text("effort"), name: given.text("name"), email: given.text("email") };
+                installation.configure(&choices, home)?
+            }
+            Request::Enroll(installation, login) => installation.enrollment(login, home)?,
+            Request::VerifyTokens(installation) => installation.verify_tokens(commands.machine, home)?,
+            Request::Schedule(installation, options) => installation.schedule(commands, options, &commands.installed_release(&options.release, home)?, home)?,
+            Request::ScheduleCheck(installation, options, file) => {
+                installation.check_schedule(commands, options, &commands.installed_release(&options.release, home)?, home, &paths::resolve(self.current, file))?
+            }
+        };
+        Ok(Some(row))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, same, texts, Lines, Mac};
+
+    fn read(line: &str) -> Outcome<Request> {
+        read_request(&line.split(' ').map(|word| word.to_string()).collect::<Vec<String>>()).map(|(request, _)| request.clone())
+    }
+
+    #[test]
+    fn reads_the_arguments() {
+        assert_eq!(done(read("doctor --java 25 --agent codex")), Request::Doctor { agent: Some(CodingAgent::Codex), java: Some(25) });
+        let Request::Configure(installation, repos) = done(read("configure bump-it --owner Acme --repo acme/one --repo=acme/two")) else { panic!("it's another") };
+        assert_eq!((installation.owner.as_str(), repos), ("acme", texts(&["acme/one", "acme/two"])));
+        let Request::Schedule(_, options) = done(read("schedule secure-it --owner acme --release v1.2.0 --agent claude-code --time 06:05 --day Mon")) else { panic!("it's another") };
+        assert_eq!((options.time, options.weekday), (Some((6, 5)), Some(1)));
+        assert!(matches!(done(read("gate --repo acme/one --release v1.2.0 --confirm-settings")), Request::Gate(GateOptions { confirms_settings: true, .. }, _)));
+        assert!(matches!(done(read("test-run bump-it --owner acme --release v1.2.0 --repo acme/one")), Request::Batch { repo: Some(_), .. }));
+    }
+
+    #[test]
+    fn refuses_wrong_arguments() {
+        for line in [
+            "", "other", "doctor --java 7", "doctor --java x", "doctor --agent other", "doctor extra", "doctor --agent", "doctor --agent --java", "release --candidate v1.0.0-rc.1", "configure bump-it --owner acme",
+            "configure other --owner acme --repo acme/one", "configure bump-it --owner acme --repo other/one", "enroll bump-it --owner acme", "batch bump-it --owner acme", "batch bump-it --owner acme --release v1.0.0-rc.1",
+            "batch bump-it --owner acme --release v1.0.0 --release v1.0.1", "test-run bump-it --owner acme --release v1.0.0", "gate --repo acme/one --release v1.0.0 --confirm-settings=x",
+            "schedule bump-it --owner acme --release v1.0.0", "schedule bump-it --owner acme --release v1.0.0 --agent codex --time 24:00", "schedule bump-it --owner acme --release v1.0.0 --agent codex --day someday",
+        ] {
+            if read(line).is_ok() {
+                eprintln!("{} was read", line);
+                panic!("it isn't refused");
+            }
+        }
+    }
+
+    #[test]
+    fn answers_with_rows_and_a_code() {
+        let mac = Mac::new();
+        let run = |line: &str| {
+            let lines = Lines::new();
+            let code = super::run(&line.split(' ').map(|word| word.to_string()).collect::<Vec<String>>(), "/", &mac, &lines);
+            (code, lines.rows().join(", "), lines.all())
+        };
+        let (code, rows, all) = run("doctor --java x");
+        assert_eq!((code, rows.as_str(), all.contains("usage: ")), (64, "blocked arguments", true));
+        let new = "configure bump-it --owner acme --repo acme/one";
+        assert_eq!(run(new).0, 2);
+        assert_eq!(run(&format!("{} --agent codex --name Dev --email dev@example.com", new)).1, "changed config");
+        assert_eq!(run(new).0, 0);
+        assert_eq!(run("enroll bump-it --owner acme --login dev").0, 2);
+        assert_eq!(run("schedule bump-it --owner acme --release v1.0.0 --agent codex").1, "blocked schedule");
+        same(&run("batch bump-it --owner acme --release v1.0.0").2, r#"{"schemaVersion":1,"tool":"bump-it","owner":"acme","action":"summary","outcome":"error","commands":0,"failed":1,"phase":"release","reason":"release: could not verify the installed release","logFailed":true}"#);
+    }
+}

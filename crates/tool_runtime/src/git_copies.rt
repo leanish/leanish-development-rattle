@@ -376,6 +376,12 @@ impl Folds {
     }
 }
 
+/// The paths, folded so that two that may be the same one on some file system are equal.
+pub fn loosely(machine: &dyn Machine, paths: &[String]) -> Outcome<Vec<String>> {
+    let folds = Folds::of(machine, paths.iter().collect())?;
+    Ok(paths.iter().map(|path| folds.folded(path)).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

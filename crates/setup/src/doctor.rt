@@ -1,0 +1,300 @@
+//! Checks what a Mac needs, and changes nothing: no login, no installation, no Keychain item read, no model asked.
+
+use agent::agent::CodingAgent;
+use agent::isolation::given_value;
+use data::json::Json;
+use pattern::{pattern, trim};
+use platform::files;
+use platform::paths;
+use platform::process::Finished;
+use versions::npm;
+
+use crate::commands::Commands;
+use crate::contracts::{optional, texts, Row, Rows, Status};
+use crate::github::fields;
+use crate::tools::CODING_AGENTS;
+
+pattern!(VERSION, r"(?:^|\s)v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b", "");
+pattern!(JAVA, r#"version "([0-9][0-9A-Za-z._+-]*)""#, "");
+pattern!(JAVAC, r"javac ([0-9][0-9A-Za-z._+-]*)", "");
+
+/// Its settings for a model's context window came with some version before this one, the lowest that was tried. An older one
+/// could ignore them silently.
+const LOWEST_CLAUDE: &str = "2.1.312";
+const LOWEST_CODEX: &str = "0.159.0";
+
+#[derive(Clone, Copy, Drop)]
+pub struct Doctor<'a> {
+    pub commands: Commands<'a>,
+    pub home: &'a str,
+}
+
+/// A program's version, and whether it's recent enough.
+#[derive(Clone, Drop)]
+struct Found {
+    version: Option<String>,
+    is_usable: bool,
+}
+
+#[derive(Drop)]
+struct Availability {
+    agent: CodingAgent,
+    app: Option<String>,
+    program: Found,
+    has_login: bool,
+}
+
+impl Availability {
+    fn is_usable(&self) -> bool {
+        self.app.is_some() && self.program.is_usable && self.has_login
+    }
+
+    fn json(&self) -> Json {
+        fields(vec![
+            ("agent", Json::text(self.agent.name())),
+            ("desktop", Json::Bool(self.app.is_some())),
+            ("appPath", optional(self.app.as_deref())),
+            ("cli", Json::Bool(self.program.is_usable)),
+            ("version", optional(self.program.version.as_deref())),
+            ("login", Json::Bool(self.has_login)),
+        ])
+    }
+}
+
+fn check(step: &str, is_good: bool, message: &str, data: Vec<(&str, Json)>) -> Row {
+    Row::new("doctor", step, if is_good { Status::AlreadyDone } else { Status::Blocked }, message).with(data)
+}
+
+impl Doctor<'_> {
+    /// `java` is the major version of the JDK that the repositories need, if they need one.
+    #[unconfined]
+    pub fn run(&self, requested: Option<CodingAgent>, java: Option<u64>, rows: &Rows) {
+        let system = self.commands.probe("uname", &["-sm"]).output_text();
+        let is_supported = trim(&system) == "Darwin arm64";
+        rows.add(check("platform", is_supported, if is_supported { "Apple Silicon macOS" } else { "Local tools require Apple Silicon macOS" }, vec![("platform", Json::text(trim(&system)))]));
+        if !is_supported {
+            return;
+        }
+        for (program, lowest, message) in [
+            ("node", "24.0.0", "Node >=24 required; install or upgrade Node if blocked"),
+            ("npm", "11.17.0", "npm >=11.17 required for release-age exclusions"),
+            ("git", "2.42.0", "git >=2.42 required for conflict review"),
+        ] {
+            let found = self.version_of(program, lowest);
+            rows.add(check(program, found.is_usable, message, vec![("version", optional(found.version.as_deref()))]));
+        }
+        for (step, path, message) in [
+            ("lockf", "/usr/bin/lockf", "macOS lockf required for repository locks"),
+            ("keychain", "/usr/bin/security", "macOS security command required; no Keychain items read"),
+        ] {
+            rows.add(check(step, self.commands.is_file(path), message, vec![("path", Json::text(path))]));
+        }
+        let has_github = self.commands.probe("gh", &["auth", "status", "--active", "--hostname", "github.com"]).code == 0;
+        rows.add(check("github", has_github, "gh must be installed and authenticated to github.com; run gh auth login if blocked", vec![("authenticated", Json::Bool(has_github))]));
+
+        let codex = self.version_of("codex", LOWEST_CODEX);
+        let version = || vec![("version", optional(codex.version.as_deref()))];
+        rows.add(check("codex-cli", codex.is_usable, "Codex CLI >=0.159 required even with Claude Code; install or upgrade it if blocked", version()));
+        rows.add(check("sandbox", codex.is_usable && self.has_sandbox(), "Codex permission-profile sandbox must run; no login needed, no unsandboxed fallback", version()));
+        if let Some(java) = java {
+            rows.add(self.java(java));
+        }
+        rows.add(choice(&self.agents(&codex), requested));
+    }
+
+    fn version_of(&self, program: &str, lowest: &str) -> Found {
+        let finished = self.commands.probe(program, &["--version"]);
+        let output = finished.output_text();
+        let version = VERSION.exec(&output).map(|found| found.group_or_empty(1).to_string()).filter(|version| finished.code == 0 && npm::valid(version).is_some());
+        let is_usable = version.as_ref().is_some_and(|version| npm::is_at_least(version, lowest));
+        Found { version, is_usable }
+    }
+
+    fn has_sandbox(&self) -> bool {
+        let profile = [
+            "sandbox", "-c", r#"default_permissions="setup-check""#, "-c", r#"permissions.setup-check.filesystem={":root"="read"}"#,
+            "-c", "permissions.setup-check.network.enabled=false", "--", "/usr/bin/true",
+        ];
+        self.commands.probe("codex", &profile).code == 0
+    }
+
+    fn agents(&self, codex: &Found) -> Vec<Availability> {
+        let apps = self.apps();
+        let mut agents = Vec::new();
+        for agent in CODING_AGENTS {
+            let app = apps.iter().find(|(own, _)| *own == agent).map(|(_, path)| path.clone());
+            let program = match agent {
+                CodingAgent::Codex => codex.clone(),
+                CodingAgent::ClaudeCode => self.version_of("claude", LOWEST_CLAUDE),
+            };
+            let has_login = program.is_usable && self.has_login(agent);
+            agents.push(Availability { agent, app, program, has_login });
+        }
+        agents
+    }
+
+    /// Each agent's desktop application, known by its identifier and not by its name.
+    fn apps(&self) -> Vec<(CodingAgent, String)> {
+        let mut apps: Vec<(CodingAgent, String)> = Vec::new();
+        for folder in ["/Applications".to_string(), paths::join(&[self.home, "Applications"])] {
+            let listed = self.commands.probe("/bin/ls", &["-1", &folder]).output_text();
+            let mut names: Vec<&str> = listed.lines().filter(|name| name.ends_with(".app")).collect();
+            names.sort();
+            for name in names {
+                let path = paths::join(&[&folder, name]);
+                let identifier = self.commands.probe("/usr/bin/plutil", &["-extract", "CFBundleIdentifier", "raw", &paths::join(&[&path, "Contents", "Info.plist"])]);
+                let agent = match trim(&identifier.output_text()) {
+                    "com.openai.codex" => CodingAgent::Codex,
+                    "com.anthropic.claudefordesktop" => CodingAgent::ClaudeCode,
+                    _ => continue,
+                };
+                if identifier.code == 0 && !apps.iter().any(|(own, _)| *own == agent) {
+                    apps.push((agent, path));
+                }
+            }
+        }
+        apps
+    }
+
+    fn has_login(&self, agent: CodingAgent) -> bool {
+        let environment = self.commands.machine.environment();
+        match agent {
+            CodingAgent::Codex => {
+                let folder = given_value(environment, "CODEX_HOME").map_or(paths::join(&[self.home, ".codex"]), |folder| folder.to_string());
+                self.commands.is_file(&paths::join(&[&folder, "auth.json"])) && self.commands.probe("codex", &["login", "status"]).code == 0
+            }
+            CodingAgent::ClaudeCode => {
+                let status = self.commands.probe("claude", &["auth", "status", "--json"]);
+                let is_in = Json::parse(&status.output_text()).ok().and_then(|status| status.get("loggedIn").and_then(|is_in| is_in.as_bool()));
+                !environment.contains_key("CLAUDE_CONFIG_DIR") && status.code == 0 && is_in == Some(true)
+            }
+        }
+    }
+
+    fn java(&self, major: u64) -> Row {
+        let own = given_value(self.commands.machine.environment(), "JAVA_HOME").map(|home| (paths::join(&[home, "bin", "java"]), paths::join(&[home, "bin", "javac"])));
+        let own = own.filter(|(java, javac)| self.commands.is_file(java) && self.commands.is_file(javac));
+        let source = if own.is_some() { "JAVA_HOME" } else { "PATH" };
+        let (java, javac) = own.unwrap_or(("java".to_string(), "javac".to_string()));
+        let runtime = java_version(&self.commands.probe(&java, &["-version"]), &JAVA);
+        let compiler = java_version(&self.commands.probe(&javac, &["-version"]), &JAVAC);
+        let is_right = |version: &Option<String>| version.as_deref().and_then(java_major) == Some(major);
+        check("java", is_right(&runtime) && is_right(&compiler), &format!("JDK {} (java and javac) required; JAVA_HOME takes precedence over PATH", major), vec![
+            ("version", optional(runtime.as_deref())),
+            ("compilerVersion", optional(compiler.as_deref())),
+            ("java", Json::text(&java)),
+            ("javac", Json::text(&javac)),
+            ("source", Json::text(source)),
+        ])
+    }
+}
+
+/// Java writes its version to one output or the other, depending on which version it is.
+fn java_version(finished: &Finished, pattern: &pattern::Regex) -> Option<String> {
+    let written = format!("{}\n{}", files::text_of(&finished.errors), files::text_of(&finished.output));
+    let version = pattern.exec(&written)?.group_or_empty(1).to_string();
+    if finished.code == 0 { Some(version) } else { None }
+}
+
+/// `8` for `1.8.0_402`.
+fn java_major(version: &str) -> Option<u64> {
+    let mut parts = version.split(|c: char| !c.is_ascii_digit());
+    let first = parts.next()?;
+    if first == "1" { parts.next()?.parse().ok() } else { first.parse().ok() }
+}
+
+fn choice(agents: &[Availability], requested: Option<CodingAgent>) -> Row {
+    let usable: Vec<&Availability> = agents.iter().filter(|found| found.is_usable()).collect();
+    let chosen = match requested {
+        Some(requested) => usable.iter().find(|found| found.agent == requested),
+        None if usable.len() == 1 => usable.first(),
+        None => None,
+    };
+    let all = Json::List(agents.iter().map(|found| found.json()).collect());
+    if let Some(chosen) = chosen {
+        let name = chosen.agent.name();
+        return check("agent", true, &format!("Use {}", name), vec![("agent", Json::text(name)), ("version", optional(chosen.program.version.as_deref())), ("appPath", optional(chosen.app.as_deref())), ("agents", all)]);
+    }
+    let names: Vec<String> = usable.iter().map(|found| found.agent.name().to_string()).collect();
+    let data = vec![("usable", texts(&names)), ("agents", all)];
+    if usable.len() > 1 && requested.is_none() {
+        return Row::new("doctor", "agent", Status::NeedsConfirmation, "Choose codex or claude-code, then rerun with --agent").with(data);
+    }
+    check("agent", false, "An agent needs its desktop app and CLI login: Codex requires file-backed auth; Claude requires CLI >=2.1.312 and unset CLAUDE_CONFIG_DIR", data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{same, Lines, Mac};
+
+    /// A Mac with all that's needed.
+    fn ready() -> Mac {
+        let mut mac = Mac::new();
+        mac.on("uname", 0, "Darwin arm64\n").on("node", 0, "v24.1.0\n").on("npm", 0, "11.17.0\n").on("git", 0, "git version 2.50.1 (Apple Git-155)\n").on("/bin/test", 0, "").on("gh", 0, "");
+        mac.on("codex", 0, "codex-cli 0.160.0\n").on("claude --version", 0, "2.1.400 (Claude Code)\n").on("claude auth", 0, r#"{"loggedIn":true}"#);
+        mac.on("/bin/ls -1 /Applications", 0, "B.app\nA.app\nnotes.txt\n").on("/bin/ls", 1, "");
+        mac.on("/usr/bin/plutil -extract CFBundleIdentifier raw /Applications/A.app/Contents/Info.plist", 0, "com.openai.codex\n");
+        mac.on("/usr/bin/plutil -extract CFBundleIdentifier raw /Applications/B.app/Contents/Info.plist", 0, "com.anthropic.claudefordesktop\n");
+        mac
+    }
+
+    /// Each step's status, and all that was written.
+    fn doctor(mac: &Mac, agent: Option<CodingAgent>, java: Option<u64>) -> (String, String) {
+        let lines = Lines::new();
+        let rows = Rows::new(&lines);
+        Doctor { commands: Commands { machine: mac }, home: &mac.home() }.run(agent, java, &rows);
+        let steps: Vec<String> = lines.rows().iter().filter(|row| !row.starts_with("already-done")).cloned().collect();
+        (steps.join(", "), lines.all())
+    }
+
+    #[test]
+    fn finds_what_is_missing() {
+        let asked = "needs-confirmation agent";
+        same(&doctor(&ready(), None, None).0, asked);
+        for (program, output, blocked) in [("npm", "11.16.9\n", "blocked npm"), ("node", "v24.0.0-rc.1\n", "blocked node"), ("git", "git version 2.41.0\n", "blocked git"), ("uname", "Linux x86_64\n", "")] {
+            let mut mac = ready();
+            mac.on(program, 0, output);
+            let found = doctor(&mac, None, None).0;
+            same(&found, &if blocked.is_empty() { "blocked platform".to_string() } else { format!("{}, {}", blocked, asked) });
+        }
+        let mut mac = ready();
+        mac.on("codex sandbox", 1, "").on("gh", 1, "token").on("npm", 1, "11.17.0");
+        let (steps, all) = doctor(&mac, Some(CodingAgent::ClaudeCode), None);
+        same(&steps, "blocked npm, blocked github, blocked sandbox");
+        assert!(all.contains("Use claude-code") && !all.contains("token"));
+        // Codex runs the repositories' code whoever the agent is.
+        mac.on("codex", 0, "codex-cli 0.158.0");
+        same(&doctor(&mac, Some(CodingAgent::ClaudeCode), None).0, "blocked npm, blocked github, blocked codex-cli, blocked sandbox");
+    }
+
+    #[test]
+    fn picks_the_only_usable_agent() {
+        let mut mac = ready();
+        mac.on("claude auth", 0, r#"{"loggedIn":false}"#);
+        assert!(doctor(&mac, None, None).1.contains("Use codex"));
+        same(&doctor(&mac, Some(CodingAgent::ClaudeCode), None).0, "blocked agent");
+        mac.on("codex login", 1, "");
+        same(&doctor(&mac, None, None).0, "blocked agent");
+        let mut mac = ready();
+        mac.environment.insert("CLAUDE_CONFIG_DIR".to_string(), "/x".to_string());
+        assert!(doctor(&mac, None, None).1.contains("Use codex"));
+        let mut mac = ready();
+        mac.on("/bin/ls -1 /Applications", 0, "C.app\n");
+        same(&doctor(&mac, None, None).0, "blocked agent");
+    }
+
+    #[test]
+    fn checks_the_jdk() {
+        let mut mac = ready();
+        mac.on("java", 0, "openjdk version \"25.0.1\" 2026-01-01\n").on("javac", 0, "javac 25.0.1\n");
+        let status = |mac: &Mac, major: u64| doctor(mac, Some(CodingAgent::Codex), Some(major)).0;
+        same(&status(&mac, 25), "");
+        same(&status(&mac, 21), "blocked java");
+        mac.on("javac", 0, "javac 21\n");
+        same(&status(&mac, 25), "blocked java");
+        mac.environment.insert("JAVA_HOME".to_string(), "/jdk".to_string());
+        mac.on("/jdk/bin/java", 0, "version \"1.8.0_402\"").on("/jdk/bin/javac", 0, "javac 1.8.0_402");
+        same(&status(&mac, 8), "");
+    }
+}

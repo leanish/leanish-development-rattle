@@ -1,0 +1,235 @@
+//! Changes one value of a YAML text and leaves the rest, comments included, as the person wrote it. Each change is read
+//! back, and one that did anything else is a failure.
+
+use data::failure::{fail, Outcome};
+use data::json::{quoted, Json, Object};
+use data::yaml::{Document, Node, Pair};
+use pattern::{pattern, Parts};
+
+/// What needs no quotes, whatever reads it.
+pattern!(PLAIN, r"^[a-z][a-z_-]*$", "");
+/// YAML's own words, for one reader or another.
+const WORDS: [&str; 10] = ["null", "true", "false", "yes", "no", "on", "off", "y", "n", "nan"];
+
+/// One step into a document.
+#[derive(Clone, Copy, Debug)]
+pub enum Step<'a> {
+    Key(&'a str),
+    Item(usize),
+}
+
+/// The text with `value` at `path`, whose last step is a key. Mappings that aren't there are made.
+pub fn set(text: &str, path: &[Step], value: &Json) -> Outcome<String> {
+    let before = Document::read(text)?.value()?;
+    let Some(expected) = with(&before, path, value) else {
+        return refused();
+    };
+    if expected.is_same(&before) {
+        return Ok(text.to_string());
+    }
+    let document = Document::read(text)?;
+    let edited = match &document.contents {
+        Some(contents) => set_in(text, contents, path, value),
+        None => None,
+    };
+    checked(edited, &expected)
+}
+
+/// The text with `value` at the end of the list, which mustn't be empty, that `key` names.
+pub fn append(text: &str, key: &str, value: &Json) -> Outcome<String> {
+    let mut expected = Document::read(text)?.value()?;
+    match &mut expected {
+        Json::Object(fields) => match fields.get_mut(key) {
+            Some(Json::List(items)) => items.push(value.clone()),
+            _ => return refused(),
+        },
+        _ => return refused(),
+    }
+    let document = Document::read(text)?;
+    let list = document.contents.as_ref().and_then(|contents| pair_of(contents, key)).and_then(|pair| pair.value.as_ref());
+    let edited = match list {
+        Some(list) => append_to(text, list, value),
+        None => None,
+    };
+    checked(edited, &expected)
+}
+
+fn refused<T: Drop>() -> Outcome<T> {
+    fail("the file can't be changed without rewriting more of it; edit it by hand".to_string())
+}
+
+fn checked(edited: Option<String>, expected: &Json) -> Outcome<String> {
+    match edited {
+        Some(edited) if Document::read(&edited)?.value().is_ok_and(|value| value.is_same(expected)) => Ok(edited),
+        _ => refused(),
+    }
+}
+
+/// `before` with `value` at `path`; nothing when the path goes through something else than mappings and items.
+fn with(before: &Json, path: &[Step], value: &Json) -> Option<Json> {
+    let Some((first, rest)) = path.split_first() else {
+        return Some(value.clone());
+    };
+    match (first, before) {
+        (Step::Key(key), Json::Object(fields)) => {
+            let empty = Json::Object(Object::new());
+            let changed = with(fields.get(key).unwrap_or(&empty), rest, value)?;
+            let mut fields = fields.clone();
+            fields.set(key, changed);
+            Some(Json::Object(fields))
+        }
+        (Step::Item(index), Json::List(items)) => {
+            let changed = with(items.get(*index)?, rest, value)?;
+            let mut items = items.clone();
+            *items.get_mut(*index)? = changed;
+            Some(Json::List(items))
+        }
+        _ => None,
+    }
+}
+
+fn pair_of<'n>(node: &'n Node, key: &str) -> Option<&'n Pair> {
+    node.pairs()?.iter().find(|pair| pair.key.text() == Some(key))
+}
+
+fn set_in(text: &str, node: &Node, path: &[Step], value: &Json) -> Option<String> {
+    let (first, rest) = path.split_first()?;
+    match first {
+        Step::Item(index) => set_in(text, node.items()?.get(*index)?, rest, value),
+        Step::Key(key) => {
+            let Some(pair) = pair_of(node, key) else {
+                return add_pair(text, node, key, &nested(rest, value)?);
+            };
+            match &pair.value {
+                Some(own) if !rest.is_empty() => set_in(text, own, rest, value),
+                Some(own) if own.end > own.start => Some(replaced(text, own.start, last_end(text, own), &flow(value))),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// `value` inside the mappings that `path` still names.
+fn nested(path: &[Step], value: &Json) -> Option<Json> {
+    let mut nested = value.clone();
+    for step in path.iter().rev() {
+        match step {
+            Step::Key(key) => nested = Json::Object(Object::of(vec![(key, nested)])),
+            Step::Item(_) => return None,
+        }
+    }
+    Some(nested)
+}
+
+fn add_pair(text: &str, node: &Node, key: &str, value: &Json) -> Option<String> {
+    let pairs = node.pairs()?;
+    let added = format!("{}: {}", word(key), flow(value));
+    let (Some(first), Some(last)) = (pairs.first(), pairs.last()) else {
+        return Some(replaced(text, node.start, node.end, &format!("{{{}}}", added)));
+    };
+    Some(added_after(text, node, first.key.start, pair_end(text, last), &added, ""))
+}
+
+fn append_to(text: &str, list: &Node, value: &Json) -> Option<String> {
+    let last = list.items()?.last()?;
+    Some(added_after(text, list, list.start, last_end(text, last), &flow(value), "- "))
+}
+
+/// The text with `added` after a collection's last entry, which ends at `end`. `first` is where its first one starts.
+fn added_after(text: &str, collection: &Node, first: usize, end: usize, added: &str, mark: &str) -> String {
+    if is_flow(text, collection) {
+        return replaced(text, end, end, &format!(", {}", added));
+    }
+    let line_end = text.rest(end).find('\n').map_or(text.len(), |more| end.saturating_add(more));
+    // Before the `\r` of a line that ends with both.
+    let line_end = if text.part(end, line_end).ends_with('\r') { line_end.saturating_sub(1) } else { line_end };
+    let line_start = text.part(0, first).rfind('\n').map_or(0, |at| at.saturating_add(1));
+    let margin = " ".repeat(first.saturating_sub(line_start));
+    let ending = if text.rest(line_end).starts_with('\r') { "\r\n" } else { "\n" };
+    replaced(text, line_end, line_end, &format!("{}{}{}{}", ending, margin, mark, added))
+}
+
+fn is_flow(text: &str, collection: &Node) -> bool {
+    text.rest(collection.start).starts_with(['{', '['])
+}
+
+fn pair_end(text: &str, pair: &Pair) -> usize {
+    pair.value.as_ref().map_or(pair.key.end, |value| last_end(text, value)).max(pair.key.end)
+}
+
+/// Where the last thing written in a node ends: a block collection's own end may come after comments below it.
+fn last_end(text: &str, node: &Node) -> usize {
+    if is_flow(text, node) {
+        return node.end;
+    }
+    if let Some(last) = node.pairs().and_then(|pairs| pairs.last()) {
+        return pair_end(text, last);
+    }
+    match node.items().and_then(|items| items.last()) {
+        Some(last) => last_end(text, last),
+        None => node.end,
+    }
+}
+
+fn replaced(text: &str, start: usize, end: usize, new: &str) -> String {
+    format!("{}{}{}", text.part(0, start), new, text.rest(end))
+}
+
+/// A name or a text, quoted unless there's no doubt.
+fn word(text: &str) -> String {
+    // `on` is a key of every workflow, and only a value for YAML 1.1.
+    if text == "on" || PLAIN.test(text) && !WORDS.contains(&text) { text.to_string() } else { quoted(text) }
+}
+
+/// A value on one line.
+pub fn flow(value: &Json) -> String {
+    match value {
+        Json::Object(fields) => format!("{{{}}}", fields.entries().iter().map(|(key, value)| format!("{}: {}", word(key), flow(value))).collect::<Vec<String>>().join(", ")),
+        Json::List(items) => format!("[{}]", items.iter().map(flow).collect::<Vec<String>>().join(", ")),
+        Json::Text(text) if text != "on" => word(text),
+        other => other.compact(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, same};
+
+    fn json(text: &str) -> Json {
+        Json::parse(text).unwrap()
+    }
+
+    #[test]
+    fn sets_one_value_and_leaves_the_rest() {
+        let set = |text: &str, path: &[Step], value: &str| done(super::set(text, path, &json(value)));
+        let block = "# top\na:\n  b: 1 # one\n  c:\n    - x\n# end\nd: 2\n";
+        same(&set(block, &[Step::Key("a"), Step::Key("b")], "5"), "# top\na:\n  b: 5 # one\n  c:\n    - x\n# end\nd: 2\n");
+        same(&set(block, &[Step::Key("a"), Step::Key("e")], r#"{"f":["g","on"]}"#), "# top\na:\n  b: 1 # one\n  c:\n    - x\n  e: {f: [g, \"on\"]}\n# end\nd: 2\n");
+        same(&set(block, &[Step::Key("h"), Step::Key("i")], "null"), &format!("{}h: {{i: null}}\n", block));
+        same(&set("a: {b: 1}", &[Step::Key("a"), Step::Key("c")], "true"), "a: {b: 1, c: true}");
+        same(&set("a: {}\r\nb: 1\r\n", &[Step::Key("a"), Step::Key("c")], "\"25\""), "a: {c: \"25\"}\r\nb: 1\r\n");
+        same(&set("b: 1\r\n", &[Step::Key("c")], "2"), "b: 1\r\nc: 2\r\n");
+        same(&set("a:\n  - b: 1\n    c: 2 # two\n  - {b: 1}\n", &[Step::Key("a"), Step::Item(0), Step::Key("d")], "0"), "a:\n  - b: 1\n    c: 2 # two\n    d: 0\n  - {b: 1}\n");
+        same(&set("a:\n  - x\n  - y\nb: 1\n", &[Step::Key("a")], r#"{"x":{}}"#), "a:\n  {x: {}}\nb: 1\n");
+        same(&set("a: 1 # as it was\n", &[Step::Key("a")], "1"), "a: 1 # as it was\n");
+    }
+
+    #[test]
+    fn adds_to_lists() {
+        let add = |text: &str| done(append(text, "repos", &json(r#"{"repo":"acme/two"}"#)));
+        same(&add("repos:\n  - repo: acme/one # it\n    branch: b # its\n\n# more\na: 1\n"), "repos:\n  - repo: acme/one # it\n    branch: b # its\n  - {repo: \"acme/two\"}\n\n# more\na: 1\n");
+        same(&add("repos: [{repo: acme/one}]\n"), "repos: [{repo: acme/one}, {repo: \"acme/two\"}]\n");
+        same(&add("repos:\n- repo: acme/one"), "repos:\n- repo: acme/one\n- {repo: \"acme/two\"}");
+    }
+
+    #[test]
+    fn refuses_what_it_cannot_do_alone() {
+        // The anchor's other use would change too.
+        for (text, key) in [("a: &x {b: 1}\nc: *x\n", "c"), ("a: 1\n", "a"), ("a: &x {b: 1}\nc: *x\n", "a")] {
+            assert!(set(text, &[Step::Key(key), Step::Key("b")], &json("2")).is_err());
+        }
+        assert!(append("repos: 1\n", "repos", &json("2")).is_err());
+        assert!(set("a: [\n", &[Step::Key("a")], &json("2")).is_err());
+    }
+}

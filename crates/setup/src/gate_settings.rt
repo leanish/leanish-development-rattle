@@ -1,0 +1,264 @@
+//! The settings that a repository needs for the gate to hold a pull request. Without the person's confirmation they're only
+//! proposed, and what the repository already protects is never taken away.
+
+use data::failure::{fail, Outcome};
+use data::json::Json;
+
+use crate::contracts::{texts, Row, Rows, Status};
+use crate::github::{fields, http_failure, GitHub};
+
+pub const REQUIRED_CHECKS: [&str; 2] = ["supply-chain / supply-chain", "supply-chain / cooldown"];
+const RULESET: &str = "leanish-gate";
+const NOT_ENFORCED: &str = "gate running, not enforced";
+const PAGE: usize = 100;
+
+#[derive(Clone, Copy, Drop)]
+pub struct GateSettings<'a> {
+    pub api: &'a dyn GitHub,
+    pub repo: &'a str,
+    pub is_admin: bool,
+    pub is_private: bool,
+    /// The actions that the gate runs.
+    pub actions: &'a [String],
+    pub is_confirmed: bool,
+    pub rows: &'a Rows<'a>,
+}
+
+/// One setting to change.
+#[derive(Drop)]
+struct Change {
+    step: &'static str,
+    method: &'static str,
+    path: String,
+    body: Option<Json>,
+    description: &'static str,
+}
+
+fn row(step: &str, status: Status, message: &str) -> Row {
+    Row::new("gate", step, status, message)
+}
+
+impl GateSettings<'_> {
+    /// Each setting has its own row, so that one that fails doesn't hide the others.
+    pub fn run(&self) {
+        if !self.is_admin {
+            let request = format!(
+                "Please enable Actions and allow {}; enable dependency graph and Dependabot alerts; disable Dependabot security and version update PRs; require {} from GitHub Actions on the default branch. Merge the adoption PR only when asked.",
+                self.actions.join(", "),
+                REQUIRED_CHECKS.join(" and ")
+            );
+            self.rows.add(row("admin-request", Status::NeedsConfirmation, "An admin must enable the remaining gate settings").with(vec![("request", Json::text(&request)), ("settingsUrl", Json::text(&format!("https://github.com/{}/settings", self.repo)))]));
+            return;
+        }
+        let before = self.rows.len();
+        let policy = self.actions_policy();
+        self.report("actions", policy.as_ref().map(|_| ()).map_err(|failure| failure.clone()));
+        self.report("actions-allowlist", match &policy {
+            Ok(policy) => self.allowlist(policy),
+            Err(_) => fail("Actions policy unavailable".to_string()),
+        });
+        self.report("dependency-alerts", self.alerts());
+        self.report("dependabot-security-prs", self.security_pull_requests());
+        self.report("required-checks", self.required_checks());
+        if self.rows.len() == before {
+            self.rows.add(row("settings", Status::AlreadyDone, "Gate settings already enabled"));
+        }
+    }
+
+    fn report(&self, step: &str, outcome: Outcome<()>) {
+        if let Err(failure) = outcome {
+            self.rows.add(row(step, Status::Blocked, &format!("Could not inspect or apply {}; retry this setting", step)).with(vec![("reason", Json::text(failure.message()))]));
+        }
+    }
+
+    fn path(&self, rest: &str) -> String {
+        format!("repos/{}/{}", self.repo, rest)
+    }
+
+    fn apply(&self, change: Change) -> Outcome<()> {
+        if !self.is_confirmed {
+            self.rows.add(row(change.step, Status::NeedsConfirmation, change.description).with(vec![("method", Json::text(change.method)), ("endpoint", Json::text(&change.path)), ("proposed", change.body.clone().unwrap_or(Json::Null))]));
+            return Ok(());
+        }
+        let reply = self.api.request(change.method, &change.path, change.body.as_ref())?;
+        if self.is_private && change.step == "required-checks" && [403, 404, 422].contains(&reply.status) {
+            self.not_enforced(reply.status);
+            return Ok(());
+        }
+        if !reply.is_ok() {
+            return http_failure(reply.status);
+        }
+        self.rows.add(row(change.step, Status::Changed, change.description));
+        Ok(())
+    }
+
+    /// Not every plan has rulesets for private repositories.
+    fn not_enforced(&self, status: u16) {
+        let reason = format!("GitHub refused required checks (HTTP {}); ask an admin about plan/policy support", status);
+        self.rows.add(row("required-checks", Status::NeedsConfirmation, NOT_ENFORCED).with(vec![("reason", Json::text(&reason))]));
+    }
+
+    /// Which actions the repository may run.
+    fn actions_policy(&self) -> Outcome<Json> {
+        let path = self.path("actions/permissions");
+        let found = self.api.required("GET", &path, None)?;
+        let allowed = found.get("allowed_actions").and_then(|allowed| allowed.as_text()).unwrap_or("");
+        if found.get("enabled") != Some(&Json::Bool(true)) || allowed == "local_only" {
+            let allowed = if allowed == "all" { "all" } else { "selected" };
+            let body = fields(vec![("enabled", Json::Bool(true)), ("allowed_actions", Json::text(allowed))]);
+            self.apply(Change { step: "actions", method: "PUT", path, body: Some(body), description: "Enable GitHub Actions with an explicit policy that permits the gate" })?;
+        }
+        Ok(found)
+    }
+
+    fn allowlist(&self, policy: &Json) -> Outcome<()> {
+        let path = self.path("actions/permissions/selected-actions");
+        let selected = match policy.get("allowed_actions").and_then(|allowed| allowed.as_text()) {
+            Some("all") => return Ok(()),
+            Some("selected") => self.api.required("GET", &path, None)?,
+            _ => fields(vec![("patterns_allowed", Json::List(Vec::new()))]),
+        };
+        let existing: Option<Vec<String>> = selected.get("patterns_allowed").and_then(|patterns| patterns.as_list()).and_then(|patterns| patterns.iter().map(|pattern| pattern.as_text().map(|pattern| pattern.to_string())).collect());
+        let Some(existing) = existing else {
+            return fail("Actions allowlist is unreadable".to_string());
+        };
+        let is_allowed = |name: &str| selected.get(name) == Some(&Json::Bool(true));
+        let mut all = existing.clone();
+        all.extend(self.actions.iter().filter(|action| !existing.contains(action) && !(is_allowed("github_owned_allowed") && action.starts_with("actions/"))).cloned());
+        if all.len() == existing.len() {
+            return Ok(());
+        }
+        let body = fields(vec![("github_owned_allowed", Json::Bool(is_allowed("github_owned_allowed"))), ("verified_allowed", Json::Bool(is_allowed("verified_allowed"))), ("patterns_allowed", texts(&data::ordered::distinct(all)))]);
+        self.apply(Change { step: "actions-allowlist", method: "PUT", path, body: Some(body), description: "Add the release's pinned workflow/actions, preserving other allowed actions" })
+    }
+
+    fn alerts(&self) -> Outcome<()> {
+        let path = self.path("vulnerability-alerts");
+        match self.api.request("GET", &path, None)?.status {
+            204 => Ok(()),
+            404 => self.apply(Change { step: "dependency-alerts", method: "PUT", path, body: None, description: "Enable dependency graph and Dependabot alerts" }),
+            status => http_failure(status),
+        }
+    }
+
+    fn security_pull_requests(&self) -> Outcome<()> {
+        let path = self.path("automated-security-fixes");
+        match self.api.required("GET", &path, None)?.get("enabled") {
+            Some(Json::Bool(false)) => Ok(()),
+            Some(Json::Bool(true)) => self.apply(Change { step: "dependabot-security-prs", method: "DELETE", path, body: None, description: "Disable Dependabot security update PRs, keeping alerts enabled" }),
+            _ => fail("Cannot inspect Dependabot security updates".to_string()),
+        }
+    }
+
+    /// In a ruleset of their own.
+    fn required_checks(&self) -> Outcome<()> {
+        let path = self.path("rulesets");
+        let first = self.api.request("GET", &format!("{}?per_page={}&page=1", path, PAGE), None)?;
+        if self.is_private && [403, 404].contains(&first.status) {
+            self.not_enforced(first.status);
+            return Ok(());
+        }
+        if !first.is_ok() {
+            return http_failure(first.status);
+        }
+        let rulesets = self.api.list(&path)?;
+        let app = self.api.request("GET", "apps/github-actions", None)?;
+        let id = app.body.get("id").and_then(|id| id.as_whole()).filter(|_| app.is_ok() && app.body.get("slug") == Some(&Json::text("github-actions")));
+        let Some(id) = id else {
+            self.rows.add(row("required-checks", Status::NeedsConfirmation, "Cannot identify the GitHub Actions app; an admin must bind required checks to it"));
+            return Ok(());
+        };
+        let own: Vec<&Json> = rulesets.iter().filter(|ruleset| ruleset.get("name") == Some(&Json::text(RULESET)) && ruleset.get("source_type") == Some(&Json::text("Repository"))).collect();
+        match own.as_slice() {
+            [] => self.apply(Change { step: "required-checks", method: "POST", path, body: Some(ruleset(id)), description: "Require both gate checks from GitHub Actions on the default branch" }),
+            [existing] => self.check_ruleset(existing, id),
+            _ => fail("Multiple setup gate rulesets need an admin's review".to_string()),
+        }
+    }
+
+    /// Somebody may have changed it, so it's never written again.
+    fn check_ruleset(&self, existing: &Json, id: u64) -> Outcome<()> {
+        let number = match existing.get("id").and_then(|id| id.as_whole()) {
+            Some(number) => number,
+            None => return fail("GitHub returned a ruleset without an id".to_string()),
+        };
+        let saved = self.api.required("GET", &self.path(&format!("rulesets/{}", number)), None)?;
+        if !enforces_checks(&saved, id) {
+            let checks: Vec<String> = REQUIRED_CHECKS.iter().map(|check| check.to_string()).collect();
+            self.rows.add(row("required-checks", Status::NeedsConfirmation, "Existing setup ruleset needs an admin to reconcile its checks, enforcement, and GitHub Actions source").with(vec![("checks", texts(&checks))]));
+        }
+        Ok(())
+    }
+}
+
+fn enforces_checks(ruleset: &Json, id: u64) -> bool {
+    let list = |keys: &[&str]| ruleset.dig(keys).and_then(|value| value.as_list()).cloned();
+    let rules = list(&["rules"]).unwrap_or(Vec::new());
+    let checks = match rules.as_slice() {
+        [rule] if rule.get("type") == Some(&Json::text("required_status_checks")) => rule.dig(&["parameters", "required_status_checks"]).and_then(|checks| checks.as_list()).cloned().unwrap_or(Vec::new()),
+        _ => return false,
+    };
+    ruleset.get("target") == Some(&Json::text("branch"))
+        && ruleset.get("enforcement") == Some(&Json::text("active"))
+        && list(&["conditions", "ref_name", "include"]) == Some(vec![Json::text("~DEFAULT_BRANCH")])
+        && list(&["conditions", "ref_name", "exclude"]) == Some(Vec::new())
+        && list(&["bypass_actors"]) == Some(Vec::new())
+        && REQUIRED_CHECKS.iter().all(|name| checks.iter().any(|check| check.get("context") == Some(&Json::text(name)) && check.get("integration_id").and_then(|own| own.as_whole()) == Some(id)))
+}
+
+fn ruleset(id: u64) -> Json {
+    let checks = REQUIRED_CHECKS.iter().map(|name| fields(vec![("context", Json::text(name)), ("integration_id", Json::whole(id))])).collect();
+    let parameters = fields(vec![("strict_required_status_checks_policy", Json::Bool(false)), ("required_status_checks", Json::List(checks))]);
+    fields(vec![
+        ("name", Json::text(RULESET)),
+        ("target", Json::text("branch")),
+        ("enforcement", Json::text("active")),
+        ("bypass_actors", Json::List(Vec::new())),
+        ("conditions", fields(vec![("ref_name", fields(vec![("include", Json::List(vec![Json::text("~DEFAULT_BRANCH")])), ("exclude", Json::List(Vec::new()))]))])),
+        ("rules", Json::List(vec![fields(vec![("type", Json::text("required_status_checks")), ("parameters", parameters)])])),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{same, texts as list, Lines, Repo};
+
+    /// The rows that aren't done.
+    fn run(repo: &Repo, is_private: bool, is_confirmed: bool) -> String {
+        let lines = Lines::new();
+        let rows = Rows::new(&lines);
+        let actions = list(&["actions/checkout@1", "acme/x@1"]);
+        GateSettings { api: repo, repo: "acme/one", is_admin: true, is_private, actions: &actions, is_confirmed, rows: &rows }.run();
+        lines.rows().join(", ")
+    }
+
+    #[test]
+    fn proposes_and_then_changes() {
+        let repo = Repo::new();
+        same(&run(&repo, false, false), "needs-confirmation actions, needs-confirmation actions-allowlist, needs-confirmation dependency-alerts, needs-confirmation dependabot-security-prs, needs-confirmation required-checks");
+        assert!(repo.changes().is_empty());
+        same(&run(&repo, false, true), "changed actions, changed actions-allowlist, changed dependency-alerts, changed dependabot-security-prs, changed required-checks");
+        assert!(repo.allowed().contains(r#""patterns_allowed":["company/action@*","actions/checkout@1","acme/x@1"]"#));
+        same(&run(&repo, false, true), "already-done settings");
+        assert_eq!(repo.changes().len(), 5);
+    }
+
+    #[test]
+    fn a_failure_hides_no_other_setting() {
+        let repo = Repo::new();
+        repo.refuse("actions/permissions/selected-actions", 500);
+        repo.refuse("rulesets", 403);
+        same(&run(&repo, true, true), "changed actions, blocked actions-allowlist, changed dependency-alerts, changed dependabot-security-prs, needs-confirmation required-checks");
+        same(&run(&repo, false, true), "blocked actions-allowlist, blocked required-checks");
+    }
+
+    #[test]
+    fn leaves_a_changed_ruleset_alone() {
+        let repo = Repo::new();
+        run(&repo, false, true);
+        repo.change_ruleset("enforcement", Json::text("disabled"));
+        same(&run(&repo, false, true), "needs-confirmation required-checks");
+        assert_eq!(repo.changes().len(), 5);
+    }
+}

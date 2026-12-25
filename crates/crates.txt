@@ -10,6 +10,8 @@ probe bin codec data pattern platform versions
 tool_runtime lib agent codec data gate pattern platform versions
 bump_it lib agent codec data gate pattern platform versions tool_runtime
 secure_it lib agent codec data gate pattern platform versions tool_runtime
+setup lib agent codec data gate pattern platform tool_runtime versions
 supply_chain bin gate platform
 bump_it_cli bin bump_it tool_runtime
 secure_it_cli bin secure_it tool_runtime
+setup_cli bin gate platform setup

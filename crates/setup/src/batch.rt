@@ -1,0 +1,542 @@
+//! What a scheduled task runs: on each repository, the tool's review and then its run. The agent that reads what comes out
+//! gets counts, links and a few fixed names; what the tools wrote goes to the person's log.
+
+use std::sync::Mutex;
+
+use agent::isolation::given_value;
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::ordered::Ordered;
+use data::text::first_units;
+use gate::cli::Console;
+use gate::scanner_install::ScannerPin;
+use pattern::{pattern, Parts};
+use platform::files;
+use platform::paths;
+use platform::process::{Command, Event};
+use platform::work::map_limited;
+use tool_runtime::local_machine::LocalMachine;
+
+use crate::batch_log::BatchLog;
+use crate::commands::{kept_environment, Commands};
+use crate::contracts::{optional, texts};
+use crate::release::InstalledRelease;
+use crate::tools::{check_repository, Installation};
+
+pattern!(PULL_REQUEST, r"^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+$", "");
+
+const AT_ONCE: usize = 8;
+const FAILURES: [&str; 6] = ["error", "failed", "cannot-apply", "verification-failed", "incomplete", "partial-failure"];
+/// What a review did that a person should hear about, or that waits for something.
+const ATTENTION: [&str; 6] = ["closed", "no-checks", "ready-missing-required", "held", "adaptation-unchanged", "left-alone"];
+const ATTENTION_LIMIT: usize = 100;
+const SUMMARY_ATTENTION_LIMIT: usize = 500;
+/// How much of a report is looked at: it comes from a program that works on what others wrote.
+const DEPTH_LIMIT: usize = 20;
+const VALUE_LIMIT: usize = 10_000;
+const LINE_LIMIT: usize = 2_000_000;
+const LOGGED_LINE_LIMIT: usize = 100_000;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Batch<'a> {
+    pub commands: Commands<'a>,
+    pub home: &'a str,
+    pub console: &'a dyn Console,
+    pub scanner: ScannerPin,
+    /// The folders for temporary files, where sandboxed commands can write.
+    pub temporary: &'a [String],
+}
+
+/// What's needed before any repository.
+#[derive(Drop)]
+struct Ready {
+    release: InstalledRelease,
+    config_path: String,
+    repos: Vec<String>,
+}
+
+/// How a tool's command ended, and its last line.
+#[derive(Drop)]
+struct Execution {
+    code: i32,
+    report: Option<Json>,
+}
+
+/// What of a report is told.
+#[derive(Drop)]
+struct Digest {
+    errors: usize,
+    notes: usize,
+    gaps: u64,
+    prs: Vec<String>,
+    attention: Ordered<String>,
+    omitted: usize,
+    exit_code: i32,
+    cost: Json,
+}
+
+impl Batch<'_> {
+    /// `only` is the one repository to work on, if it's one.
+    #[unconfined]
+    pub fn run(&self, installation: &Installation, tag: &str, only: Option<&str>) -> i32 {
+        let who = || vec![("tool", Json::text(installation.tool.name())), ("owner", Json::text(&installation.owner))];
+        let line = |fields: Vec<(&str, Json)>| {
+            let mut all = vec![("schemaVersion", Json::count(1))];
+            all.extend(who());
+            all.extend(fields);
+            Json::Object(Object::of(all)).compact()
+        };
+        let (Some(log), started) = self.start(installation, tag, only, &who) else {
+            self.console.print(&line(startup_failure("configuration", None)));
+            return 1;
+        };
+        let ready = match started {
+            Ok(ready) => ready,
+            Err((phase, message)) => {
+                log.write(vec![("event", Json::text("startup-failed")), ("phase", Json::text(phase)), ("message", Json::text(&message))]);
+                self.console.print(&line(startup_failure(phase, Some(&log))));
+                return 1;
+            }
+        };
+        let total = Mutex::new(Total { commands: 0, failed: 0, gaps: 0, prs: Vec::new(), attention: Ordered::new(), omitted: 0 });
+        let work = |repo: &String| -> Outcome<()> {
+            // One that fails keeps no other from being done.
+            for action in ["review", "run"] {
+                let execution = self.execute(installation, &ready, repo, action, &log);
+                let digest = Digest::of(&execution, repo);
+                let mut fields = vec![("repo", Json::text(repo)), ("action", Json::text(action))];
+                fields.extend(digest.fields());
+                self.console.print(&line(fields.clone()));
+                fields.push(("event", Json::text("finished")));
+                log.write(fields);
+                total.lock().add(digest);
+            }
+            Ok(())
+        };
+        let _ = map_limited(&ready.repos, AT_ONCE, work);
+        let total = total.lock();
+        let mut fields = total.fields();
+        log.write(fields.clone());
+        if log.has_failed() {
+            // Never its path: the agent has no business there.
+            fields.push(("logFailed", Json::Bool(true)));
+        }
+        self.console.print(&line(fields));
+        if total.failed == 0 { 0 } else { 1 }
+    }
+
+    /// The log, once it's known where it goes, and what's ready or the phase that failed and why.
+    #[unconfined]
+    fn start<'w, F: Fn() -> Vec<(&'w str, Json)> + Drop + std::marker::Unconditional>(&self, installation: &Installation, tag: &str, only: Option<&str>, who: F) -> (Option<BatchLog<'_>>, Result<Ready, (&'static str, String)>) {
+        let installed = match installation.read(self.home) {
+            Ok(installed) => installed,
+            Err(failure) => return (None, Err(("configuration", failure.message().to_string()))),
+        };
+        let config = &installed.config;
+        let log = BatchLog::open(self.commands, &config.state_folder, who());
+        let failed = |phase: &'static str, message: &str| Err((phase, message.to_string()));
+        let release = match self.commands.installed_release(tag, self.home) {
+            Ok(release) => release,
+            Err(failure) => return (Some(log), failed("release", failure.message())),
+        };
+        let repos = match selected(installed.repos(), only, &installation.owner) {
+            Ok(repos) => repos,
+            Err(failure) => return (Some(log), failed("repository-selection", failure.message())),
+        };
+        let mut writable = vec![config.cache_folder.clone(), paths::join(&[&config.state_folder, "workspaces"])];
+        writable.extend(self.temporary.iter().cloned());
+        // Once here, and not by eight at the same time.
+        if let Err(failure) = LocalMachine::new(self.commands.machine, self.scanner, &config.state_folder, &writable) {
+            return (Some(log), failed("scanner", failure.message()));
+        }
+        (Some(log), Ok(Ready { release, config_path: installed.path.clone(), repos }))
+    }
+
+    #[unconfined]
+    fn execute(&self, installation: &Installation, ready: &Ready, repo: &str, action: &str, log: &BatchLog) -> Execution {
+        let mut environment = kept_environment(self.commands.machine.environment());
+        if let Some(state) = given_value(self.commands.machine.environment(), "XDG_STATE_HOME") {
+            environment.insert("XDG_STATE_HOME".to_string(), state.to_string());
+        }
+        let launcher = ready.release.tool_launcher();
+        let command = Command::new("/bin/bash", &[&launcher, installation.tool.name(), action, repo, "--config", &ready.config_path]).with_environment(environment);
+        let mut reader = Reader { tool: installation.tool.name(), repo, action, log, report: None };
+        let mut child = match self.commands.machine.start(&command) {
+            Ok(child) => child,
+            Err(failure) => {
+                reader.log_line("stderr", &format!("[the launcher could not start: {}]", failure.message()));
+                return Execution { code: 1, report: None };
+            }
+        };
+        let (mut output, mut errors) = (Lines(Vec::new()), Lines(Vec::new()));
+        let mut code = 1;
+        loop {
+            let (stream, lines, bytes) = match child.next_event(None) {
+                Some(Event::Output(bytes)) => ("stdout", &mut output, bytes),
+                Some(Event::Errors(bytes)) => ("stderr", &mut errors, bytes),
+                Some(Event::Exited(ended)) => {
+                    code = ended.unwrap_or(1);
+                    continue;
+                }
+                Some(Event::Closed) | None => break,
+            };
+            for line in lines.add(&bytes) {
+                reader.line(stream, &line);
+            }
+            if lines.0.len() > LINE_LIMIT {
+                reader.log_line(stream, "[line over 2,000,000 characters dropped; command stopped]");
+                child.kill();
+                return Execution { code: 1, report: reader.report.take() };
+            }
+        }
+        for (stream, rest) in [("stdout", output), ("stderr", errors)] {
+            reader.line(stream, &files::text_of(&rest.0));
+        }
+        Execution { code, report: reader.report.take() }
+    }
+}
+
+/// The opted-in repositories, or the one of them that was asked for.
+fn selected(repos: Vec<String>, only: Option<&str>, owner: &str) -> Outcome<Vec<String>> {
+    let Some(only) = only else {
+        return Ok(repos);
+    };
+    check_repository(only, Some(owner))?;
+    match repos.into_iter().find(|repo| repo.to_lowercase() == only.to_lowercase()) {
+        Some(repo) => Ok(vec![repo]),
+        None => fail("Selected repository has not opted in".to_string()),
+    }
+}
+
+fn startup_failure(phase: &str, log: Option<&BatchLog>) -> Vec<(&'static str, Json)> {
+    let reason = match phase {
+        "configuration" => "configuration: could not read or validate the installation",
+        "release" => "release: could not verify the installed release",
+        "repository-selection" => "repository-selection: no valid opted-in repository selected",
+        _ => "scanner: could not initialize the pinned scanner",
+    };
+    let mut fields = vec![("action", Json::text("summary")), ("outcome", Json::text("error")), ("commands", Json::count(0)), ("failed", Json::count(1)), ("phase", Json::text(phase)), ("reason", Json::text(reason))];
+    if log.is_some_and(|log| log.has_failed()) {
+        fields.push(("logFailed", Json::Bool(true)));
+    }
+    fields
+}
+
+/// What came of a line that hasn't ended.
+#[derive(Drop)]
+struct Lines(Vec<u8>);
+
+impl Lines {
+    /// The lines that end with these bytes.
+    fn add(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.0.extend_from_slice(bytes);
+        let Some(last) = self.0.iter().rposition(|byte| *byte == b'\n') else {
+            return Vec::new();
+        };
+        let lines = files::text_of(self.0.as_slice().part(0, last)).split('\n').map(|line| line.to_string()).collect();
+        self.0 = self.0.as_slice().rest(last.saturating_add(1)).to_vec();
+        lines
+    }
+}
+
+/// Keeps a command's last line, and gives the person's log all of them.
+#[derive(Drop)]
+struct Reader<'a> {
+    tool: &'a str,
+    repo: &'a str,
+    action: &'a str,
+    log: &'a BatchLog<'a>,
+    report: Option<Json>,
+}
+
+impl Reader<'_> {
+    #[unconfined]
+    fn log_line(&self, stream: &str, line: &str) {
+        self.log.write(vec![("repo", Json::text(self.repo)), ("action", Json::text(self.action)), ("stream", Json::text(stream)), ("line", Json::text(line))]);
+    }
+
+    #[unconfined]
+    fn line(&mut self, stream: &str, line: &str) {
+        if line.is_empty() {
+            return;
+        }
+        let kept = first_units(line, LOGGED_LINE_LIMIT);
+        let is_whole = kept.len() == line.len();
+        self.log_line(stream, &if is_whole { kept.to_string() } else { format!("{} [more characters not logged]", kept) });
+        if !line.starts_with('{') || line.len() > LINE_LIMIT {
+            return;
+        }
+        let Ok(value) = Json::parse(line) else {
+            return;
+        };
+        let has = |value: &Json, name: &str, text: &str| value.get(name).and_then(|found| found.as_text()) == Some(text);
+        if !has(&value, "msg", "run finished") || !has(&value, "tool", self.tool) || !has(&value, "repo", self.repo) {
+            return;
+        }
+        // The launcher's own is only for when the tool wrote none.
+        let is_launchers = |report: &Json| has(report, "source", "run.sh");
+        if self.report.as_ref().is_none_or(|report| is_launchers(report) || !is_launchers(&value)) {
+            self.report = Some(value);
+        }
+    }
+}
+
+/// Whether JavaScript would take it for true, and it isn't an empty list.
+fn says_something(value: Option<&Json>) -> bool {
+    match value {
+        None | Some(Json::Null) => false,
+        Some(Json::Bool(is_so)) => *is_so,
+        Some(Json::List(items)) => !items.is_empty(),
+        Some(Json::Text(text)) => !text.is_empty(),
+        Some(number) => number.as_whole() != Some(0),
+    }
+}
+
+impl Digest {
+    fn of(execution: &Execution, repo: &str) -> Digest {
+        let none = Json::Null;
+        let report = execution.report.as_ref().unwrap_or(&none);
+        let is_good = execution.code == 0 && report.get("status").and_then(|status| status.as_text()) == Some("ok");
+        let mut digest = Digest { errors: if is_good { 0 } else { 1 }, notes: 0, gaps: 0, prs: Vec::new(), attention: Ordered::new(), omitted: 0, exit_code: execution.code, cost: Json::Null };
+        let result = report.get("result").unwrap_or(&none);
+        // GitHub writes a name its own way, whatever the case in the configuration.
+        let own = format!("https://github.com/{}/pull/", repo.to_lowercase());
+        digest.look_at(result, &own);
+        if says_something(report.get("error")) {
+            digest.errors = digest.errors.saturating_add(1);
+        }
+        // Only the total: a part of it that's written below would count twice.
+        digest.gaps = match result.get("gaps") {
+            Some(Json::List(gaps)) => u64::try_from(gaps.len()).unwrap_or(u64::MAX),
+            Some(gaps) => gaps.as_whole().unwrap_or(0),
+            None => 0,
+        };
+        let cost = report.dig(&["totals", "estimatedApiCostUsd"]).filter(|cost| cost.as_number().is_some() && !cost.compact().starts_with('-'));
+        digest.cost = cost.cloned().unwrap_or(Json::Null);
+        digest
+    }
+
+    fn look_at(&mut self, result: &Json, own: &str) {
+        let mut waiting = vec![(result, 0usize)];
+        let mut left = VALUE_LIMIT;
+        while let Some((value, depth)) = waiting.pop() {
+            if depth > DEPTH_LIMIT || left == 0 {
+                self.errors = self.errors.saturating_add(1);
+                continue;
+            }
+            left = left.saturating_sub(1);
+            let below = depth.saturating_add(1);
+            match value {
+                // The last one is looked at first, so they're put in backwards.
+                Json::List(items) => waiting.extend(items.iter().rev().map(|item| (item, below))),
+                Json::Object(fields) => {
+                    self.look_at_fields(fields, own);
+                    waiting.extend(fields.entries().iter().rev().map(|(_, value)| (value, below)));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn look_at_fields(&mut self, fields: &Object, own: &str) {
+        let outcome = fields.get("outcome").and_then(|outcome| outcome.as_text()).unwrap_or("");
+        let errors = ["error", "problems", "incomplete", "errors"].iter().filter(|name| says_something(fields.get(name))).count();
+        self.errors = self.errors.saturating_add(errors).saturating_add(if FAILURES.contains(&outcome) { 1 } else { 0 });
+        let notes = ["notes", "waiting", "blocked", "leftOut"].iter().filter(|name| says_something(fields.get(name))).count();
+        self.notes = self.notes.saturating_add(notes);
+        let link = |name: &str| fields.get(name).and_then(|url| url.as_text()).filter(|url| url.to_lowercase().starts_with(own) && PULL_REQUEST.test(url));
+        for url in ["pullRequest", "url"].into_iter().filter_map(|name| link(name)) {
+            add_new(&mut self.prs, url);
+        }
+        if let Some(url) = link("url").filter(|_| ATTENTION.contains(&outcome)) {
+            note(&mut self.attention, &mut self.omitted, url, outcome, ATTENTION_LIMIT);
+        }
+    }
+
+    fn fields(&self) -> Vec<(&'static str, Json)> {
+        vec![
+            ("outcome", Json::text(if self.errors > 0 { "error" } else { "completed" })),
+            ("errors", Json::count(self.errors)),
+            ("notes", Json::count(self.notes)),
+            ("gaps", Json::whole(self.gaps)),
+            ("prs", texts(&self.prs)),
+            ("attention", attention_json(&self.attention)),
+            ("attentionOmitted", Json::count(self.omitted)),
+            ("exitCode", Json::Number(f64::from(self.exit_code))),
+            ("estimatedApiCostUsd", self.cost.clone()),
+        ]
+    }
+}
+
+fn add_new(all: &mut Vec<String>, text: &str) {
+    if !all.iter().any(|own| own == text) {
+        all.push(text.to_string());
+    }
+}
+
+/// The last outcome of a pull request is the one that counts.
+fn note(attention: &mut Ordered<String>, omitted: &mut usize, url: &str, outcome: &str, limit: usize) {
+    if attention.has(url) || attention.len() < limit {
+        attention.set(url, outcome.to_string());
+    } else {
+        *omitted = omitted.saturating_add(1);
+    }
+}
+
+fn attention_json(attention: &Ordered<String>) -> Json {
+    let entry = |(url, outcome): &(String, String)| Json::Object(Object::of(vec![("pr", Json::text(url)), ("outcome", optional(Some(outcome)))]));
+    Json::List(attention.entries().iter().map(entry).collect())
+}
+
+/// What all the commands did.
+#[derive(Drop)]
+struct Total {
+    commands: usize,
+    failed: usize,
+    gaps: u64,
+    prs: Vec<String>,
+    attention: Ordered<String>,
+    omitted: usize,
+}
+
+impl Total {
+    fn add(&mut self, digest: Digest) {
+        self.commands = self.commands.saturating_add(1);
+        self.failed = self.failed.saturating_add(if digest.errors > 0 { 1 } else { 0 });
+        self.gaps = self.gaps.saturating_add(digest.gaps);
+        self.omitted = self.omitted.saturating_add(digest.omitted);
+        for pr in &digest.prs {
+            add_new(&mut self.prs, pr);
+        }
+        for (url, outcome) in digest.attention.entries() {
+            note(&mut self.attention, &mut self.omitted, url, outcome, SUMMARY_ATTENTION_LIMIT);
+        }
+    }
+
+    fn fields(&self) -> Vec<(&'static str, Json)> {
+        vec![
+            ("action", Json::text("summary")),
+            ("outcome", Json::text(if self.failed == 0 { "completed" } else { "partial-failure" })),
+            ("commands", Json::count(self.commands)),
+            ("failed", Json::count(self.failed)),
+            ("gaps", Json::whole(self.gaps)),
+            ("prs", texts(&self.prs)),
+            ("attention", attention_json(&self.attention)),
+            ("attentionOmitted", Json::count(self.omitted)),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tool_runtime::own_pr::Tool;
+
+    use super::*;
+    use crate::fake::{configured, done, same, Lines as Written, Mac};
+
+    fn digest(code: i32, report: &str) -> String {
+        let execution = Execution { code, report: Json::parse(report).ok() };
+        Json::Object(Object::of(Digest::of(&execution, "Acme/One").fields())).compact()
+    }
+
+    fn found(outcome: &str, errors: usize, notes: usize, gaps: usize) -> String {
+        format!(r#"{{"outcome":"{}","errors":{},"notes":{},"gaps":{},"prs":[],"#, outcome, errors, notes, gaps)
+    }
+
+    #[test]
+    fn tells_only_counts_links_and_fixed_names() {
+        let report = r#"{"status":"ok","totals":{"estimatedApiCostUsd":0.25},"result":{"outcome":"completed","gaps":["a","b"],"detail":"sentinel","notes":["sentinel"],
+            "reviewed":[{"url":"https://github.com/acme/one/pull/1","outcome":"held"},{"url":"https://github.com/acme/one/pull/1","outcome":"closed"},{"pullRequest":"https://github.com/acme/one/pull/2","outcome":"published"},{"url":"https://github.com/evil/one/pull/3","outcome":"held"},{"url":"https://github.com/acme/one/pull/4?x","outcome":"held"}]}}"#;
+        same(&digest(0, report), r#"{"outcome":"completed","errors":0,"notes":1,"gaps":2,"prs":["https://github.com/acme/one/pull/1","https://github.com/acme/one/pull/2"],"attention":[{"pr":"https://github.com/acme/one/pull/1","outcome":"closed"}],"attentionOmitted":0,"exitCode":0,"estimatedApiCostUsd":0.25}"#);
+    }
+
+    #[test]
+    fn counts_what_went_wrong() {
+        let starts = |report: &str, code: i32, expected: String| {
+            let all = digest(code, report);
+            same(all.get(..expected.len()).unwrap_or(&all), &expected);
+        };
+        starts(r#"{"status":"ok","result":{}}"#, 0, found("completed", 0, 0, 0));
+        starts(r#"{"status":"ok","result":{}}"#, 75, found("error", 1, 0, 0));
+        starts("nothing", 0, found("error", 1, 0, 0));
+        starts(r#"{"status":"error","error":"x","result":{}}"#, 0, found("error", 2, 0, 0));
+        starts(r#"{"status":"ok","result":{"gaps":3,"units":[{"outcome":"failed","problems":["x"],"notes":[],"waiting":0,"blocked":"x","gaps":9}]}}"#, 0, found("error", 2, 1, 3));
+        let deep = format!(r#"{{"status":"ok","result":{}1{}}}"#, "[".repeat(22), "]".repeat(22));
+        starts(&deep, 0, found("error", 1, 0, 0));
+        let many: Vec<String> = (0..103).map(|number| format!(r#"{{"url":"https://github.com/acme/one/pull/{}","outcome":"held"}}"#, number)).collect();
+        assert!(digest(0, &format!(r#"{{"status":"ok","result":[{}]}}"#, many.join(","))).contains(r#""attentionOmitted":3,"#));
+    }
+
+    /// The hash of `scanner`.
+    const SCANNER: &str = "6105d8625ada3c9bf514062b5696e9d7aa11e4b5e2c3d8629713f0bf2e45f6fd";
+    const FINISHED: &str = r#"{"msg":"run finished","tool":"bump-it","repo":"REPO","status":"ok","result":{"outcome":"completed"}}"#;
+
+    /// A Mac with everything installed, where a tool's command writes this.
+    fn installed(repos: &[&str]) -> Mac {
+        let mut mac = Mac::new();
+        mac.publish("v1.2.0");
+        done(Commands { machine: &mac }.install_release(&mac.home()));
+        configured(&mac, Tool::BumpIt, repos);
+        mac.real(&["/usr/bin/id", "/usr/bin/find"]).on("/bin/date", 0, "2026-03-01\n").on("uname", 0, "Darwin arm64\n").on("curl", 0, "");
+        done(files::make_folders(&mac.file(".local/share/leanish/installations/acme/bump-it/tools/osv-scanner-1.0.0")));
+        done(files::write(&mac.file(".local/share/leanish/installations/acme/bump-it/tools/osv-scanner-1.0.0/osv-scanner"), b"scanner"));
+        mac
+    }
+
+    /// The exit code and what was written.
+    fn run(mac: &Mac, only: Option<&str>) -> (i32, Vec<String>) {
+        let written = Written::new();
+        let scanner = ScannerPin { version: "1.0.0", linux_amd64: "", darwin_arm64: SCANNER };
+        let batch = Batch { commands: Commands { machine: mac }, home: &mac.home(), console: &written, scanner, temporary: &[] };
+        let code = batch.run(&done(Installation::new(Tool::BumpIt, "acme")), "v1.2.0", only);
+        (code, written.lines())
+    }
+
+    #[test]
+    fn reviews_and_runs_each_repository() {
+        let mut mac = installed(&["acme/one", "acme/two"]);
+        let launcher = mac.file(".local/share/leanish/rattle-releases/v1.2.0/local/run.sh");
+        for repo in ["acme/one", "acme/two"] {
+            let good = FINISHED.replace("REPO", repo);
+            mac.on(&format!("/bin/bash {} bump-it review {}", launcher, repo), 0, &format!("sentinel\n{}\n{}", good, r#"{"msg":"run finished","tool":"bump-it","repo":"REPO","source":"run.sh","status":"error"}"#.replace("REPO", repo)));
+            mac.on(&format!("/bin/bash {} bump-it run {}", launcher, repo), if repo == "acme/one" { 0 } else { 75 }, &good);
+        }
+        let (code, mut lines) = run(&mac, None);
+        let summary = lines.pop().unwrap();
+        assert_eq!((code, lines.len()), (1, 4));
+        same(&summary, r#"{"schemaVersion":1,"tool":"bump-it","owner":"acme","action":"summary","outcome":"partial-failure","commands":4,"failed":1,"gaps":0,"prs":[],"attention":[],"attentionOmitted":0}"#);
+        assert!(lines.iter().all(|line| !line.contains("sentinel")) && lines.iter().filter(|line| line.contains(r#""outcome":"completed""#)).count() == 3);
+        let log = done(files::read_text(&mac.file(".local/share/leanish/installations/acme/bump-it/logs/batch-2026-03-01.jsonl")));
+        assert_eq!((log.lines().count(), log.matches(r#""line":"sentinel""#).count()), (13, 2));
+        let (code, lines) = run(&mac, Some("ACME/One"));
+        assert_eq!((code, lines.len()), (0, 3));
+    }
+
+    #[test]
+    fn says_which_phase_failed() {
+        let phase = |mac: &Mac, only: Option<&str>| {
+            let (code, lines) = run(mac, only);
+            assert_eq!((code, lines.len()), (1, 1));
+            let line = Json::parse(&lines[0]).unwrap();
+            line.get("phase").unwrap().as_text().unwrap().to_string()
+        };
+        let mac = installed(&["acme/one"]);
+        same(&phase(&mac, Some("acme/other")), "repository-selection");
+        same(&phase(&mac, Some("other/one")), "repository-selection");
+        done(files::write(&mac.file(".local/share/leanish/installations/acme/bump-it/tools/osv-scanner-1.0.0/osv-scanner"), b"other"));
+        same(&phase(&mac, None), "scanner");
+        done(files::remove(&mac.file(".local/share/leanish/rattle-releases")));
+        same(&phase(&mac, None), "release");
+        done(files::remove(&mac.file(".config")));
+        same(&phase(&mac, None), "configuration");
+    }
+
+    #[test]
+    fn splits_lines() {
+        let mut lines = Lines(Vec::new());
+        assert!(lines.add(b"a").is_empty());
+        same(&lines.add(b"b\n\nc\nd").join("|"), "ab||c");
+        same(&lines.add(b"\n").join("|"), "d");
+        assert!(lines.0.is_empty());
+    }
+}

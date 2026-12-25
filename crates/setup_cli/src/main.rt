@@ -1,0 +1,28 @@
+#![targets("x86_64-linux")]
+//! `setup`'s program. `setup::cli` is all of it.
+
+use gate::cli::Console;
+use platform::machine::ThisMachine;
+use setup::cli::run;
+
+#[derive(Drop)]
+struct Terminal;
+
+impl Console for Terminal {
+    #[unconfined]
+    fn print(&self, line: &str) {
+        println!("{}", line);
+    }
+
+    #[unconfined]
+    fn print_error(&self, line: &str) {
+        eprintln!("{}", line);
+    }
+}
+
+#[unconfined]
+fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let current = std::env::current_dir().map_or("/".to_string(), |folder| folder.to_string_lossy().to_string());
+    std::process::exit(run(&arguments, &current, &ThisMachine::new(), &Terminal));
+}

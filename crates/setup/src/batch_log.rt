@@ -1,0 +1,163 @@
+//! The person's own record of a batch, to find why a command failed: every line that the tools wrote. The scheduled agent
+//! never gets it or its path. Only the person can read it.
+
+use std::sync::Mutex;
+
+use data::failure::{fail, Outcome};
+use data::json::{Json, Object};
+use data::moment::Moment;
+use pattern::{pattern, trim};
+use platform::files;
+use platform::paths;
+use platform::time;
+
+use crate::commands::Commands;
+use crate::installation::{is_file, is_folder};
+
+pattern!(DAILY, r"^batch-(\d{4}-\d{2}-\d{2})\.jsonl$", "");
+pattern!(DAY, r"^\d{4}-\d{2}-\d{2}$", "");
+
+/// The oldest day that's kept, from today: with it, 30 stay.
+const OLDEST: i64 = -29;
+
+#[derive(Drop)]
+pub struct BatchLog<'a> {
+    commands: Commands<'a>,
+    /// What says which batch a line is from.
+    identity: Object,
+    /// The file; nothing once it couldn't be opened or written.
+    path: Mutex<Option<String>>,
+}
+
+impl<'a> BatchLog<'a> {
+    /// One that can't be opened stops no batch: it only says that it failed.
+    #[unconfined]
+    pub fn open(commands: Commands<'a>, state: &str, identity: Vec<(&str, Json)>) -> BatchLog<'a> {
+        let mut own = Object::of(vec![("run", Json::text(&time::uuid().unwrap_or(String::new())))]);
+        for (name, value) in identity {
+            own.set(name, value);
+        }
+        BatchLog { commands, identity: own, path: Mutex::new(open_file(&commands, state).ok()) }
+    }
+
+    pub fn has_failed(&self) -> bool {
+        self.path.lock().is_none()
+    }
+
+    /// Writes a line, whole, unless an earlier one couldn't be.
+    #[unconfined]
+    pub fn write(&self, fields: Vec<(&str, Json)>) {
+        let mut entry = Object::of(vec![("ts", Json::text(&self.commands.machine.now().iso()))]);
+        for (name, value) in self.identity.entries() {
+            entry.set(name, value.clone());
+        }
+        for (name, value) in fields {
+            entry.set(name, value);
+        }
+        let mut path = self.path.lock();
+        let is_written = path.as_ref().is_some_and(|path| files::append(path, format!("{}\n", Json::Object(entry).compact()).as_bytes()).is_ok());
+        if !is_written {
+            *path = None;
+        }
+    }
+}
+
+#[unconfined]
+fn open_file(commands: &Commands, state: &str) -> Outcome<String> {
+    let folder = paths::join(&[state, "logs"]);
+    // The tools may not have made their folder yet.
+    files::make_private_folders(&folder)?;
+    let is_private = |path: &str| -> Outcome<bool> { Ok(files::link_entry(path)?.is_some_and(|entry| entry.mode & 0o077 == 0) && commands.is_own(path)) };
+    if !is_folder(files::link_entry(&folder)?) || !is_private(&folder)? {
+        return fail(format!("{} must be a private folder of the user's", folder));
+    }
+    // By the person's own days, not UTC's.
+    let today = commands.checked("/bin/date", &["+%Y-%m-%d"], "The date isn't known")?;
+    let today = trim(&today);
+    if !DAY.test(today) {
+        return fail("The date isn't known".to_string());
+    }
+    // A file that stays too long is no reason not to write.
+    let _ = remove_old(&folder, today);
+    let path = paths::join(&[&folder, &format!("batch-{}.jsonl", today)]);
+    if files::link_entry(&path)?.is_none() && files::write_new_private(&path, b"").is_err() && files::link_entry(&path)?.is_none() {
+        return fail(format!("{} can't be made", path));
+    }
+    if !is_file(files::link_entry(&path)?) || !is_private(&path)? {
+        return fail(format!("{} must be a private file of the user's", path));
+    }
+    Ok(path)
+}
+
+#[unconfined]
+fn remove_old(folder: &str, today: &str) -> Outcome<()> {
+    let Some(oldest) = Moment::read(&format!("{}T00:00:00Z", today)).and_then(|today| today.plus_days(OLDEST)).map(|oldest| oldest.day()) else {
+        return Ok(());
+    };
+    for name in files::names(folder)? {
+        let path = paths::join(&[folder, &name]);
+        let is_old = DAILY.exec(&name).is_some_and(|found| found.group_or_empty(1) < oldest.as_str());
+        if is_old && is_file(files::link_entry(&path)?) {
+            files::remove(&path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, same, Mac};
+
+    fn mac() -> Mac {
+        let mut mac = Mac::new();
+        mac.real(&["/usr/bin/id", "/usr/bin/find"]).on("/bin/date", 0, "2026-03-01\n");
+        mac
+    }
+
+    #[test]
+    fn writes_the_days_file() {
+        let mac = mac();
+        let state = mac.file("state");
+        let logs = paths::join(&[&state, "logs"]);
+        done(files::make_private_folders(&logs));
+        for name in ["batch-2026-01-30.jsonl", "batch-2026-01-31.jsonl", "batch-x.jsonl", "other.txt"] {
+            done(files::write(&paths::join(&[&logs, name]), b""));
+        }
+        for line in ["one", "two"] {
+            let log = BatchLog::open(Commands { machine: &mac }, &state, vec![("tool", Json::text("bump-it"))]);
+            log.write(vec![("line", Json::text(line))]);
+            assert!(!log.has_failed());
+        }
+        let mut names = done(files::names(&logs));
+        names.sort();
+        same(&names.join(" "), "batch-2026-01-31.jsonl batch-2026-03-01.jsonl batch-x.jsonl other.txt");
+        let path = paths::join(&[&logs, "batch-2026-03-01.jsonl"]);
+        let text = done(files::read_text(&path));
+        assert_eq!((text.lines().count(), done(files::entry(&path)).unwrap().mode), (2, 0o600));
+        assert!(text.starts_with(r#"{"ts":"2026-01-31T00:00:00.000Z","run":""#) && text.ends_with("\",\"tool\":\"bump-it\",\"line\":\"two\"}\n"));
+    }
+
+    #[test]
+    fn never_writes_where_others_could_read() {
+        let mut mac = mac();
+        let state = mac.file("state");
+        let failed = |mac: &Mac| {
+            let log = BatchLog::open(Commands { machine: mac }, &state, Vec::new());
+            log.write(Vec::new());
+            log.has_failed()
+        };
+        assert!(!failed(&mac));
+        let path = paths::join(&[&state, "logs/batch-2026-03-01.jsonl"]);
+        done(files::remove(&path));
+        done(files::write(&mac.file("elsewhere"), b""));
+        done(files::link(&mac.file("elsewhere"), &path));
+        assert!(failed(&mac));
+        done(files::remove(&path));
+        done(files::write(&path, b""));
+        assert!(failed(&mac));
+        done(files::remove(&path));
+        mac.on("/usr/bin/find", 0, "");
+        assert!(failed(&mac));
+    }
+}

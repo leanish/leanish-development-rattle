@@ -1,0 +1,334 @@
+//! The tokens and the signing key: how the person creates and stores them, and what can be known of those that are stored.
+//! No command here has a secret in it, and nothing says what one is.
+
+use std::time::Duration;
+
+use data::failure::Outcome;
+use data::json::Json;
+use data::url::encoded;
+use platform::http::{Redirects, Request, Response};
+use platform::machine::Machine;
+use tool_runtime::keychain::password;
+use tool_runtime::record_signature::signing_key;
+
+use crate::contracts::{texts, Row, Status};
+use crate::github::fields;
+use crate::tools::{owner_name, permissions, Installation, Permission, Role, ROLES};
+
+const EXPIRES_IN_DAYS: usize = 90;
+/// GitHub's own.
+const TOKEN_NAME_LIMIT: usize = 40;
+const API: &str = "https://api.github.com/";
+const TIME_LIMIT: Duration = Duration::from_secs(30);
+
+const UNPROVEN: &str = "Read-only probes cannot prove this grant or absence of extra access; the real test run covers unverified permissions";
+
+/// GitHub's form for a token, filled in except for the repositories, which the person has to choose there.
+fn token_form(installation: &Installation, role: Role, service: &str) -> String {
+    let (tool, owner) = (installation.tool.name(), installation.owner.as_str());
+    // What's cut is the end of the owner.
+    let name: String = format!("leanish-{}-{}-{}", tool, role.name(), owner).chars().take(TOKEN_NAME_LIMIT).collect();
+    let description = format!("{} {} token for {}, stored in Keychain as {}. Select only the opted-in repositories.", tool, role.name(), owner, service);
+    let mut query = vec![("name", name), ("description", description), ("target_name", owner.to_string()), ("expires_in", EXPIRES_IN_DAYS.to_string())];
+    query.extend(permissions(installation.tool).into_iter().filter(|permission| permission.level(role) != "none").map(|permission| (permission.name, permission.level(role).to_string())));
+    let query: Vec<String> = query.iter().map(|(name, value)| format!("{}={}", name, encoded(value))).collect();
+    format!("https://github.com/settings/personal-access-tokens/new?{}", query.join("&"))
+}
+
+fn permissions_json(installation: &Installation) -> Json {
+    let row = |permission: &Permission| {
+        fields(vec![("name", Json::text(permission.name)), ("label", Json::text(permission.label)), ("write", Json::text(permission.write)), ("read", Json::text(permission.read))])
+    };
+    Json::List(permissions(installation.tool).iter().map(row).collect())
+}
+
+impl Installation {
+    /// What the person does by themselves, in their own Terminal.
+    #[unconfined]
+    pub fn enrollment(&self, login: &str, home: &str) -> Outcome<Row> {
+        let login = owner_name(login)?;
+        let installed = self.read(home)?;
+        let secrets = &installed.config.secrets;
+        let mut commands = Vec::new();
+        for (role, service) in [(Role::Write, &secrets.write), (Role::Read, &secrets.read)] {
+            commands.push(fields(vec![
+                ("role", Json::text(role.name())),
+                ("tokenUrl", Json::text(&token_form(self, role, service))),
+                ("command", Json::text(&format!("security add-generic-password -U -s '{}' -a '{}' -w", service, login))),
+            ]));
+        }
+        let mut message = "For each role, open its tokenUrl, select only the opted-in repositories, generate the token, obtain organization approval/SSO as needed, then run its command in your own Terminal; never paste tokens into chat.".to_string();
+        let mut data = vec![("repos", texts(&installed.repos())), ("permissions", permissions_json(self)), ("commands", Json::List(commands))];
+        // Without signatures no key is read, so none is asked for.
+        if installed.config.signs_records {
+            message.push_str(" For the signing key, the first time run signingKey.generate and then its command, pasting at the prompt, and copy something else once it's stored, so the key doesn't stay on the clipboard; on another machine, or if the item exists, reuse the same value rather than generating a new one");
+            data.push(("signingKey", fields(vec![
+                ("service", Json::text(&secrets.signing)),
+                ("generate", Json::text("openssl rand -hex 32 | pbcopy")),
+                // Without `-U` it can't replace one: with another key, no open pull request would be known as the tool's.
+                ("command", Json::text(&format!("security add-generic-password -s '{}' -a '{}' -w", secrets.signing, login))),
+            ])));
+        }
+        Ok(Row::new("enroll", "keychain", Status::NeedsConfirmation, &message).with(data))
+    }
+
+    /// Only reads, so it can say that a token can't do something, or that it can read a private repository, and no more.
+    #[unconfined]
+    pub fn verify_tokens(&self, machine: &dyn Machine, home: &str) -> Outcome<Row> {
+        let installed = self.read(home)?;
+        let (repos, secrets) = (installed.repos(), &installed.config.secrets);
+        let refused = |step: &str, message: &str| {
+            let failed = self.each(&repos, |_, _, _| (Probe::Fail, message.to_string()));
+            verdict(step, Status::Blocked, message, failed)
+        };
+        let (Ok(write), Ok(read)) = (password(machine, &secrets.write), password(machine, &secrets.read)) else {
+            return Ok(refused("keychain", "Keychain lookup failed; unlock or enroll the configured items in your own Terminal"));
+        };
+        if write == read {
+            return Ok(refused("separation", "Write and read tokens must be nonempty and different"));
+        }
+        if installed.config.signs_records && password(machine, &secrets.signing).and_then(|key| signing_key(&key, &secrets.signing)).is_err() {
+            return Ok(verdict("signing-key", Status::Blocked, "The signing key is missing or malformed; enroll it in your own Terminal", Vec::new()));
+        }
+        let mut found = Vec::new();
+        for role in ROLES {
+            let api = TokenApi { machine, token: if role == Role::Write { &write } else { &read } };
+            let user = api.status("user");
+            for repo in &repos {
+                let seen = Seen::of(&api, user, repo);
+                for permission in permissions(self.tool) {
+                    let (probe, reason) = seen.probe(&api, permission, role);
+                    found.push(Checked { role, repo: repo.clone(), permission, probe, reason });
+                }
+            }
+        }
+        let has_failed = found.iter().any(|checked| checked.probe == Probe::Fail);
+        Ok(if has_failed {
+            verdict("permissions", Status::Blocked, "Required reads failed; fix token enrollment before the real test run", found)
+        } else {
+            verdict("permissions", Status::AlreadyDone, "Read probes completed; the explicitly authorized real test run covers unverified permissions", found)
+        })
+    }
+
+    fn each<F: Fn(Role, &str, Permission) -> (Probe, String) + Drop + std::marker::Unconditional>(&self, repos: &[String], check: F) -> Vec<Checked> {
+        let mut all = Vec::new();
+        for role in ROLES {
+            for repo in repos {
+                for permission in permissions(self.tool) {
+                    let (probe, reason) = check(role, repo, permission);
+                    all.push(Checked { role, repo: repo.clone(), permission, probe, reason });
+                }
+            }
+        }
+        all
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Probe {
+    Pass,
+    Fail,
+    Unverified,
+}
+
+#[derive(Drop)]
+struct Checked {
+    role: Role,
+    repo: String,
+    permission: Permission,
+    probe: Probe,
+    reason: String,
+}
+
+impl Checked {
+    fn json(&self) -> Json {
+        let status = match self.probe {
+            Probe::Pass => "pass",
+            Probe::Fail => "fail",
+            Probe::Unverified => "unverified",
+        };
+        fields(vec![
+            ("role", Json::text(self.role.name())),
+            ("repo", Json::text(&self.repo)),
+            ("permission", Json::text(self.permission.name)),
+            ("required", Json::text(self.permission.level(self.role))),
+            ("status", Json::text(status)),
+            ("reason", Json::text(&self.reason)),
+        ])
+    }
+}
+
+fn verdict(step: &str, status: Status, message: &str, found: Vec<Checked>) -> Row {
+    let unverified = found.iter().filter(|checked| checked.probe == Probe::Unverified).map(|checked| checked.json()).collect();
+    let all = found.iter().map(|checked| checked.json()).collect();
+    Row::new("verify-tokens", step, status, message).with(vec![("permissions", Json::List(all)), ("unverified", Json::List(unverified))])
+}
+
+#[derive(Clone, Copy, Drop)]
+struct TokenApi<'a> {
+    machine: &'a dyn Machine,
+    token: &'a str,
+}
+
+impl TokenApi<'_> {
+    /// Nothing when there's no answer.
+    fn get(&self, path: &str) -> Option<Response> {
+        let mut request = Request::get(&format!("{}{}", API, path))
+            .with_header("authorization", &format!("Bearer {}", self.token))
+            .with_header("accept", "application/vnd.github+json")
+            .with_header("x-github-api-version", "2022-11-28");
+        // The token never goes where a redirect points.
+        request.redirects = Redirects::Refuse;
+        request.time_limit = Some(TIME_LIMIT);
+        self.machine.request(&request).ok()
+    }
+
+    fn status(&self, path: &str) -> Option<u16> {
+        self.get(path).map(|response| response.status)
+    }
+}
+
+fn is_denied(status: Option<u16>) -> bool {
+    matches!(status, Some(401 | 403 | 404))
+}
+
+/// What a token sees of a repository.
+#[derive(Drop)]
+struct Seen<'a> {
+    repo: &'a str,
+    user: Option<u16>,
+    repository: Option<u16>,
+    /// Anybody can read a public one.
+    is_private: bool,
+    branch: Option<String>,
+}
+
+impl<'a> Seen<'a> {
+    fn of(api: &TokenApi, user: Option<u16>, repo: &'a str) -> Seen<'a> {
+        let response = api.get(&format!("repos/{}", repo));
+        let body = response.as_ref().and_then(|response| response.json().ok()).unwrap_or(Json::Null);
+        Seen {
+            repo,
+            user,
+            repository: response.map(|response| response.status),
+            is_private: body.get("private").and_then(|private| private.as_bool()) == Some(true),
+            branch: body.get("default_branch").and_then(|branch| branch.as_text()).map(|branch| branch.to_string()),
+        }
+    }
+
+    /// What only that permission lets read; nothing when that isn't known.
+    fn route(&self, permission: &str) -> Option<String> {
+        let path = match permission {
+            "contents" => "contents".to_string(),
+            "pull_requests" => "pulls?per_page=1".to_string(),
+            "issues" => "issues?per_page=1".to_string(),
+            "actions" => "actions/runs?per_page=1".to_string(),
+            "statuses" => format!("commits/{}/status", encoded(self.branch.as_deref()?)),
+            _ => return None,
+        };
+        Some(format!("repos/{}/{}", self.repo, path))
+    }
+
+    fn probe(&self, api: &TokenApi, permission: Permission, role: Role) -> (Probe, String) {
+        let level = permission.level(role);
+        if level == "none" {
+            return (Probe::Unverified, UNPROVEN.to_string());
+        }
+        let can_probe = self.user == Some(200) && self.repository == Some(200) && self.is_private;
+        let probed = if !can_probe {
+            None
+        } else if permission.name == "metadata" {
+            self.repository
+        } else {
+            self.route(permission.name).and_then(|route| api.status(&route))
+        };
+        if is_denied(self.user) || is_denied(self.repository) || is_denied(probed) {
+            return (Probe::Fail, "A required authenticated read was denied".to_string());
+        }
+        // One that writes also reads, so this catches a token without the permission at all.
+        match (probed, level) {
+            (Some(200), "read") => (Probe::Pass, "Private-repository read capability verified".to_string()),
+            (Some(200), _) => (Probe::Unverified, "Private-repository read capability verified; the write grant is for the real test run to prove".to_string()),
+            _ => (Probe::Unverified, UNPROVEN.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tool_runtime::own_pr::Tool;
+
+    use super::*;
+    use crate::fake::{configured, done, same, Mac};
+
+    fn own(mac: &Mac, tool: Tool) -> Installation {
+        configured(mac, tool, &["acme/one"])
+    }
+
+    #[test]
+    fn says_how_to_store_the_secrets() {
+        let mac = Mac::new();
+        let row = done(own(&mac, Tool::SecureIt).enrollment("Dev", &mac.home()));
+        assert_eq!(row.status, Status::NeedsConfirmation);
+        let written = Json::Object(row.data.clone()).compact();
+        for expected in [
+            "security add-generic-password -U -s 'leanish-secure-it-acme-write' -a 'dev' -w",
+            "https://github.com/settings/personal-access-tokens/new?name=leanish-secure-it-write-acme&description=secure-it%20write%20token%20for%20acme%2C%20stored",
+            "&target_name=acme&expires_in=90&contents=write&pull_requests=write&issues=write&workflows=write&actions=read&statuses=read&metadata=read\"",
+            "&target_name=acme&expires_in=90&contents=read&pull_requests=read&actions=read&statuses=read&metadata=read\"",
+            "\"command\":\"security add-generic-password -s 'leanish-secure-it-acme-signing' -a 'dev' -w\"",
+        ] {
+            if !written.contains(expected) {
+                eprintln!("{} isn't in {}", expected, written);
+                panic!("it isn't there");
+            }
+        }
+        assert!(own(&mac, Tool::SecureIt).enrollment("no one", &mac.home()).is_err() && mac.ran().is_empty());
+    }
+
+    /// Each permission that isn't unverified, or the step and its message.
+    fn verified(mac: &Mac) -> String {
+        let row = done(own(mac, Tool::BumpIt).verify_tokens(mac, &mac.home()));
+        let all = Json::Object(row.data.clone());
+        assert!(!all.compact().contains("sentinel"));
+        let known: Vec<String> = all.get("permissions").unwrap().as_list().unwrap().iter().filter(|entry| entry.get("status").unwrap().as_text() != Some("unverified"))
+            .map(|entry| ["role", "permission", "status"].iter().map(|name| entry.get(name).unwrap().as_text().unwrap()).collect::<Vec<&str>>().join(" ")).collect();
+        format!("{}: {}", row.step, known.join(", "))
+    }
+
+    fn enrolled() -> Mac {
+        let mut mac = Mac::new();
+        mac.on("security find-generic-password -s leanish-bump-it-acme-write -w", 0, "sentinel-w\n").on("security find-generic-password -s leanish-bump-it-acme-read -w", 0, "sentinel-r\n");
+        mac.on("security find-generic-password -s leanish-bump-it-acme-signing -w", 0, &"ab".repeat(32));
+        mac.answer("https://api.github.com/user", 200, "{}").answer("https://api.github.com/repos/acme/one", 200, r#"{"private":true,"default_branch":"trunk"}"#);
+        mac
+    }
+
+    #[test]
+    fn verifies_what_reading_can() {
+        let mut mac = enrolled();
+        for path in ["contents", "pulls?per_page=1", "actions/runs?per_page=1", "commits/trunk/status"] {
+            mac.answer(&format!("https://api.github.com/repos/acme/one/{}", path), 200, "[]");
+        }
+        same(&verified(&mac), "permissions: write actions pass, write statuses pass, write metadata pass, read contents pass, read pull_requests pass, read actions pass, read statuses pass, read metadata pass");
+        mac.answer("https://api.github.com/repos/acme/one/contents", 403, "");
+        assert!(verified(&mac).starts_with("permissions: write contents fail, write actions pass"));
+        // Of a public one, reading proves nothing.
+        mac.answer("https://api.github.com/repos/acme/one", 200, r#"{"private":false}"#);
+        same(&verified(&mac), "permissions: ");
+        mac.answer("https://api.github.com/user", 401, "");
+        assert!(verified(&mac).starts_with("permissions: write contents fail, write pull_requests fail"));
+    }
+
+    #[test]
+    fn refuses_secrets_that_are_not_right() {
+        let mut mac = enrolled();
+        mac.on("security find-generic-password -s leanish-bump-it-acme-signing -w", 0, "sentinel");
+        same(&verified(&mac), "signing-key: ");
+        mac.on("security find-generic-password -s leanish-bump-it-acme-read -w", 0, "sentinel-w");
+        assert!(verified(&mac).starts_with("separation: write contents fail"));
+        mac.on("security find-generic-password -s leanish-bump-it-acme-read -w", 44, "");
+        assert!(verified(&mac).starts_with("keychain: write contents fail"));
+        assert!(mac.asked().is_empty());
+    }
+}

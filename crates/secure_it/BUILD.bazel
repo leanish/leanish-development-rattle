@@ -17,8 +17,6 @@ tested_library(
     foreign = True,
     test_modules = [
         "advisory_notice-tests",
-        "edit_verification-tests",
-        "editing-tests",
         "fake",
         "floor_checks-tests",
         "floor_gradle-tests",
@@ -54,5 +52,6 @@ tested_library(
         "selection-tests",
         "texts-tests",
         "unit_planning-tests",
+        "verify-tests",
     ],
 )

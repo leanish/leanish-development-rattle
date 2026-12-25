@@ -1,0 +1,315 @@
+//! Installs a release of this repository: its files at the tag's commit, and the programs that GitHub has for it. Earlier
+//! ones stay, to go back to, and one that was changed is refused, never repaired.
+
+use codec::sha2::{hex, sha256};
+use data::failure::{fail, Outcome};
+use data::json::Json;
+use pattern::pattern;
+use platform::files;
+use platform::paths;
+use platform::time;
+
+use crate::commands::Commands;
+use crate::contracts::{Row, Status};
+use crate::github::fields;
+use crate::github_release::{is_release_tag, Program, VerifiedRelease, PROGRAMS, RELEASE_REPOSITORY};
+use crate::installation::{is_file, is_folder};
+
+pattern!(COMMIT, r"^[a-f0-9]{40}$", "");
+pattern!(SHA256, r"^[a-f0-9]{64}$", "");
+pattern!(STAGING, r"^\.install-[0-9a-f-]{36}$", "");
+
+const SCHEMA: u64 = 1;
+
+/// Its programs, which git ignores.
+const PROGRAMS_FOLDER: &str = "programs";
+
+/// A release that's installed whole.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct InstalledRelease {
+    pub tag: String,
+    pub sha: String,
+    pub path: String,
+}
+
+impl InstalledRelease {
+    /// What a scheduled task runs.
+    pub fn batch_launcher(&self) -> String {
+        paths::join(&[&self.path, "local", "batch.sh"])
+    }
+
+    /// Runs one command of a tool.
+    pub fn tool_launcher(&self) -> String {
+        paths::join(&[&self.path, "local", "run.sh"])
+    }
+}
+
+/// The original's releases are in `releases`.
+fn releases_folder(home: &str) -> String {
+    paths::join(&[home, ".local", "share", "leanish", "rattle-releases"])
+}
+
+fn receipt_path(path: &str) -> String {
+    paths::join(&[path, ".git", "leanish-setup.json"])
+}
+
+fn program_path(path: &str, name: &str) -> String {
+    paths::join(&[path, PROGRAMS_FOLDER, name])
+}
+
+#[unconfined]
+fn require_folder(path: &str) -> Outcome<()> {
+    if is_folder(files::link_entry(path)?) { Ok(()) } else { fail("Release paths must be real directories, not symlinks or files".to_string()) }
+}
+
+impl Commands<'_> {
+    #[unconfined]
+    fn verify_checkout(&self, path: &str, tag: &str, sha: &str) -> Outcome<()> {
+        require_folder(path)?;
+        require_folder(&paths::join(&[path, ".git"]))?;
+        let head = self.git(path, &["rev-parse", "--verify", "HEAD^{commit}"], "Could not read release HEAD")?;
+        let tagged = self.git(path, &["rev-parse", "--verify", &format!("refs/tags/{}^{{commit}}", tag)], "Could not peel the checked-out release tag")?;
+        if head != sha || tagged != sha {
+            return fail("Existing release checkout has a different SHA; refusing to repair it".to_string());
+        }
+        if self.git(path, &["rev-parse", "--abbrev-ref", "HEAD"], "Could not verify detached release HEAD")? != "HEAD" {
+            return fail("Release checkout must have a detached HEAD; refusing to change its branch".to_string());
+        }
+        if !self.git(path, &["status", "--porcelain", "--untracked-files=all"], "Could not check release cleanliness")?.is_empty() {
+            return fail("Release checkout is dirty; refusing to overwrite local changes".to_string());
+        }
+        Ok(())
+    }
+
+    /// The release with this tag, as it was installed, without asking GitHub.
+    #[unconfined]
+    pub fn installed_release(&self, tag: &str, home: &str) -> Outcome<InstalledRelease> {
+        if !is_release_tag(tag) {
+            return fail("Select an installed vX.Y.Z release".to_string());
+        }
+        let path = paths::join(&[&releases_folder(home), tag]);
+        require_folder(&path)?;
+        require_folder(&paths::join(&[&path, ".git"]))?;
+        let Some(receipt) = receipt(&path)? else {
+            return fail("Installed release receipt is missing; run release installation first".to_string());
+        };
+        if receipt.tag != tag {
+            return fail("Release installation receipt does not match the release".to_string());
+        }
+        self.verify_checkout(&path, tag, &receipt.sha)?;
+        verify_programs(&path, &receipt.programs)?;
+        Ok(InstalledRelease { tag: receipt.tag, sha: receipt.sha, path })
+    }
+
+    #[unconfined]
+    pub fn install_release(&self, home: &str) -> Outcome<Row> {
+        let release = self.latest_release()?;
+        let root = releases_folder(home);
+        files::make_private_folders(&root)?;
+        require_folder(&root)?;
+        let lock = paths::join(&[&root, ".setup-lock"]);
+        if files::link_entry(&lock)?.is_some() {
+            return fail("Release installation is locked; check for a running or interrupted installer before removing .setup-lock".to_string());
+        }
+        files::write_new_private(&lock, b"")?;
+        let installed = self.install_in(&root, &release);
+        files::remove(&lock)?;
+        installed
+    }
+
+    #[unconfined]
+    fn install_in(&self, root: &str, release: &VerifiedRelease) -> Outcome<Row> {
+        remove_stale_staging(root)?;
+        let path = paths::join(&[root, &release.tag]);
+        if files::link_entry(&path)?.is_some() {
+            self.verify_checkout(&path, &release.tag, &release.sha)?;
+            if let Some(receipt) = receipt(&path)? {
+                if receipt != *release {
+                    return fail("Release installation receipt does not match the verified release".to_string());
+                }
+                verify_programs(&path, &receipt.programs)?;
+                return Ok(installed_row(release, &path, Status::AlreadyDone, "Verified installed release"));
+            }
+            self.install_programs(&path, release)?;
+            return Ok(installed_row(release, &path, Status::Changed, "Installed the programs in the verified checkout"));
+        }
+        let staging = paths::join(&[root, &format!(".install-{}", time::uuid()?)]);
+        let checkout = self.fetch(&staging, release).and_then(|_| self.install_programs(&staging, release)).and_then(|_| files::rename(&staging, &path));
+        files::remove(&staging)?;
+        checkout?;
+        Ok(installed_row(release, &path, Status::Changed, "Installed immutable stable release"))
+    }
+
+    #[unconfined]
+    fn fetch(&self, checkout: &str, release: &VerifiedRelease) -> Outcome<()> {
+        files::make_private_folders(checkout)?;
+        let reference = format!("refs/tags/{}", release.tag);
+        self.git(checkout, &["init", "--quiet"], "Could not initialize release checkout")?;
+        self.git(checkout, &["remote", "add", "origin", &format!("https://github.com/{}.git", RELEASE_REPOSITORY)], "Could not set release origin")?;
+        self.git(checkout, &["fetch", "--quiet", "--depth=1", "origin", &format!("{}:{}", reference, reference)], "Could not fetch release tag")?;
+        let fetched = self.git(checkout, &["rev-parse", "--verify", &format!("{}^{{commit}}", reference)], "Could not peel fetched release tag")?;
+        if fetched != release.sha {
+            return fail("Fetched release tag differs from GitHub's verified SHA".to_string());
+        }
+        self.git(checkout, &["checkout", "--quiet", "--detach", &release.sha], "Could not detach release checkout at the verified SHA")?;
+        self.verify_checkout(checkout, &release.tag, &release.sha)
+    }
+
+    /// The receipt comes last: without it, nothing counts as installed.
+    #[unconfined]
+    fn install_programs(&self, path: &str, release: &VerifiedRelease) -> Outcome<()> {
+        let folder = paths::join(&[path, PROGRAMS_FOLDER]);
+        files::remove(&folder)?;
+        files::make_private_folders(&folder)?;
+        let assets: Vec<String> = release.programs.iter().map(|program| program.asset()).collect();
+        let mut arguments = vec!["release", "download", release.tag.as_str(), "--repo", RELEASE_REPOSITORY, "--dir", folder.as_str()];
+        for asset in &assets {
+            arguments.extend(["--pattern", asset.as_str()]);
+        }
+        self.checked("gh", &arguments, "Could not download the release's programs; no installation marked complete")?;
+        for program in &release.programs {
+            files::rename(&paths::join(&[&folder, &program.asset()]), &program_path(path, program.name))?;
+            files::make_executable(&program_path(path, program.name))?;
+        }
+        verify_programs(path, &release.programs)?;
+        self.verify_checkout(path, &release.tag, &release.sha)?;
+        let programs = Json::Object(data::json::Object::of(release.programs.iter().map(|program| (program.name, Json::text(&program.sha256))).collect()));
+        let receipt = fields(vec![("schemaVersion", Json::whole(SCHEMA)), ("tag", Json::text(&release.tag)), ("sha", Json::text(&release.sha)), ("programs", programs)]);
+        files::write_new_private(&receipt_path(path), format!("{}\n", receipt.compact()).as_bytes())
+    }
+}
+
+fn installed_row(release: &VerifiedRelease, path: &str, status: Status, message: &str) -> Row {
+    Row::new("release", "checkout", status, message).with(vec![("tag", Json::text(&release.tag)), ("sha", Json::text(&release.sha)), ("path", Json::text(path))])
+}
+
+#[unconfined]
+fn verify_programs(path: &str, programs: &[Program]) -> Outcome<()> {
+    for program in programs {
+        let own = program_path(path, program.name);
+        if !is_file(files::link_entry(&own)?) || hex(&sha256(&files::read(&own)?)) != program.sha256 {
+            return fail(format!("The release's {} program isn't the one that was published; refusing to run or repair it", program.name));
+        }
+    }
+    Ok(())
+}
+
+/// What was installed at `path`; nothing if that never ended.
+#[unconfined]
+fn receipt(path: &str) -> Outcome<Option<VerifiedRelease>> {
+    let place = receipt_path(path);
+    let entry = files::link_entry(&place)?;
+    if entry.is_none() {
+        return Ok(None);
+    }
+    if !is_file(entry) {
+        return fail("Release installation receipt must be a regular file".to_string());
+    }
+    match Json::parse(&files::read_text(&place)?).ok().and_then(|saved| receipt_of(&saved)) {
+        Some(receipt) => Ok(Some(receipt)),
+        None => fail("Release installation receipt is unreadable".to_string()),
+    }
+}
+
+fn receipt_of(saved: &Json) -> Option<VerifiedRelease> {
+    let text = |keys: &[&str]| saved.dig(keys).and_then(|value| value.as_text()).map(|value| value.to_string());
+    let (tag, sha) = (text(&["tag"])?, text(&["sha"])?);
+    if saved.get("schemaVersion")?.as_whole() != Some(SCHEMA) || !COMMIT.test(&sha) {
+        return None;
+    }
+    let mut programs = Vec::new();
+    for name in PROGRAMS {
+        programs.push(Program { name, sha256: text(&["programs", name]).filter(|sha256| SHA256.test(sha256))? });
+    }
+    Some(VerifiedRelease { tag, sha, programs })
+}
+
+/// What an installer that was killed left. Only one runs at a time, and it's this one.
+#[unconfined]
+fn remove_stale_staging(root: &str) -> Outcome<()> {
+    for name in files::names(root)? {
+        let path = paths::join(&[root, &name]);
+        if STAGING.test(&name) && is_folder(files::link_entry(&path)?) {
+            files::remove(&path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, same, Mac};
+
+    #[test]
+    fn installs_a_release_once() {
+        let mut mac = Mac::new();
+        let sha = mac.publish("v1.2.0");
+        let commands = Commands { machine: &mac };
+        let row = done(commands.install_release(&mac.home()));
+        assert_eq!((row.status, row.message.as_str()), (Status::Changed, "Installed immutable stable release"));
+        let release = done(commands.installed_release("v1.2.0", &mac.home()));
+        assert_eq!((release.sha.as_str(), release.path.as_str()), (sha.as_str(), mac.file(".local/share/leanish/rattle-releases/v1.2.0").as_str()));
+        same(&done(files::read_text(&paths::join(&[&release.path, "programs/setup"]))), "the setup program");
+        assert!(is_file(done(files::entry(&release.batch_launcher()))));
+        assert_eq!(done(commands.install_release(&mac.home())).status, Status::AlreadyDone);
+        assert_eq!(done(files::names(&releases_folder(&mac.home()))).len(), 1);
+    }
+
+    #[test]
+    fn finishes_what_was_interrupted() {
+        let mut mac = Mac::new();
+        mac.publish("v1.2.0");
+        let commands = Commands { machine: &mac };
+        done(commands.install_release(&mac.home()));
+        let release = done(commands.installed_release("v1.2.0", &mac.home()));
+        done(files::remove(&receipt_path(&release.path)));
+        done(files::remove(&paths::join(&[&release.path, "programs"])));
+        let stale = mac.file(".local/share/leanish/rattle-releases/.install-00000000-0000-4000-8000-000000000000");
+        done(files::make_folders(&stale));
+        assert!(commands.installed_release("v1.2.0", &mac.home()).is_err());
+        same(&done(commands.install_release(&mac.home())).message, "Installed the programs in the verified checkout");
+        assert!(done(files::entry(&stale)).is_none());
+        done(commands.installed_release("v1.2.0", &mac.home()));
+    }
+
+    #[test]
+    fn refuses_a_changed_installation() {
+        let mut mac = Mac::new();
+        mac.publish("v1.2.0");
+        let commands = Commands { machine: &mac };
+        done(commands.install_release(&mac.home()));
+        let path = mac.file(".local/share/leanish/rattle-releases/v1.2.0");
+        let refused = |message: &str| {
+            same(commands.installed_release("v1.2.0", &mac.home()).unwrap_err().message(), message);
+            same(commands.install_release(&mac.home()).err().unwrap().message(), message);
+        };
+        let program = paths::join(&[&path, "programs/bump-it"]);
+        let own = done(files::read(&program));
+        done(files::write(&program, b"another"));
+        refused("The release's bump-it program isn't the one that was published; refusing to run or repair it");
+        done(files::write(&program, &own));
+        done(files::write(&paths::join(&[&path, "new"]), b""));
+        refused("Release checkout is dirty; refusing to overwrite local changes");
+        done(files::remove(&paths::join(&[&path, "new"])));
+        done(files::write(&receipt_path(&path), b"{}"));
+        refused("Release installation receipt is unreadable");
+        done(files::rename(&path, &mac.file("moved")));
+        done(files::link(&mac.file("moved"), &path));
+        refused("Release paths must be real directories, not symlinks or files");
+        same(commands.installed_release("v1.2.0-rc.1", &mac.home()).unwrap_err().message(), "Select an installed vX.Y.Z release");
+    }
+
+    #[test]
+    fn leaves_nothing_behind_when_it_fails() {
+        let mut mac = Mac::new();
+        mac.publish("v1.2.0");
+        mac.program_text = "tampered";
+        let commands = Commands { machine: &mac };
+        same(commands.install_release(&mac.home()).err().unwrap().message(), "The release's bump-it program isn't the one that was published; refusing to run or repair it");
+        let root = releases_folder(&mac.home());
+        assert!(done(files::names(&root)).is_empty());
+        done(files::write(&paths::join(&[&root, ".setup-lock"]), b""));
+        assert!(commands.install_release(&mac.home()).err().unwrap().message().starts_with("Release installation is locked"));
+    }
+}

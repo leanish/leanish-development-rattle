@@ -1,0 +1,179 @@
+//! Which release to install, as GitHub publishes it. Only an immutable one is good: neither its tag nor its programs can
+//! change later.
+
+use std::cmp::Ordering;
+
+use data::failure::{fail, Outcome};
+use data::json::Json;
+use pattern::pattern;
+use versions::npm;
+
+use crate::commands::Commands;
+use crate::github::{commit_at, text_at};
+
+pub const RELEASE_REPOSITORY: &str = "leanish/leanish-development-rattle";
+/// The programs that a Mac needs. The gate runs in CI, which gets its own.
+pub const PROGRAMS: [&str; 3] = ["bump-it", "secure-it", "setup"];
+/// Rattle's programs only run there.
+const PLATFORM: &str = "x86_64-linux";
+/// A tag that names a tag that names a tag...
+const MOST_TAGS: usize = 10;
+
+pattern!(TAG, r"^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$", "");
+pattern!(DIGEST, r"^sha256:([0-9a-f]{64})$", "");
+
+pub fn is_release_tag(value: &str) -> bool {
+    TAG.test(value) && npm::valid(version_of(value)).is_some()
+}
+
+fn version_of(tag: &str) -> &str {
+    tag.strip_prefix('v').unwrap_or(tag)
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Program {
+    pub name: &'static str,
+    pub sha256: String,
+}
+
+impl Program {
+    /// Its file's name in the release.
+    pub fn asset(&self) -> String {
+        asset_of(self.name)
+    }
+}
+
+fn asset_of(program: &str) -> String {
+    format!("{}-{}", program, PLATFORM)
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct VerifiedRelease {
+    pub tag: String,
+    pub sha: String,
+    pub programs: Vec<Program>,
+}
+
+impl Commands<'_> {
+    fn api(&self, arguments: &[&str], message: &str) -> Outcome<Json> {
+        let mut all = vec!["api", "--hostname", "github.com", "--method", "GET"];
+        all.extend(arguments);
+        match Json::parse(&self.checked("gh", &all, message)?) {
+            Ok(found) => Ok(found),
+            Err(_) => fail("GitHub returned invalid JSON".to_string()),
+        }
+    }
+
+    /// The highest version, which may not be the last one published: a fix of an older line can come later.
+    pub fn latest_release(&self) -> Outcome<VerifiedRelease> {
+        let path = format!("repos/{}/releases?per_page=100", RELEASE_REPOSITORY);
+        let pages = self.api(&["--paginate", "--slurp", &path], "Could not read GitHub releases; check gh login and network")?;
+        let pages: Option<Vec<&Vec<Json>>> = pages.as_list().and_then(|pages| pages.iter().map(|page| page.as_list()).collect());
+        let Some(pages) = pages else {
+            return fail("GitHub returned invalid release pages".to_string());
+        };
+        let mut latest: Option<(&str, &Json)> = None;
+        for release in pages.into_iter().flatten() {
+            let flag = |name: &str| release.get(name).and_then(|flag| flag.as_bool());
+            let (Some(is_draft), Some(is_prerelease), Some(tag)) = (flag("draft"), flag("prerelease"), release.get("tag_name").and_then(|tag| tag.as_text())) else {
+                return fail("GitHub returned incomplete release metadata".to_string());
+            };
+            // A candidate's tag doesn't count even if whoever published it forgot to say that it's one.
+            if is_draft || is_prerelease || !is_release_tag(tag) {
+                continue;
+            }
+            if latest.is_none_or(|(highest, _)| npm::compare(version_of(tag), version_of(highest)) == Some(Ordering::Greater)) {
+                latest = Some((tag, release));
+            }
+        }
+        let Some((tag, release)) = latest else {
+            return fail("No stable GitHub release is published".to_string());
+        };
+        if release.get("immutable") != Some(&Json::Bool(true)) {
+            return fail("The newest stable release is not immutable; refusing an older fallback".to_string());
+        }
+        Ok(VerifiedRelease { tag: tag.to_string(), sha: self.tag_commit(tag)?, programs: programs_of(release)? })
+    }
+
+    /// The commit that a tag names in the end.
+    fn tag_commit(&self, tag: &str) -> Outcome<String> {
+        let mut found = self.api(&[&format!("repos/{}/git/ref/tags/{}", RELEASE_REPOSITORY, tag)], "Could not resolve the release tag")?;
+        if text_at(&found, &["ref"])? != format!("refs/tags/{}", tag) {
+            return fail("GitHub returned a different release tag".to_string());
+        }
+        for _ in 0..MOST_TAGS {
+            let sha = commit_at(&found, &["object", "sha"])?;
+            match text_at(&found, &["object", "type"])? {
+                "commit" => return Ok(sha),
+                "tag" => {}
+                _ => return fail("Release tag does not resolve to a commit".to_string()),
+            }
+            found = self.api(&[&format!("repos/{}/git/tags/{}", RELEASE_REPOSITORY, sha)], "Could not peel the release tag")?;
+            if commit_at(&found, &["sha"])? != sha {
+                return fail("GitHub returned a different annotated tag".to_string());
+            }
+        }
+        fail("Release tag exceeds the annotation depth limit".to_string())
+    }
+}
+
+/// The programs, with the hashes that GitHub took of them.
+fn programs_of(release: &Json) -> Outcome<Vec<Program>> {
+    let none = Vec::new();
+    let assets = release.get("assets").and_then(|assets| assets.as_list()).unwrap_or(&none);
+    let mut programs = Vec::new();
+    for name in PROGRAMS {
+        let asset = assets.iter().find(|asset| asset.get("name").and_then(|own| own.as_text()) == Some(asset_of(name).as_str()));
+        let digest = asset.and_then(|asset| asset.get("digest")).and_then(|digest| digest.as_text()).and_then(|digest| DIGEST.exec(digest));
+        match digest {
+            Some(digest) => programs.push(Program { name, sha256: digest.group_or_empty(1).to_string() }),
+            None => return fail(format!("The release has no {} with a SHA-256", asset_of(name))),
+        }
+    }
+    Ok(programs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{done, release_json, same, Mac};
+
+    const SHA: &str = "1111111111111111111111111111111111111111";
+    const OTHER: &str = "2222222222222222222222222222222222222222";
+
+    fn latest(releases: &[String], answers: &[String]) -> Outcome<VerifiedRelease> {
+        let mut mac = Mac::new();
+        mac.on_next("gh", 0, &format!("[[{}],[]]", releases.join(",")));
+        for answer in answers {
+            mac.on_next("gh", 0, answer);
+        }
+        Commands { machine: &mac }.latest_release()
+    }
+
+    fn reference(tag: &str, kind: &str, sha: &str) -> String {
+        format!(r#"{{"ref":"refs/tags/{}","object":{{"type":"{}","sha":"{}"}}}}"#, tag, kind, sha)
+    }
+
+    #[test]
+    fn takes_the_highest_stable_release() {
+        let releases = [release_json("v1.9.0", ""), release_json("v1.10.0", ""), release_json("v1.2.9", ""), release_json("v2.0.0-rc.1", ""), release_json("v3.0.0", r#","draft":true"#), release_json("v4.0.0", r#","prerelease":true"#)];
+        let peeled = format!(r#"{{"sha":"{}","object":{{"type":"commit","sha":"{}"}}}}"#, OTHER, SHA);
+        let found = done(latest(&releases, &[reference("v1.10.0", "tag", OTHER), peeled]));
+        assert_eq!((found.tag.as_str(), found.sha.as_str(), found.programs.len()), ("v1.10.0", SHA, 3));
+        same(&found.programs[0].asset(), "bump-it-x86_64-linux");
+    }
+
+    #[test]
+    fn refuses_what_could_change() {
+        let refused = |releases: &[String], answers: &[String], message: &str| same(latest(releases, answers).unwrap_err().message(), message);
+        refused(&[], &[], "No stable GitHub release is published");
+        refused(&[release_json("v1.0.0", ""), release_json("v2.0.0", r#","immutable":false"#)], &[], "The newest stable release is not immutable; refusing an older fallback");
+        refused(&["{}".to_string()], &[], "GitHub returned incomplete release metadata");
+        let own = [release_json("v1.0.0", "")];
+        refused(&own, &[reference("v1.0.1", "commit", SHA)], "GitHub returned a different release tag");
+        refused(&own, &[reference("v1.0.0", "tree", SHA)], "Release tag does not resolve to a commit");
+        refused(&own, &[reference("v1.0.0", "tag", SHA), format!(r#"{{"sha":"{}"}}"#, OTHER)], "GitHub returned a different annotated tag");
+        refused(&own, &[], "Could not resolve the release tag");
+        refused(&[release_json("v1.0.0", r#","assets":[]"#)], &[reference("v1.0.0", "commit", SHA)], "The release has no bump-it-x86_64-linux with a SHA-256");
+    }
+}

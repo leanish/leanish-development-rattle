@@ -88,6 +88,12 @@ pub fn make_executable(path: &str) -> Outcome<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|error| failure(&error, "chmod", path))
 }
 
+/// Lets nobody else read or write the file.
+#[unconfined]
+pub fn make_private(path: &str) -> Outcome<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| failure(&error, "chmod", path))
+}
+
 /// What is at `path`, past any links; nothing when there's nothing.
 #[unconfined]
 pub fn entry(path: &str) -> Outcome<Option<Entry>> {

@@ -1,0 +1,123 @@
+//! What the commands say: a line of JSON for each check, never with a program's output or a credential.
+
+use std::sync::Mutex;
+
+use data::json::{Json, Object};
+use gate::cli::Console;
+
+/// Wrong arguments.
+pub const USAGE_ERROR: i32 = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Status {
+    Changed,
+    AlreadyDone,
+    Blocked,
+    /// A person has to choose, or do something.
+    NeedsConfirmation,
+}
+
+impl Status {
+    fn name(self) -> &'static str {
+        match self {
+            Status::Changed => "changed",
+            Status::AlreadyDone => "already-done",
+            Status::Blocked => "blocked",
+            Status::NeedsConfirmation => "needs-confirmation",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Row {
+    pub command: &'static str,
+    pub step: String,
+    pub status: Status,
+    pub message: String,
+    pub data: Object,
+}
+
+impl Row {
+    pub fn new(command: &'static str, step: &str, status: Status, message: &str) -> Row {
+        Row { command, step: step.to_string(), status, message: message.to_string(), data: Object::new() }
+    }
+
+    pub fn with(self, fields: Vec<(&str, Json)>) -> Row {
+        Row { data: Object::of(fields), ..self }
+    }
+
+    fn line(&self) -> String {
+        let mut fields = vec![
+            ("schemaVersion", Json::count(1)),
+            ("command", Json::text(self.command)),
+            ("step", Json::text(&self.step)),
+            ("status", Json::text(self.status.name())),
+            ("message", Json::text(&self.message)),
+        ];
+        if !self.data.is_empty() {
+            fields.push(("data", Json::Object(self.data.clone())));
+        }
+        Json::Object(Object::of(fields)).compact()
+    }
+}
+
+/// Where the rows go. Each is written as soon as it's known, so that a later failure can't hide it.
+#[derive(Drop)]
+pub struct Rows<'a> {
+    console: &'a dyn Console,
+    statuses: Mutex<Vec<Status>>,
+}
+
+impl<'a> Rows<'a> {
+    pub fn new(console: &'a dyn Console) -> Rows<'a> {
+        Rows { console, statuses: Mutex::new(Vec::new()) }
+    }
+
+    pub fn add(&self, row: Row) {
+        self.statuses.lock().push(row.status);
+        self.console.print(&row.line());
+    }
+
+    pub fn len(&self) -> usize {
+        self.statuses.lock().len()
+    }
+
+    /// What's blocked wins over what waits for a person.
+    pub fn exit_code(&self) -> i32 {
+        let statuses = self.statuses.lock();
+        if statuses.contains(&Status::Blocked) {
+            1
+        } else if statuses.contains(&Status::NeedsConfirmation) {
+            2
+        } else {
+            0
+        }
+    }
+}
+
+pub fn texts(values: &[String]) -> Json {
+    Json::List(values.iter().map(|value| Json::text(value)).collect())
+}
+
+pub fn optional(value: Option<&str>) -> Json {
+    value.map_or(Json::Null, |value| Json::text(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::Lines;
+
+    #[test]
+    fn writes_a_line_for_each_row() {
+        let lines = Lines::new();
+        let rows = Rows::new(&lines);
+        assert_eq!(rows.exit_code(), 0);
+        rows.add(Row::new("doctor", "npm", Status::AlreadyDone, "fine"));
+        rows.add(Row::new("doctor", "agent", Status::NeedsConfirmation, "choose").with(vec![("usable", Json::count(2))]));
+        assert_eq!(rows.exit_code(), 2);
+        rows.add(Row::new("doctor", "git", Status::Blocked, "old"));
+        assert_eq!((rows.exit_code(), rows.len()), (1, 3));
+        assert_eq!(lines.text(1), r#"{"schemaVersion":1,"command":"doctor","step":"agent","status":"needs-confirmation","message":"choose","data":{"usable":2}}"#);
+    }
+}
