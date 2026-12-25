@@ -3,6 +3,7 @@ import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout } from "node:timers/promises";
 
 import { commandRunner, containerArguments, frame, frameReader, onDisk } from "../../local/helper.mjs";
 
@@ -74,7 +75,7 @@ test("talks with a command", async () => {
   assert.equal(textOf(1, "output"), "got one\nover\n");
 });
 
-test("ends all that a command started", async () => {
+test("ends all that a command started", { timeout: 20_000 }, async () => {
   const { runner, until, run, textOf } = started();
   run(1, "sleep 60 >/dev/null 2>&1 & echo $!", { isAlone: true });
   await until((one) => one.event === "closed");
@@ -88,7 +89,8 @@ test("ends all that a command started", async () => {
   await until(() => textOf(2, "output").includes("\n"));
   runner.killAll();
   await until((one) => one.id === 2 && one.event === "closed");
-  assert.ok(!isRunning(Number(textOf(2, "output"))));
+  // A killed orphan still counts until the system collects it.
+  while (isRunning(Number(textOf(2, "output")))) await setTimeout(10);
 });
 
 test("does on the disk what it's asked", () => {
