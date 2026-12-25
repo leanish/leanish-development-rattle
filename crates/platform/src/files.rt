@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use data::failure::{fail, Failure, Outcome};
 
-use crate::{paths, time};
+use crate::{paths, process, time};
 
 const NO_SUCH_FILE: i32 = 2;
 /// Something on the way to the file isn't a folder, so there's no such file either.
@@ -205,7 +205,7 @@ pub fn remove(path: &str) -> Outcome<()> {
 /// The folder for temporary files, with links followed.
 #[unconfined]
 pub fn temporary_root() -> Outcome<String> {
-    real_path(&std::env::var("TMPDIR").unwrap_or("/tmp".to_string()))
+    real_path(process::own_environment().get("TMPDIR").map_or("/tmp", |folder| folder.as_str()))
 }
 
 /// A new folder of its own, removed when this is dropped.

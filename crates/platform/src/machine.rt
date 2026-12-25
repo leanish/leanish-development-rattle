@@ -48,10 +48,12 @@ impl Running for Child {
         Child::next_event(self, deadline)
     }
 
+    #[unconfined]
     fn write(&mut self, bytes: &[u8]) {
         Child::write(self, bytes);
     }
 
+    #[unconfined]
     fn close_input(&mut self) {
         Child::close_input(self);
     }
@@ -95,11 +97,13 @@ pub struct ThisMachine {
 }
 
 impl ThisMachine {
+    #[unconfined]
     pub fn new() -> ThisMachine {
         ThisMachine { environment: process::own_environment() }
     }
 
     /// One whose programs don't get the variable `name`, and what it says.
+    #[unconfined]
     pub fn without(name: &str) -> (ThisMachine, Option<String>) {
         let mut environment = process::own_environment();
         let value = environment.remove(name);

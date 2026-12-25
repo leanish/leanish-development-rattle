@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use data::failure::{fail, Outcome};
 
 use crate::paths;
-use crate::process::{self, Command, Environment, Event};
+use crate::process::{Command, Environment, Event};
 
 unsafe extern "C" {
     safe fn leanish_start(request: &[u8], arguments: usize, input: c_int, output: c_int, errors: c_int, alone: c_int, pid: &mut c_int) -> c_int;
@@ -69,16 +69,12 @@ pub struct Child {
 }
 
 #[unconfined]
-pub fn start(command: &Command) -> Outcome<Child> {
-    let environment = match &command.environment {
-        Some(environment) => environment.clone(),
-        None => process::own_environment(),
-    };
+pub fn start(command: &Command, environment: &Environment) -> Outcome<Child> {
     let (Ok((input_reader, input)), Ok((output, output_writer)), Ok((errors, errors_writer))) = (io::pipe(), io::pipe(), io::pipe()) else {
         return fail("no pipe could be opened".to_string());
     };
     let files = [input_reader.as_raw_fd(), output_writer.as_raw_fd(), errors_writer.as_raw_fd()];
-    let pid = spawn(command, &environment, files)?;
+    let pid = spawn(command, environment, files)?;
     let watch = leanish_watch(pid);
     if watch < 0 {
         leanish_kill(pid);
@@ -214,6 +210,19 @@ pub fn kill_groups() {
 #[unconfined]
 pub fn end_by(number: i32) {
     leanish_end_by(number);
+}
+
+/// Whether `pipe` has something before `deadline`.
+#[unconfined]
+pub fn is_readable(pipe: &PipeReader, deadline: Option<Instant>) -> bool {
+    loop {
+        if leanish_ready(NO_FILE, pipe.as_raw_fd(), NO_FILE, NO_FILE, milliseconds_to(deadline)) & OUTPUT_READY != 0 {
+            return true;
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return false;
+        }
+    }
 }
 
 /// What a pipe has, or nothing at its end, where it's closed.

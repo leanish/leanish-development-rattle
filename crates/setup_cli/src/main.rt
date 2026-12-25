@@ -3,6 +3,7 @@
 
 use gate::cli::Console;
 use platform::machine::ThisMachine;
+use platform::process;
 use setup::cli::run;
 
 #[derive(Drop)]
@@ -11,7 +12,7 @@ struct Terminal;
 impl Console for Terminal {
     #[unconfined]
     fn print(&self, line: &str) {
-        println!("{}", line);
+        process::print(line);
     }
 
     #[unconfined]
@@ -22,7 +23,7 @@ impl Console for Terminal {
 
 #[unconfined]
 fn main() {
+    let current = process::own_directory().unwrap_or("/".to_string());
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let current = std::env::current_dir().map_or("/".to_string(), |folder| folder.to_string_lossy().to_string());
     std::process::exit(run(&arguments, &current, &ThisMachine::new(), &Terminal));
 }

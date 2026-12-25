@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish the proved program as a prerelease, for toolchain/PROGRAM to pin.
+        description: Publish the proved programs as a prerelease, for toolchain/PROGRAMS to pin.
         type: boolean
         default: false
 
@@ -94,17 +94,44 @@ jobs:
           # Bazel ends with 4 when there are no tests, which is so for a crate that has none.
           bazel test --disk_cache="$HOME/bazel-disk" "//crates/$CRATE/..." || [ $? -eq 4 ]
 
+      - name: Name the program
+        id: program
+        run: |
+          case "$CRATE" in
+            supply_chain | bump_it_cli | secure_it_cli | setup_cli) ;;
+            *) exit 0 ;;
+          esac
+          name=${CRATE%_cli}
+          name=${name//_/-}-x86_64-linux
+          cp "bazel-bin/crates/$CRATE/$CRATE" "$RUNNER_TEMP/$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+        env:
+          CRATE: ${{ matrix.crate }}
+
       - name: Keep the program
-        if: matrix.crate == 'supply_chain'
+        if: steps.program.outputs.name != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: supply-chain-x86_64-linux
-          path: bazel-bin/crates/supply_chain/supply_chain
+          name: ${{ steps.program.outputs.name }}
+          path: ${{ runner.temp }}/${{ steps.program.outputs.name }}
           if-no-files-found: error
 
-  # Adopters run this file, so it's published only after every crate is proved.
+  local:
+    name: What runs on a Mac
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the scripts
+        run: node --test 'tests/local/*.test.mjs'
+
+  # Adopters run these files, so they're published only after every crate is proved.
   publish:
-    needs: crate
+    needs: [crate, local]
     if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
@@ -112,13 +139,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: supply-chain-x86_64-linux
+          pattern: '*-x86_64-linux'
+          merge-multiple: true
 
-      - name: Publish the program
+      - name: Publish the programs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mv supply_chain supply-chain-x86_64-linux
-          sha256sum supply-chain-x86_64-linux | tee -a "$GITHUB_STEP_SUMMARY"
-          gh release create "supply-chain-${GITHUB_SHA:0:12}" supply-chain-x86_64-linux --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-            --title "supply-chain ${GITHUB_SHA:0:12}" --notes "The gate's program, built from $GITHUB_SHA after its proofs and tests passed."
+          programs=(bump-it-x86_64-linux secure-it-x86_64-linux setup-x86_64-linux supply-chain-x86_64-linux)
+          sha256sum "${programs[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          gh release create "programs-${GITHUB_SHA:0:12}" "${programs[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Programs of ${GITHUB_SHA:0:12}" --notes "Built from $GITHUB_SHA after its proofs and tests passed."

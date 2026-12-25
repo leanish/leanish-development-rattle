@@ -26,6 +26,7 @@ tested_library(
         "http-tests",
         "paths-tests",
         "process-tests",
+        "remote-tests",
         "time-tests",
         "work-tests",
     ],

@@ -5,15 +5,35 @@ use std::time::{Duration, Instant};
 
 use data::failure::{fail, Outcome};
 
-use crate::direct;
-
-pub use crate::direct::{end_by, hold_endings, kill_groups, next_ending, Child};
+use crate::{direct, remote};
 
 pub type Environment = BTreeMap<String, String>;
 
 /// The variables this program was started with.
+#[unconfined]
 pub fn own_environment() -> Environment {
+    if let Some(hello) = remote::hello() {
+        return hello.environment.clone();
+    }
     std::env::vars_os().map(|(name, value)| (name.to_string_lossy().to_string(), value.to_string_lossy().to_string())).collect()
+}
+
+/// The folder this program was started in.
+#[unconfined]
+pub fn own_directory() -> Option<String> {
+    match remote::hello() {
+        Some(hello) => Some(hello.directory.clone()),
+        None => std::env::current_dir().ok().map(|folder| folder.to_string_lossy().to_string()),
+    }
+}
+
+/// Writes a line on the standard output, which is something else in a container.
+#[unconfined]
+pub fn print(line: &str) {
+    match remote::hello() {
+        Some(_) => remote::print(line),
+        None => println!("{}", line),
+    }
 }
 
 /// Credentials that no tool the gate runs needs.
@@ -113,10 +133,107 @@ pub enum Event {
     Closed,
 }
 
+/// A running program: a child of this one, or outside its container.
+#[derive(Drop)]
+pub enum Child {
+    Here(direct::Child),
+    Outside(remote::Child),
+}
+
 /// Starts `command`, whose time limit is up to the caller.
 #[unconfined]
 pub fn start(command: &Command) -> Outcome<Child> {
-    direct::start(command)
+    let environment = match &command.environment {
+        Some(environment) => environment.clone(),
+        None => own_environment(),
+    };
+    Ok(match remote::hello() {
+        Some(_) => Child::Outside(remote::start(command, &environment)?),
+        None => Child::Here(direct::start(command, &environment)?),
+    })
+}
+
+impl Child {
+    /// The next event, or nothing when none comes before `deadline`.
+    #[unconfined]
+    pub fn next_event(&mut self, deadline: Option<Instant>) -> Option<Event> {
+        match self {
+            Child::Here(child) => child.next_event(deadline),
+            Child::Outside(child) => child.next_event(deadline),
+        }
+    }
+
+    /// Kills it, if it's still running, and its group if it has one of its own.
+    #[unconfined]
+    pub fn kill(&self) {
+        match self {
+            Child::Here(child) => child.kill(),
+            Child::Outside(child) => child.kill(),
+        }
+    }
+
+    /// Adds to its input, which must have been kept open.
+    #[unconfined]
+    pub fn write(&mut self, bytes: &[u8]) {
+        match self {
+            Child::Here(child) => child.write(bytes),
+            Child::Outside(child) => child.write(bytes),
+        }
+    }
+
+    /// Nothing more comes after what was already given.
+    #[unconfined]
+    pub fn close_input(&mut self) {
+        match self {
+            Child::Here(child) => child.close_input(),
+            Child::Outside(child) => child.close_input(),
+        }
+    }
+
+    /// Kills whatever it left running in its group, and waits until that's gone. Only for one that has ended.
+    #[unconfined]
+    pub fn end_group(&mut self) {
+        match self {
+            Child::Here(child) => child.end_group(),
+            Child::Outside(child) => child.end_group(),
+        }
+    }
+}
+
+/// Keeps the signals that ask this program to end, for `next_ending`. It must come before any thread is started.
+#[unconfined]
+pub fn hold_endings() {
+    if remote::hello().is_none() {
+        direct::hold_endings();
+    }
+}
+
+/// Waits until this program is asked to end, and gives the signal's number.
+#[unconfined]
+pub fn next_ending() -> i32 {
+    match remote::hello() {
+        Some(_) => remote::next_ending(),
+        None => direct::next_ending(),
+    }
+}
+
+/// Kills the running groups, which don't get the terminal's Ctrl-C.
+#[unconfined]
+pub fn kill_groups() {
+    match remote::hello() {
+        Some(_) => remote::kill_groups(),
+        None => direct::kill_groups(),
+    }
+}
+
+/// Ends this program as the signal would have.
+#[unconfined]
+pub fn end_by(number: i32) {
+    if remote::hello().is_some() {
+        // A container's first program can't be ended by its own signal; the helper is told by the code.
+        std::process::exit(ENDED_BY_SIGNAL.saturating_add(number));
+    }
+    direct::end_by(number);
 }
 
 /// Runs `command` to its end. An exit code is never a failure here; not starting is.

@@ -8,5 +8,6 @@ pub mod http;
 pub mod machine;
 pub mod paths;
 pub mod process;
+mod remote;
 pub mod time;
 pub mod work;

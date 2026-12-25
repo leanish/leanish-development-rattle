@@ -317,7 +317,7 @@ struct Terminal;
 impl Console for Terminal {
     #[unconfined]
     fn print(&self, line: &str) {
-        println!("{}", line);
+        process::print(line);
     }
 
     #[unconfined]
