@@ -1,1 +1,23 @@
-{ "releaseAge": [{ "package": "hono", "version": "4.13.27", "advisory": "GHSA-fchq-xxfc-3c5m", "reason": "tries the cooldown", "expires": "2027-01-15" }] }
+{
+  "releaseAge": [
+    {
+      "package": "hono",
+      "version": "4.13.27",
+      "advisory": "GHSA-fchq-xxfc-3c5m",
+      "reason": "tries the cooldown",
+      "expires": "2027-01-15"
+    }
+  ],
+  "vulnerabilities": [
+    {
+      "package": "hono",
+      "version": "4.13.27",
+      "id": "GHSA-fp85-3h2p-83r3",
+      "paths": [
+        "node_modules/hono"
+      ],
+      "reason": "tries the cooldown",
+      "expires": "2027-01-15"
+    }
+  ]
+}
