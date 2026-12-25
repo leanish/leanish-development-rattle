@@ -1,3 +1,0 @@
-#!/bin/bash
-# The real git, with acme/widget at @FOLDER@.
-exec @GIT@ -c "url.file://@FOLDER@/widget.git.insteadOf=https://github.com/acme/widget.git" "$@"

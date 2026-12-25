@@ -1,7 +1,0 @@
-#![targets("x86_64-linux")]
-//! Digests, base64 and gzip.
-
-pub mod base64;
-pub mod gzip;
-mod inflate;
-pub mod sha2;

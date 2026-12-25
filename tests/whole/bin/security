@@ -1,8 +1,0 @@
-#!/bin/bash
-# The Keychain, with test values for the tools' own items.
-case " $* " in
-*" whole-signing "*) printf '%064d\n' 7 ;;
-*" whole-write "*) echo synthetic-write-token ;;
-*" whole-read "*) echo synthetic-read-token ;;
-*) exec /usr/bin/security "$@" ;;
-esac

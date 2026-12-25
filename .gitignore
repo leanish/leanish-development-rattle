@@ -1,7 +1,3 @@
-/build/
-/.toolchain/
-.DS_Store
-.idea/
-/rattle-source
-/bazel-*
-/programs/
+node_modules
+.gradle
+build
