@@ -65,6 +65,8 @@ pub trait PeerSources {
     /// The breaks of the publisher's identity. For a planned move, `replaced` has the locations of every copy
     /// that the planned moves replace together. A companion only moves its own.
     fn identity(&self, name: &str, from: &str, to: &str, replaced: Option<&[String]>) -> Outcome<Vec<String>>;
+    /// The advisory groups that a planned target may bring to `locations`, because exceptions cover them there.
+    fn excepted(&self, name: &str, version: &str, locations: &[String], snapshot: &Snapshot) -> Outcome<Vec<String>>;
     fn line(&self, name: &str, version: &str) -> Outcome<String>;
     fn is_trusted(&self, name: &str) -> bool;
     /// The young version that the fixes among `anchors` force on this copy.
@@ -412,7 +414,7 @@ fn allowed_versions(node: &Node, anchors: &[&PeerMove], moves: &[PeerMove], snap
         replaced = Some(moves.iter().filter(|movement| movement.name == node.name).flat_map(|movement| movement.locations.clone()).collect());
     }
     for version in versions.into_iter().filter(|version| node.manifests.has(version)) {
-        match is_allowed(node, &version, forced.as_deref(), replaced.as_deref(), snapshot, sources) {
+        match is_allowed(node, &version, forced.as_deref(), replaced.as_deref(), moves, snapshot, sources) {
             Ok(true) => allowed.versions.push(version),
             Ok(false) => {}
             Err(problem) => {
@@ -428,11 +430,18 @@ fn allowed_versions(node: &Node, anchors: &[&PeerMove], moves: &[PeerMove], snap
 }
 
 /// `replaced` is there when the version is a planned target, whose own rule already judged its age.
-fn is_allowed(node: &Node, version: &str, forced: Option<&str>, replaced: Option<&[String]>, snapshot: &Snapshot, sources: &dyn PeerSources) -> Outcome<bool> {
+fn is_allowed(node: &Node, version: &str, forced: Option<&str>, replaced: Option<&[String]>, moves: &[PeerMove], snapshot: &Snapshot, sources: &dyn PeerSources) -> Outcome<bool> {
     if version == node.from {
         return Ok(true);
     }
-    if !fixes(snapshot, &node.at(version).package, &node.from, &[], version, &[])? {
+    let excepted = if replaced.is_some() {
+        // Another lockfile's copy may move to another version, which exceptions don't have to cover here.
+        let landing: Vec<String> = moves.iter().filter(|movement| movement.name == node.name && movement.to == version).flat_map(|movement| movement.locations.clone()).collect();
+        sources.excepted(&node.name, version, &landing, snapshot)?
+    } else {
+        Vec::new()
+    };
+    if !fixes(snapshot, &node.at(version).package, &node.from, &[], version, &excepted)? {
         return Ok(false);
     }
     if replaced.is_none() && !has_waited(&node.name, version, sources)? && forced != Some(version) {
@@ -502,7 +511,8 @@ fn has_waited(name: &str, version: &str, sources: &dyn PeerSources) -> Outcome<b
 mod tests {
     use super::*;
     use crate::fake::texts;
-    use crate::snapshot::tests::snapshot_of;
+    use crate::snapshot::tests::{advisory, snapshot_of};
+    use crate::snapshot::{Advisory, Source};
 
     const LOCK: &str = r#"{"lockfileVersion":3,"packages":{"":{"dependencies":{"core":"^1","plugin":"^1","alone":"^1"}},"node_modules/core":{"version":"1.0.0"},"node_modules/plugin":{"version":"1.0.0"},"node_modules/alone":{"version":"1.0.0"}}}"#;
 
@@ -510,6 +520,8 @@ mod tests {
     #[derive(Drop)]
     struct FakeSources {
         plugin_day: Option<&'static str>,
+        /// The locations where an exception covers a planned target's advisory.
+        excepts_at: Option<&'static str>,
     }
 
     impl PeerSources for FakeSources {
@@ -536,6 +548,10 @@ mod tests {
             Ok(Vec::new())
         }
 
+        fn excepted(&self, _name: &str, _version: &str, locations: &[String], _snapshot: &Snapshot) -> Outcome<Vec<String>> {
+            Ok(if self.excepts_at == Some(locations.join(" ").as_str()) { vec!["GHSA-own".to_string()] } else { Vec::new() })
+        }
+
         fn line(&self, _name: &str, version: &str) -> Outcome<String> {
             Ok(version.split('.').next().unwrap_or("").to_string())
         }
@@ -558,12 +574,16 @@ mod tests {
     }
 
     fn resolved(plugin_day: Option<&'static str>) -> Resolution {
-        let sources = FakeSources { plugin_day };
+        resolved_with(FakeSources { plugin_day, excepts_at: None }, Vec::new())
+    }
+
+    /// `affecting` are the advisories of the planned target.
+    fn resolved_with(sources: FakeSources, affecting: Vec<Advisory>) -> Resolution {
         let locks = [("package-lock.json".to_string(), Json::parse(LOCK).unwrap())];
         let candidates = prepare(&locks, &[PackageVersion::new(Ecosystem::Npm, "core", "1.5.0")], &sources).unwrap();
         assert_eq!(candidates.bases.iter().map(|version| version.label()).collect::<Vec<_>>(), texts(&["core@1.0.0", "plugin@1.0.0"]));
         assert_eq!(candidates.candidates.len(), 5);
-        let snapshot = snapshot_of(vec![("core@1.0.0", vec![]), ("core@1.5.0", vec![]), ("plugin@1.0.0", vec![]), ("plugin@1.1.0", vec![]), ("plugin@1.2.0", vec![])]);
+        let snapshot = snapshot_of(vec![("core@1.0.0", vec![]), ("core@1.5.0", affecting), ("plugin@1.0.0", vec![]), ("plugin@1.1.0", vec![]), ("plugin@1.2.0", vec![])]);
         let movement = PeerMove { name: "core".to_string(), from: "1.0.0".to_string(), to: "1.5.0".to_string(), locations: vec!["node_modules/core".to_string()] };
         candidates.resolve(&[movement], &snapshot, &sources).unwrap()
     }
@@ -573,6 +593,15 @@ mod tests {
         let resolution = resolved(Some("2026-01-01"));
         assert_eq!(resolution.sets, vec![texts(&["core", "plugin"])]);
         assert_eq!((resolution.additions[0].movement.to.as_str(), resolution.additions[0].has_waited, resolution.blocked.len()), ("1.2.0", true, 0));
+    }
+
+    #[test]
+    fn a_planned_target_may_bring_what_exceptions_cover_there() {
+        let blocked = |excepts_at: Option<&'static str>| {
+            let own = vec![advisory(&["GHSA-own"], Source::Osv)];
+            resolved_with(FakeSources { plugin_day: Some("2026-01-01"), excepts_at }, own).blocked.len()
+        };
+        assert_eq!((blocked(Some("node_modules/core")), blocked(Some("node_modules/other")), blocked(None)), (0, 1, 1));
     }
 
     #[test]

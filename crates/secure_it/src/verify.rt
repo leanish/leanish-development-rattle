@@ -275,7 +275,7 @@ pub mod tests {
     /// What the gate's comparison found left, as `lib@1.0.0 GHSA-a`. `aliases` are ids of the same advisory.
     pub fn compared(failures: &[&str], left: &[(PackageVersion, &str)], aliases: &[&str]) -> CompareOutcome {
         let finding = |(version, id): &(PackageVersion, &str)| Finding {
-            version: version.clone(), advisory: id.to_string(), ids: texts(&[id, "CVE-2026-12345"]), is_malicious: false, is_reviewed: true, is_repository_only: false,
+            version: version.clone(), advisory: id.to_string(), ids: texts(&[id, "CVE-2026-12345"]), is_malicious: false, is_reviewed: true, is_repository_only: false, is_repository_malware: false,
             summary: None, severity: None, locations: Vec::new(),
         };
         let mut gathered = Gathered::default();
@@ -440,7 +440,7 @@ pub mod tests {
         let of = |version: &str, failure: &str| {
             let own = format!("g:lib:{}", version);
             let mut inventory = inventory(&[(PLACE, &own, &own), (":tool", "g:tool:9.9", "")]);
-            inventory.builds[0].configurations[1].unresolved.push(Unresolved { requested: "g:tool:9.9".to_string(), failure: failure.to_string() });
+            inventory.builds[0].configurations[1].unresolved.push(Unresolved { requested: "g:tool:9.9".to_string(), failure: failure.to_string(), is_rate_limited: false });
             inventory
         };
         let check = |settings: &str, failure: &str| gradle(&of("1.0.0", "no"), &of("1.0.1", "no"), &of("1.0.1", failure), settings);

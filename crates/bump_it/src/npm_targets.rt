@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use data::failure::Outcome;
+use data::failure::{fail, Outcome};
 use data::moment::Moment;
 use data::ordered::distinct;
 use gate::age::has_aged;
@@ -13,7 +13,7 @@ use gate::findings::Evidence;
 use gate::node_runtime::{node_type_versions, NodeRuntime};
 use gate::package::PackageVersion;
 use gate::planning::Planning;
-use gate::snapshot::{Scanner, Snapshot};
+use gate::snapshot::{Advisory, ReviewGap, Scanner, Snapshot};
 use gate::young_fixes::{baseline_evidence, groups_of, reviewed_groups};
 use tool_runtime::npm_graph::{range_of, Copy, NpmGraph};
 use tool_runtime::npm_overrides::{is_exact, RepositoryOverrides};
@@ -292,6 +292,7 @@ pub fn newest_eligible(name: &str, from: Option<&str>, candidates: &[String], ba
     Ok(None)
 }
 
+/// It fails when only a reviewed lookup that failed keeps that from being known.
 #[unconfined]
 fn is_eligible(name: &str, version: &str, from: Option<&str>, inherited: &Evidence, snapshot: &Snapshot, sources: &dyn TargetSources) -> Outcome<bool> {
     let candidate = package(name, version);
@@ -302,17 +303,25 @@ fn is_eligible(name: &str, version: &str, from: Option<&str>, inherited: &Eviden
     if groups_of(snapshot, &candidate)?.iter().any(|group| !inherited.passes_on(group, reviewed.contains(group))) {
         return Ok(false);
     }
-    match from {
-        Some(from) if from != version => Ok(sources.identity_problems(name, from, version)?.is_empty()),
-        _ => Ok(true),
+    if from == Some(version) {
+        return Ok(true);
+    }
+    if let Some(from) = from {
+        if !sources.identity_problems(name, from, version)?.is_empty() {
+            return Ok(false);
+        }
+    }
+    let is_unsettled = |advisory: &&Advisory| advisory.review_gap == Some(ReviewGap::LookupFailed) && !inherited.passes_on(&snapshot.group(&advisory.id), true);
+    match snapshot.advisories(&candidate)?.iter().find(is_unsettled) {
+        Some(advisory) => fail(format!("the reviewed sources couldn't be asked about {} on {}", advisory.id, candidate.label())),
+        None => Ok(true),
     }
 }
 
 #[cfg(test)]
 pub mod tests {
-    use data::failure::fail;
     use data::json::Json;
-    use gate::snapshot::{Advisory, Gathered, Source};
+    use gate::snapshot::{Gathered, Source};
 
     use super::*;
     use crate::fake::{done, texts};
@@ -360,7 +369,7 @@ pub mod tests {
             }
             let advisories = |version: &PackageVersion| {
                 let mark = self.mark(version.name(), &version.version);
-                let of = |id: &str| vec![Advisory { id: id.to_string(), ids: texts(&[id]), source: Source::Osv, is_review_unchecked: false, is_malicious: mark == Some('*'), summary: None, severity: None }];
+                let of = |id: &str| vec![Advisory { id: id.to_string(), ids: texts(&[id]), source: Source::Osv, review_gap: None, is_repository_malware: false, is_malicious: mark == Some('*'), summary: None, severity: None }];
                 match mark {
                     Some('#') => of("GHSA-1"),
                     Some('*') => of("MAL-1"),

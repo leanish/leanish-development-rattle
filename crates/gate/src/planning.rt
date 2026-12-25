@@ -14,7 +14,8 @@ use crate::actions_changes::ActionsCatalog;
 use crate::catalogs::{MavenCatalog, RegistryCatalog};
 use crate::changes::VersionCatalog;
 use crate::config::Config;
-use crate::exceptions::Exceptions;
+use crate::exceptions::{Exceptions, Excuses};
+use crate::findings::Located;
 use crate::gate::{GateEnvironment, ScanState};
 use crate::github::GitHub;
 use crate::inventory::{npm_location, NpmLockfile};
@@ -28,7 +29,7 @@ use crate::package::{Package, PackageVersion};
 use crate::shape::{dug_text, parsed};
 use crate::snapshot::{Scanner, Snapshot};
 use crate::tree::Tree;
-use crate::young_fixes::compatible_line;
+use crate::young_fixes::{compatible_line, excepted_groups};
 
 #[derive(Drop)]
 pub struct Planning<'a> {
@@ -68,6 +69,10 @@ impl<'a> Planning<'a> {
 
     pub fn config(&self) -> &'a Config {
         &self.state.settings.config
+    }
+
+    pub fn excuses(&self) -> Excuses<'a> {
+        Excuses { exceptions: &self.state.settings.exceptions, today: self.now.day() }
     }
 
     pub fn line(&self, package: &Package, version: &str) -> Outcome<String> {
@@ -217,6 +222,13 @@ impl PeerSources for PlannedPeers<'_, '_> {
     fn identity(&self, name: &str, from: &str, to: &str, replaced: Option<&[String]>) -> Outcome<Vec<String>> {
         // A bump's moves are judged one by one.
         self.planning.identity_problems(&npm(name).at(from), to, replaced.filter(|_| self.is_for_security))
+    }
+
+    fn excepted(&self, name: &str, version: &str, locations: &[String], snapshot: &Snapshot) -> Outcome<Vec<String>> {
+        if !self.is_for_security {
+            return Ok(Vec::new());
+        }
+        excepted_groups(snapshot, &Located { version: npm(name).at(version), locations: locations.to_vec() }, &[], &self.planning.excuses())
     }
 
     fn line(&self, name: &str, version: &str) -> Outcome<String> {

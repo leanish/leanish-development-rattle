@@ -15,7 +15,7 @@ use platform::work::Memo;
 
 use crate::advisory_records::weakness_ids;
 use crate::github::{GitHub, Page, API};
-use crate::package::{action_advisory_names, action_repository};
+use crate::package::{action_advisory_names, action_repository, normalized_action};
 use crate::shape::{dug_text, optional_text};
 use crate::snapshot::{is_malware, Advisory, Source};
 
@@ -38,11 +38,12 @@ pub struct ActionsGitHub<'a> {
     github: GitHub<'a>,
     tag_commits: Memo<Option<String>>,
     releases: Memo<Arc<Releases>>,
+    spellings: Memo<String>,
 }
 
 impl<'a> ActionsGitHub<'a> {
     pub fn new(github: GitHub<'a>) -> ActionsGitHub<'a> {
-        ActionsGitHub { github, tag_commits: Memo::new(), releases: Memo::new() }
+        ActionsGitHub { github, tag_commits: Memo::new(), releases: Memo::new(), spellings: Memo::new() }
     }
 
     /// The commit that `tag` points at in the action's repository; nothing when there's no such tag.
@@ -117,10 +118,29 @@ impl<'a> ActionsGitHub<'a> {
         Ok(release.filter(is_immutable).and_then(|release| publication(&release)))
     }
 
-    /// GitHub's advisories, malware included, that affect the action's version under any of its names.
+    /// `repository` as GitHub writes it, or as it's given when it's gone or was renamed.
+    #[unconfined]
+    fn spelling(&self, repository: &str) -> Outcome<String> {
+        self.spellings.get(repository, || {
+            let Some(found) = self.get(&format!("/repos/{}", repository))? else {
+                return Ok(repository.to_string());
+            };
+            let Some(name) = dug_text(&found, &["full_name"]) else {
+                return fail(format!("GitHub repository {} came back malformed", repository));
+            };
+            Ok(if name.eq_ignore_ascii_case(repository) { name.to_string() } else { repository.to_string() })
+        })
+    }
+
+    /// GitHub's advisories, malware included, that affect the action's version under any of its names. Each is asked for
+    /// in lower case and as GitHub writes the repository, since the `affects` filter tells them apart.
     #[unconfined]
     pub fn advisories(&self, action: &str, version: &str) -> Outcome<Vec<Advisory>> {
-        let names = action_advisory_names(action);
+        let mut names = action_advisory_names(action);
+        let repository = action_repository(&normalized_action(action)).to_string();
+        let spelled = self.spelling(&repository)?;
+        names.extend(names.clone().iter().filter_map(|name| name.strip_prefix(&repository)).map(|path| format!("{}{}", spelled, path)));
+        let names = distinct(names);
         // One parameter for each keeps any comma in a path from separating two.
         let parameter = if names.len() == 1 { "affects" } else { "affects%5B%5D" };
         let affects: Vec<String> = names.iter().map(|name| format!("{}={}", parameter, encoded(&format!("{}@{}", name, version)))).collect();
@@ -189,7 +209,8 @@ fn advisory(entry: &Json, is_from_malware: bool) -> Outcome<Option<Advisory>> {
     Ok(Some(Advisory {
         id: id.to_string(),
         source: Source::GitHub,
-        is_review_unchecked: false,
+        review_gap: None,
+        is_repository_malware: false,
         is_malicious: is_from_malware || kind == Some("malware") || is_malware(&ids, &weakness_ids(record)),
         ids,
         summary: optional_text(record, "summary", &place)?,

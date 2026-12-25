@@ -21,7 +21,7 @@ use data::ordered::{distinct, Ordered};
 use crate::age::{days_text, eligible_at, is_under_wait};
 use crate::changes::ChangedVersion;
 use crate::config::Config;
-use crate::exceptions::{Exceptions, ReleaseAgeException};
+use crate::exceptions::{Exceptions, Excuses, ReleaseAgeException};
 use crate::package::PackageVersion;
 use crate::snapshot::{Advisory, Snapshot};
 use crate::young_fixes::{self, groups_of, reviewed_groups, targets_of, CandidatesByReplaced, Catalogs};
@@ -192,35 +192,48 @@ fn judge(change: &ChangedVersion, context: &AgeContext) -> Outcome<Judged> {
 
 /// Whether `exception`, which names the change's version, justifies it.
 fn judge_exception(exception: &ReleaseAgeException, change: &ChangedVersion, context: &AgeContext) -> Outcome<Judged> {
-    let label = change.version.label();
-    if exception.subject.has_expired(&context.now.day()) {
-        return Ok(unjustified(format!("{}: its release-age exception expired on {}", label, exception.subject.expires)));
-    }
-    Ok(match problem_with_evidence(&exception.advisory, change, context.snapshot)? {
+    Ok(match problem_with_exception(exception, &change.version, &change.replaced, context.snapshot, &context.now.day())? {
         None => Judged { justification: Justification::Exception, problem: None, named: Some(exception.advisory.clone()) },
-        Some(problem) => unjustified(format!("{}: {}", label, problem)),
+        Some(problem) => unjustified(format!("{}: {}", change.version.label(), problem)),
     })
 }
 
+fn problem_with_exception(exception: &ReleaseAgeException, version: &PackageVersion, replaced: &[String], snapshot: &Snapshot, today: &str) -> Outcome<Option<String>> {
+    if exception.subject.has_expired(today) {
+        return Ok(Some(format!("its release-age exception expired on {}", exception.subject.expires)));
+    }
+    problem_with_evidence(&exception.advisory, version, replaced, snapshot)
+}
+
+/// Whether some `releaseAge` exception would justify `version` in place of `replaced`, whatever its age.
+pub fn is_age_excused(excuses: &Excuses, version: &PackageVersion, replaced: &[String], snapshot: &Snapshot) -> Outcome<bool> {
+    for exception in excuses.exceptions.release_age.iter().filter(|exception| exception.subject.covers(version)) {
+        if problem_with_exception(exception, version, replaced, snapshot, &excuses.today)?.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Why `advisory` doesn't justify taking the version before the wait.
-fn problem_with_evidence(advisory: &str, change: &ChangedVersion, snapshot: &Snapshot) -> Outcome<Option<String>> {
-    let package = &change.version.package;
-    if change.replaced.is_empty() {
+fn problem_with_evidence(advisory: &str, version: &PackageVersion, replaced: &[String], snapshot: &Snapshot) -> Outcome<Option<String>> {
+    let package = &version.package;
+    if replaced.is_empty() {
         return Ok(Some(format!("advisory {} can't justify it: the change removes no {} version", advisory, package.name)));
     }
     let group = snapshot.group(advisory);
     let is_named = |entry: &&Advisory| snapshot.group(&entry.id) == group;
     let mut affected: Vec<&Advisory> = Vec::new();
-    for version in &change.replaced {
-        affected.extend(snapshot.advisories(&package.at(version))?.iter().filter(is_named));
+    for old in replaced {
+        affected.extend(snapshot.advisories(&package.at(old))?.iter().filter(is_named));
     }
-    let still_affects = snapshot.advisories(&change.version)?.iter().any(|entry| is_named(&entry));
+    let still_affects = snapshot.advisories(version)?.iter().any(|entry| is_named(&entry));
     Ok(if affected.is_empty() {
-        Some(format!("advisory {} doesn't affect the replaced version(s) {}", advisory, change.replaced.join(", ")))
+        Some(format!("advisory {} doesn't affect the replaced version(s) {}", advisory, replaced.join(", ")))
     } else if affected.iter().any(|entry| entry.is_malicious) {
         Some(format!("advisory {} is a malware entry", advisory))
     } else if still_affects {
-        Some(format!("advisory {} still affects {}", advisory, change.version.version))
+        Some(format!("advisory {} still affects {}", advisory, version.version))
     } else {
         None
     })

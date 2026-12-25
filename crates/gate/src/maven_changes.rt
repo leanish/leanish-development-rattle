@@ -16,7 +16,7 @@ use crate::changes::ChangedVersion;
 use crate::config::Config;
 use crate::findings::Located;
 use crate::package::PackageVersion;
-use crate::source_repos::pom_url;
+use crate::source_repos::{pom_url, rate_limit_hint};
 
 /// Publish times, each version's asked once.
 #[derive(Drop)]
@@ -46,7 +46,7 @@ impl<'a> MavenDates<'a> {
                 continue;
             }
             if !response.is_ok() {
-                return fail(format!("POM lookup {} failed with HTTP {}", url, response.status));
+                return fail(format!("POM lookup {} failed with HTTP {}{}", url, response.status, rate_limit_hint(response.status)));
             }
             return match response.header("last-modified").and_then(|date| Moment::read_http(&date)) {
                 Some(published) => Ok(Some(published)),

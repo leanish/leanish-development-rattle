@@ -27,7 +27,8 @@ use crate::package::{Package, PackageVersion};
 use crate::planning::{prepared_peers, PeerPlan, Planning};
 use crate::shape::{list_of, object};
 use crate::snapshot::{Scanner, Snapshot};
-use crate::young_fixes::{choose, fixes, moves_from, nearest_vetoes, reviewed_groups, targets_of, veto_note, vetoes_of, Choice, Direction, RecordedVetoes};
+use crate::release_age::is_age_excused;
+use crate::young_fixes::{choose, excepted_groups, excepted_note, fixes, moves_from, nearest_vetoes, reviewed_groups, targets_of, veto_note, vetoes_of, Choice, Direction, RecordedVetoes};
 
 #[derive(Clone, Debug, PartialEq, Drop)]
 pub struct SecurityMove {
@@ -104,6 +105,7 @@ impl SecurityFix {
                 ("aged", Some(Json::Bool(to.has_waited))),
                 ("major", Some(Json::Bool(to.leaves_line))),
                 ("blockers", Some(list_of(&to.blockers))),
+                ("needsAgeException", Some(Json::Bool(true)).filter(|_| to.needs_exception)),
             ])
         });
         let carried = |carried: &CarriedPackage| {
@@ -341,7 +343,7 @@ fn carrier_fix(group: &CarrierGroup, own: Option<&Failing>, planning: &Planning,
         vetoes: RecordedVetoes::default(),
         notes: Vec::new(),
     };
-    let context = CarrierContext { reader: planning.environment.bundles, registry: &planning.registry, catalog: planning, config: planning.config(), now: planning.now, scanner };
+    let context = CarrierContext { reader: planning.environment.bundles, registry: &planning.registry, catalog: planning, config: planning.config(), now: planning.now, scanner, excuses: &planning.excuses() };
     match decide_carrier(group, &advisories, is_malicious, &context) {
         Err(failure) => fix.outcome = FixOutcome::Undecided(format!("{}'s carrier move can't be decided: {}", from.label(), failure.message())),
         Ok(decision) => {
@@ -353,7 +355,8 @@ fn carrier_fix(group: &CarrierGroup, own: Option<&Failing>, planning: &Planning,
                 CarrierOutcome::Undecided(problem) => FixOutcome::Undecided(problem),
                 CarrierOutcome::Move(to) => {
                     fix.vetoes = to.vetoes;
-                    FixOutcome::Move(SecurityMove { version: to.version, line: to.line, has_waited: to.has_waited, leaves_line: to.leaves_line, blockers: Vec::new(), needs_exception: false })
+                    fix.notes.extend(to.note);
+                    FixOutcome::Move(SecurityMove { version: to.version, line: to.line, has_waited: to.has_waited, leaves_line: to.leaves_line, blockers: Vec::new(), needs_exception: to.needs_exception })
                 }
             };
         }
@@ -378,7 +381,7 @@ fn chosen_fix(located: &Located, moves: Option<&[String]>, snapshot: &Snapshot, 
         Some(_) if !is_malicious && targets.is_empty() => {
             Chosen::refused(format!("no failing advisory affects {} in the second snapshot (withdrawn or reclassified since the scan)", version.label()))
         }
-        Some(moves) => Search { from: version, targets: &targets, moves, snapshot, planning }.choose(is_malicious)?,
+        Some(moves) => Search { from: version, locations: &located.locations, targets: &targets, moves, snapshot, planning, uses_exceptions: false }.choose(is_malicious)?,
     };
     Ok(SecurityFix {
         from: version.clone(),
@@ -390,7 +393,7 @@ fn chosen_fix(located: &Located, moves: Option<&[String]>, snapshot: &Snapshot, 
         outcome: chosen.outcome,
         carries: None,
         vetoes: chosen.vetoes,
-        notes: Vec::new(),
+        notes: chosen.notes,
     })
 }
 
@@ -399,22 +402,34 @@ struct Chosen {
     outcome: FixOutcome,
     unfixable: Vec<String>,
     vetoes: RecordedVetoes,
+    notes: Vec<String>,
 }
 
 impl Chosen {
     fn refused(problem: String) -> Chosen {
-        Chosen { outcome: FixOutcome::Refused(problem), unfixable: Vec::new(), vetoes: RecordedVetoes::default() }
+        Chosen { outcome: FixOutcome::Refused(problem), unfixable: Vec::new(), vetoes: RecordedVetoes::default(), notes: Vec::new() }
     }
+}
+
+#[derive(Drop)]
+struct Judged {
+    /// The targets that some version fixes.
+    fixable: Vec<String>,
+    /// The versions that fix all of them.
+    fixing: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
 struct Search<'s, 'a> {
     from: &'s PackageVersion,
+    locations: &'s [String],
     targets: &'s [String],
     /// Ascending.
     moves: &'s [String],
     snapshot: &'s Snapshot,
     planning: &'s Planning<'a>,
+    /// Whether what the exceptions cover counts against a version no more.
+    uses_exceptions: bool,
 }
 
 impl Search<'_, '_> {
@@ -422,23 +437,49 @@ impl Search<'_, '_> {
     fn fixing(&self, targets: &[String]) -> Outcome<Vec<String>> {
         let mut fixing = Vec::new();
         for version in self.moves {
-            if fixes(self.snapshot, &self.from.package, &self.from.version, targets, version, &[])? {
+            if fixes(self.snapshot, &self.from.package, &self.from.version, targets, version, &self.excepted(version, targets)?)? {
                 fixing.push(version.clone());
             }
         }
         Ok(fixing)
     }
 
+    fn excepted(&self, version: &str, targets: &[String]) -> Outcome<Vec<String>> {
+        if !self.uses_exceptions {
+            return Ok(Vec::new());
+        }
+        excepted_groups(self.snapshot, &Located { version: self.from.package.at(version), locations: self.locations.to_vec() }, targets, &self.planning.excuses())
+    }
+
+    fn judged(&self) -> Outcome<Judged> {
+        let mut fixable = Vec::new();
+        for target in self.targets {
+            if !self.fixing(&[target.clone()])?.is_empty() {
+                fixable.push(target.clone());
+            }
+        }
+        Ok(Judged { fixing: self.fixing(&fixable)?, fixable })
+    }
+
+    /// Exceptions only help where the rule finds no fix without them. They never change a choice that it can make.
     #[unconfined]
     fn choose(&self, is_malicious: bool) -> Outcome<Chosen> {
-        let (mut fixable, mut unfixable) = (Vec::new(), Vec::new());
-        for target in self.targets {
-            let is_fixable = !self.fixing(&[target.clone()])?.is_empty();
-            if is_fixable { fixable.push(target.clone()) } else { unfixable.push(target.clone()) }
+        let has_fix = |judged: &Judged| !judged.fixing.is_empty() && (is_malicious || !judged.fixable.is_empty());
+        let clean = self.judged()?;
+        if !has_fix(&clean) {
+            let excepting = Search { uses_exceptions: true, ..*self };
+            let judged = excepting.judged()?;
+            if has_fix(&judged) {
+                return excepting.choose_among(&judged, is_malicious);
+            }
         }
-        let fixing = self.fixing(&fixable)?;
-        let mut chosen = if is_malicious { self.clean(&fixable, &fixing)? } else { self.fix(&fixable, &fixing)? };
-        chosen.unfixable = unfixable;
+        self.choose_among(&clean, is_malicious)
+    }
+
+    #[unconfined]
+    fn choose_among(&self, judged: &Judged, is_malicious: bool) -> Outcome<Chosen> {
+        let mut chosen = if is_malicious { self.clean(&judged.fixable, &judged.fixing)? } else { self.fix(&judged.fixable, &judged.fixing)? };
+        chosen.unfixable = self.targets.iter().filter(|target| !judged.fixable.contains(target)).cloned().collect();
         Ok(chosen)
     }
 
@@ -448,8 +489,11 @@ impl Search<'_, '_> {
         let line = self.planning.line(package, version)?;
         let leaves_line = line != self.planning.line(package, &self.from.version)?;
         let vetoes = vetoes_of(self.snapshot, package, &self.from.version, fixable, self.moves)?;
+        let is_excused = has_waited || is_age_excused(&self.planning.excuses(), &package.at(version), &[self.from.version.clone()], self.snapshot)?;
+        let excepted = sorted(self.excepted(version, fixable)?);
         Ok(Chosen {
-            outcome: FixOutcome::Move(SecurityMove { version: version.to_string(), line, has_waited, leaves_line, blockers: Vec::new(), needs_exception: false }),
+            outcome: FixOutcome::Move(SecurityMove { version: version.to_string(), line, has_waited, leaves_line, blockers: Vec::new(), needs_exception: self.uses_exceptions && !is_excused }),
+            notes: if self.uses_exceptions { vec![excepted_note(&package.name, version, &excepted)] } else { Vec::new() },
             unfixable: Vec::new(),
             vetoes: nearest_vetoes(&vetoes, order, version)?,
         })
@@ -704,6 +748,30 @@ mod tests {
         let builds = r#"[{"build":".","configurations":[{"id":":run","kind":"project","resolved":[],"unresolved":[{"requested":"com.acme:gone:1.0","failure":"Could not resolve it"}],"declared":[],"edges":[]}]}]"#;
         let found = World::without_lock().file("settings.gradle", "").plan_with(Some(builds), |planning: &Planning| done(candidates(planning)));
         assert_eq!((found.fixes.len(), found.incomplete), (0, texts(&["Gradle :run couldn't resolve com.acme:gone:1.0: Could not resolve it"])));
+    }
+
+    // ---- Exceptions ----
+
+    /// `lib@1.0.0` and its three versions, where 1.0.1 has the excepted GHSA-new.
+    fn excepting(versions: &str, exceptions: &str) -> Vec<SecurityFix> {
+        let excepted = r#""vulnerabilities":[{"id":"GHSA-new","package":"lib","version":"1.0.1","paths":["node_modules/lib"],"reason":"dev only","expires":"2026-12-31"}]"#;
+        let world = World::with("lib@1.0.0").publishes("lib", versions).affected("lib@1.0.0", "GHSA-a").affected("lib@1.0.1", "GHSA-new");
+        fixes_of(&world.affected("lib@1.0.3", "GHSA-a").file(".github/supply-chain-exceptions.json", &format!("{{{}{}}}", excepted, exceptions)))
+    }
+
+    #[test]
+    fn exceptions_give_a_fix_only_where_there_is_none() {
+        assert_eq!(moves(&excepting("1.0.0 1.0.1 1.0.2", "")), texts(&["lib@1.0.0 > 1.0.2"]));
+        let fixes = excepting("1.0.0 1.0.1 1.0.3", "");
+        assert_eq!((moves(&fixes), &fixes[0].notes), (texts(&["lib@1.0.0 > 1.0.1"]), &texts(&["lib@1.0.1 was chosen with GHSA-new, which the repository's exceptions cover: no version without an advisory of its own fixes this"])));
+        assert_eq!(fixes[0].movement(), to("1.0.1", "1", true, false).as_ref());
+    }
+
+    #[test]
+    fn a_young_excepted_fix_needs_an_exception_for_its_age() {
+        assert!(excepting("1.0.0 1.0.1~", "")[0].movement().unwrap().needs_exception);
+        let age = r#","releaseAge":[{"package":"lib","version":"1.0.1","advisory":"GHSA-a","reason":"r","expires":"2026-12-31"}]"#;
+        assert!(!excepting("1.0.0 1.0.1~", age)[0].movement().unwrap().needs_exception);
     }
 
     // ---- Unreviewed advisories ----

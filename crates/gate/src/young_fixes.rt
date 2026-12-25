@@ -26,7 +26,8 @@ use versions::scheme::Ecosystem;
 use crate::age::has_aged;
 use crate::changes::VersionCatalog;
 use crate::config::Config;
-use crate::findings::Evidence;
+use crate::exceptions::Excuses;
+use crate::findings::{findings_of, Evidence, Located};
 use crate::package::{Package, PackageVersion};
 use crate::snapshot::{Advisory, Snapshot};
 
@@ -170,6 +171,18 @@ pub fn fixes(snapshot: &Snapshot, package: &Package, from: &str, targets: &[Stri
     let reviewed = reviewed_groups(snapshot, &candidate)?;
     let mut found = groups_of(snapshot, &candidate)?.into_iter().filter(|group| !ignored.contains(group));
     Ok(found.all(|group| !targets.contains(&group) && before.passes_on(&group, reviewed.contains(&group))))
+}
+
+/// The groups on the version that exceptions cover, for `fixes` to ignore. Never one of `targets`: an exception accepts
+/// what a fix brings, and doesn't make a fix of a version that keeps the advisory.
+pub fn excepted_groups(snapshot: &Snapshot, located: &Located, targets: &[String], excuses: &Excuses) -> Outcome<Vec<String>> {
+    let findings = findings_of(std::slice::from_ref(located), snapshot)?;
+    Ok(findings.into_iter().filter(|finding| !targets.contains(&finding.advisory) && excuses.cover(finding, snapshot)).map(|finding| finding.advisory.clone()).collect())
+}
+
+/// For people. It starts with the package that moves, which is how a retry reads it.
+pub fn excepted_note(name: &str, version: &str, advisories: &[String]) -> String {
+    format!("{}@{} was chosen with {}, which the repository's exceptions cover: no version without an advisory of its own fixes this", name, version, advisories.join(", "))
 }
 
 // ---- Vetoes ----

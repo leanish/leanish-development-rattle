@@ -6,6 +6,7 @@ use data::failure::{fail, Failure, Outcome};
 use pattern::trim;
 use platform::files;
 use platform::machine::Machine;
+use platform::paths;
 use platform::process::{Command, Environment};
 
 use crate::agent::{milliseconds_since, Call, Ran, Reply};
@@ -78,17 +79,27 @@ impl Run<'_> {
             environment.insert(KEY.to_string(), key.to_string());
         }
         environment.insert("CODEX_HOME".to_string(), self.home.to_string());
-        let model = self.model(&environment, meter)?;
+        // Without the user's own skills, which Codex looks for there whatever it's told of its configuration.
+        let mut own_environment = environment.clone();
+        own_environment.insert("HOME".to_string(), self.empty_home()?);
+        let model = self.model(&own_environment, meter)?;
         meter.model = Some(model.clone());
         let arguments = self.arguments(&environment, &model);
         let arguments: Vec<&str> = arguments.iter().map(|argument| argument.as_str()).collect();
-        let quota = self.command(&["app-server"], &environment, QUOTA_LIMIT)?;
+        let quota = self.command(&["app-server"], &own_environment, QUOTA_LIMIT)?;
         meter.before = quota_before(self.machine, &quota, &self.redactor).map_err(|failure| failure.message().to_string());
-        let command = self.command(&arguments, &environment, call.time_limit)?.with_input(self.prompt().as_bytes());
+        let command = self.command(&arguments, &own_environment, call.time_limit)?.with_input(self.prompt().as_bytes());
         meter.has_started = true;
         let captured = self.captured(&command, "CodexRunner", meter)?;
         meter.has_succeeded = true;
         Ok(Reply { text: captured.output.clone(), errors_tail: captured.errors_tail.clone(), model: Some(model).filter(|model| model != call.model) })
+    }
+
+    #[unconfined]
+    fn empty_home(&self) -> Outcome<String> {
+        let home = paths::join(&[self.home, "home"]);
+        files::make_folders(&home)?;
+        Ok(home)
     }
 
     /// The model to ask for: the newest one when only its family was named.
@@ -128,7 +139,7 @@ impl Run<'_> {
         let call = self.call;
         let mut arguments = vec!["exec".to_string(), "--ignore-user-config".to_string()];
         // The commands get the environment that's given here, and not one made again by the shell's startup files.
-        let own = ["project_doc_max_bytes=0", "allow_login_shell=false", "features.shell_snapshot=false"];
+        let own = ["project_doc_max_bytes=0", "allow_login_shell=false", "features.shell_snapshot=false", "skills.bundled.enabled=false"];
         arguments.extend(settings(&own.map(|setting| setting.to_string())));
         arguments.extend(permission_arguments(&Permissions {
             git_paths: &call.git_paths(),
@@ -269,7 +280,7 @@ mod tests {
 app-server) exit 1;;
 debug) echo '{{"models":[{{"slug":"gpt-6-luna","visibility":"list","supported_reasoning_levels":[{{"effort":"high"}}]}}]}}'; exit 0;;
 esac
-{{ echo "HOME=$CODEX_HOME"; echo "CWD=$PWD"; echo "TOKEN=[$GH_TOKEN] SECRET=[$MY_SECRET] KEY=[$CODEX_API_KEY] GRADLE=[$GRADLE_USER_HOME]"; echo "ARGS=$*"; echo "STDIN=$(cat)"; }} > "$RECORD"
+{{ echo "HOME=$CODEX_HOME"; echo "OWN=$HOME"; echo "CWD=$PWD"; echo "TOKEN=[$GH_TOKEN] SECRET=[$MY_SECRET] KEY=[$CODEX_API_KEY] GRADLE=[$GRADLE_USER_HOME]"; echo "ARGS=$*"; echo "STDIN=$(cat)"; }} > "$RECORD"
 {exec}"#
         ));
         done(files::make_folders(&stage.folder.file("home/.codex")));
@@ -286,9 +297,10 @@ esac
         let record = stage.record();
         let home = record.lines().next().unwrap().replace("HOME=", "");
         assert!(home.contains("agent-runtime-skill-") && done(files::entry(&home)).is_none());
-        assert!(record.contains(&format!("CWD={}\n", stage.copy.path)));
+        assert!(record.contains(&format!("OWN={}/home\nCWD={}\n", home, stage.copy.path)));
+        assert!(record.contains("-c shell_environment_policy.set.HOME="));
         assert!(record.contains(&format!("TOKEN=[read-token] SECRET=[] KEY=[] GRADLE=[{}/gradle]", stage.policy.build_cache)));
-        assert!(record.contains("ARGS=exec --ignore-user-config -c project_doc_max_bytes=0 -c allow_login_shell=false -c features.shell_snapshot=false -c default_permissions="));
+        assert!(record.contains("ARGS=exec --ignore-user-config -c project_doc_max_bytes=0 -c allow_login_shell=false -c features.shell_snapshot=false -c skills.bundled.enabled=false -c default_permissions="));
         assert!(record.contains("-c model_reasoning_effort=high --model gpt-6-luna -\n"));
         let prompt = format!("STDIN=Do the task this skill describes, and answer in the format it defines.\n\n<skill>\n<name>ask</name>\n<path>{home}/skills/ask/SKILL.md</path>\n---\n");
         assert!(record.contains(&prompt) && record.contains("\n</skill>\n\nThe skill's input:\n\nquestion: why\n"));

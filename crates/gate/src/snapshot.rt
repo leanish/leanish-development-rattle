@@ -17,6 +17,15 @@ pub enum Source {
     Repository,
 }
 
+/// Why the reviewed sources couldn't say whether they report a repository's record for a version too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReviewGap {
+    /// Another run may settle it.
+    LookupFailed,
+    /// Their record's ranges don't tell.
+    Undecided,
+}
+
 #[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Advisory {
     /// The id its source uses (`GHSA-…`, `MAL-…`, `CVE-…`).
@@ -24,10 +33,12 @@ pub struct Advisory {
     /// That id and every alias the source lists.
     pub ids: Vec<String>,
     pub source: Source,
-    /// On a repository's record: the reviewed sources couldn't say whether they report it for this
-    /// version too.
-    pub is_review_unchecked: bool,
+    /// Only on a repository's record.
+    pub review_gap: Option<ReviewGap>,
     pub is_malicious: bool,
+    /// On a repository's record that the reviewed sources confirm: only the repository calls it malware, and every
+    /// reviewed source answered.
+    pub is_repository_malware: bool,
     pub summary: Option<String>,
     pub severity: Option<String>,
 }
@@ -192,7 +203,8 @@ pub mod tests {
             id: ids[0].to_string(),
             ids: ids.iter().map(|id| id.to_string()).collect(),
             source,
-            is_review_unchecked: false,
+            review_gap: None,
+            is_repository_malware: false,
             is_malicious: ids[0].starts_with("MAL-"),
             summary: None,
             severity: None,

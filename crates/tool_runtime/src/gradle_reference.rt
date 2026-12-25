@@ -333,7 +333,7 @@ mod tests {
     fn an_ignored_configuration_fails_the_same_way() {
         let failing = |failure: &str| {
             let mut configuration = configuration(":a", &[], &[]);
-            configuration.unresolved = vec![Unresolved { requested: "g:x:1".to_string(), failure: failure.to_string() }];
+            configuration.unresolved = vec![Unresolved { requested: "g:x:1".to_string(), failure: failure.to_string(), is_rate_limited: false }];
             inventory(vec![configuration])
         };
         let ignored = texts(&[":a"]);

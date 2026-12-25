@@ -93,7 +93,7 @@ impl Sources<'_> {
                 continue;
             }
             if !response.is_ok() {
-                return fail(format!("POM lookup of {}:{} failed with HTTP {}", version.name(), version.version, response.status));
+                return fail(format!("POM lookup of {}:{} failed with HTTP {}{}", version.name(), version.version, response.status, rate_limit_hint(response.status)));
             }
             return Ok(Some(response.text()));
         }
@@ -112,6 +112,11 @@ fn url_component(text: &str) -> Outcome<String> {
         return fail(format!("invalid npm registry URL component: {}", quoted(text)));
     }
     Ok(url::encoded(text))
+}
+
+/// What to do about it, when a request failed because there were too many.
+pub fn rate_limit_hint(status: u16) -> &'static str {
+    if status == 429 { ": the repository is getting too many requests, so run it again later" } else { "" }
 }
 
 pub fn pom_url(repository: &str, version: &PackageVersion) -> Outcome<String> {

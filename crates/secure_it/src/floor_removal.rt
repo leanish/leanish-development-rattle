@@ -319,6 +319,7 @@ mod tests {
             is_malicious: false,
             is_reviewed: true,
             is_repository_only: false,
+            is_repository_malware: false,
             summary: None,
             severity: None,
             locations: Vec::new(),

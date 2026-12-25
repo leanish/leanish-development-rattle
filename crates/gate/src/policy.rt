@@ -4,8 +4,10 @@
 //!
 //! A finding that only the package's own repository reports never fails what didn't change, even when
 //! it's tagged as malware. Otherwise whoever controls that repository could turn every pull request and
-//! the default branch red, with no exception possible. It needs every reviewed source's answer: a
-//! finding that one couldn't be asked about fails as any other.
+//! the default branch red, with no exception possible. For the same reason, when reviewed sources report a
+//! vulnerability that only the repository calls malware, what didn't change is judged as that vulnerability,
+//! with a warning. It needs every reviewed source's answer: a finding that one couldn't be asked about fails
+//! as any other.
 
 use crate::exceptions::Exceptions;
 use crate::findings::{Comparison, Finding};
@@ -44,6 +46,9 @@ pub fn of_comparison(comparison: &Comparison, exceptions: &Exceptions, snapshot:
         let problem = exceptions.problem_with(finding, snapshot, today).filter(|_| finding.is_malicious);
         match problem.map(|problem| format!("inherited: {}", problem)) {
             None => verdict.warnings.push(format!("inherited: {}", describe(finding))),
+            Some(_) if inherited.is_unchanged && finding.is_reviewed && finding.is_repository_malware => {
+                verdict.warnings.push(format!("inherited: {}", by_its_repositorys_word(finding)));
+            }
             Some(problem) if inherited.is_unchanged => verdict.add_standing(finding, problem),
             Some(problem) => verdict.failures.push(problem),
         }
@@ -55,12 +60,21 @@ pub fn of_comparison(comparison: &Comparison, exceptions: &Exceptions, snapshot:
 pub fn of_scan(findings: &[Finding], exceptions: &Exceptions, snapshot: &Snapshot, today: &str) -> Verdict {
     let mut verdict = Verdict::default();
     for finding in findings {
-        match exceptions.problem_with(finding, snapshot, today) {
+        let is_judged_as_vulnerability = finding.is_reviewed && finding.is_repository_malware;
+        if is_judged_as_vulnerability {
+            verdict.warnings.push(by_its_repositorys_word(finding));
+        }
+        let judged = Finding { is_malicious: finding.is_malicious && !is_judged_as_vulnerability, ..finding.clone() };
+        match exceptions.problem_with(&judged, snapshot, today) {
             None => verdict.notes.push(format!("excepted: {}", describe(finding))),
             Some(problem) => verdict.add_standing(finding, problem),
         }
     }
     verdict
+}
+
+fn by_its_repositorys_word(finding: &Finding) -> String {
+    format!("{}; only the package's own repository calls it malware, so code that didn't change is judged as with any vulnerability", describe(finding))
 }
 
 pub fn describe(finding: &Finding) -> String {
@@ -76,19 +90,21 @@ pub fn describe(finding: &Finding) -> String {
 
 #[cfg(test)]
 mod tests {
+    use data::json::Json;
+
     use super::*;
     use crate::fake::texts;
     use crate::findings::tests::located;
     use crate::findings::{compare, findings_of};
     use crate::snapshot::tests::{advisory, snapshot_of};
-    use crate::snapshot::{Advisory, Source};
+    use crate::snapshot::{Advisory, ReviewGap, Source};
 
     const TODAY: &str = "2026-01-01";
 
     fn sample() -> Snapshot {
         let detailed = Advisory { severity: Some("HIGH".to_string()), summary: Some("Bad".to_string()), ..advisory(&["GHSA-a", "CVE-1"], Source::Osv) };
         let own_malware = Advisory { is_malicious: true, ..advisory(&["GHSA-m"], Source::Repository) };
-        let unchecked = Advisory { is_review_unchecked: true, ..own_malware.clone() };
+        let unchecked = Advisory { review_gap: Some(ReviewGap::LookupFailed), ..own_malware.clone() };
         snapshot_of(vec![("a@1", vec![detailed]), ("a@2", vec![]), ("m@1", vec![advisory(&["MAL-1"], Source::Osv)]), ("r@1", vec![own_malware]), ("u@1", vec![unchecked])])
     }
 
@@ -101,6 +117,21 @@ mod tests {
         assert_eq!(verdict("a@1", "a@1").warnings, texts(&["inherited: a@1: GHSA-a (HIGH; CVE-1) Bad"]));
         assert_eq!(verdict("a@1", "a@2").notes, texts(&["fixed: a@1: GHSA-a (HIGH; CVE-1) Bad"]));
         assert_eq!(verdict("m@1", "m@1").failures, texts(&["inherited: m@1: MAL-1 is a known-malicious package (no exception can cover it)"]));
+    }
+
+    #[test]
+    fn a_vulnerability_that_its_repository_calls_malware_is_judged_as_one() {
+        let called = Advisory { is_malicious: true, is_repository_malware: true, ..advisory(&["GHSA-v"], Source::Osv) };
+        let snapshot = snapshot_of(vec![("v@1", vec![called])]);
+        let findings = |place: &str| findings_of(&[located("v@1", &[place])], &snapshot).unwrap();
+        let excepted = Json::parse(r#"{"vulnerabilities":[{"id":"GHSA-v","package":"v","version":"1","reason":"r","expires":"2026-02-01","paths":["x"]}]}"#).unwrap();
+        let word = "v@1: GHSA-v; only the package's own repository calls it malware, so code that didn't change is judged as with any vulnerability";
+        let scan = |exceptions: &Exceptions| of_scan(&findings("x"), exceptions, &snapshot, TODAY);
+        assert_eq!((scan(&Exceptions::default()).failures, scan(&Exceptions::default()).warnings), (texts(&["v@1: GHSA-v has no exception"]), texts(&[word])));
+        assert_eq!(scan(&Exceptions::read(&excepted).unwrap()).notes, texts(&["excepted: v@1: GHSA-v"]));
+        let compared = |base: &str, head: &str| of_comparison(&compare(&findings(base), &findings(head)), &Exceptions::default(), &snapshot, TODAY);
+        assert_eq!((compared("x", "x").failures.len(), compared("x", "x").warnings), (0, texts(&[&format!("inherited: {}", word)])));
+        assert_eq!(compared("y", "x").failures.len(), 1);
     }
 
     #[test]

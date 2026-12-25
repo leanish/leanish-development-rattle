@@ -36,7 +36,7 @@ pub fn prepare_unit_branch(publication: &Publication, unit: &UnitBranch, taken: 
             return Ok(());
         }
         let short = |commit: &str| commit.chars().take(12).collect::<String>();
-        fail(format!("the default branch moved while {} ran ({} → {}); the next run starts over", tool.name(), short(unit.base), short(&prepared.base)))
+        fail(format!("the base branch moved while {} ran ({} → {}); the next run starts over", tool.name(), short(unit.base), short(&prepared.base)))
     };
     if let Some(reusable) = unit.reusable {
         let merged = workspace.prepare(&publication.copy, &reusable.head_ref, Start::Merging)?;
@@ -83,7 +83,7 @@ mod tests {
         // The default branch moved, and then the pull request did too.
         world.prepared.lock().base = sha("f");
         let refusal = |world: &World| prepare_unit_branch(&world.publication(), &unit(None, Some(&own), &base), &mut Vec::new()).unwrap_err().message().to_string();
-        assert_eq!(refusal(&world), "the default branch moved while secure-it ran (bbbbbbbbbbbb → ffffffffffff); the next run starts over");
+        assert_eq!(refusal(&world), "the base branch moved while secure-it ran (bbbbbbbbbbbb → ffffffffffff); the next run starts over");
         world.prepared.lock().remote_head = Some(sha("9"));
         assert_eq!(refusal(&world), "url moved while secure-it prepared it");
         assert!(!world.noted().contains(&"revert".to_string()));

@@ -345,7 +345,7 @@ impl<W: Work + Drop> Flow<'_, W> {
             check_decided(computed, &previous)?;
         }
         let Some(computed) = computed.filter(|computed| !computed.is_empty()) else {
-            publication.close_and_delete(own.number, &own.head_sha, "Recomputed on the default branch: this unit has nothing left to move.", false)?;
+            publication.close_and_delete(own.number, &own.head_sha, "Recomputed on the base branch: this unit has nothing left to move.", false)?;
             return Ok(Rebase::Retired);
         };
         let hands = look.hands();

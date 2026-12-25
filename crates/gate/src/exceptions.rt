@@ -109,6 +109,19 @@ impl Exceptions {
     }
 }
 
+/// The exceptions as they stand on a day, for choosing a version by the verdict's own rules.
+#[derive(Clone, Drop)]
+pub struct Excuses<'a> {
+    pub exceptions: &'a Exceptions,
+    pub today: String,
+}
+
+impl Excuses<'_> {
+    pub fn cover(&self, finding: &Finding, snapshot: &Snapshot) -> bool {
+        self.exceptions.problem_with(finding, snapshot, &self.today).is_none()
+    }
+}
+
 impl VulnerabilityException {
     /// Why this, which names `finding`, doesn't excuse it.
     fn problem_with(&self, finding: &Finding, label: &str, today: &str) -> Option<String> {

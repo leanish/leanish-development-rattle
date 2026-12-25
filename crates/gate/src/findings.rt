@@ -35,6 +35,8 @@ pub struct Finding {
     pub is_reviewed: bool,
     /// Only the project's repository reports it, and every reviewed source answered.
     pub is_repository_only: bool,
+    /// It's malware by its repository's word alone: every reviewed source answered, and none calls it that.
+    pub is_repository_malware: bool,
     pub summary: Option<String>,
     pub severity: Option<String>,
     pub locations: Vec<String>,
@@ -75,6 +77,7 @@ impl Evidence {
 struct Group {
     ids: BTreeSet<String>,
     is_malicious: bool,
+    is_reviewed_malware: bool,
     is_reviewed: bool,
     is_unchecked: bool,
     summary: Option<String>,
@@ -90,6 +93,7 @@ pub fn findings_of(packages: &[Located], snapshot: &Snapshot) -> Outcome<Vec<Fin
             let group = groups.get_or_add(&snapshot.group(&advisory.id), || Group {
                 ids: BTreeSet::new(),
                 is_malicious: false,
+                is_reviewed_malware: false,
                 is_reviewed: false,
                 is_unchecked: false,
                 summary: None,
@@ -97,8 +101,9 @@ pub fn findings_of(packages: &[Located], snapshot: &Snapshot) -> Outcome<Vec<Fin
             });
             group.ids.extend(advisory.ids.iter().cloned());
             group.is_malicious |= advisory.is_malicious;
+            group.is_reviewed_malware |= advisory.is_malicious && advisory.is_reviewed() && !advisory.is_repository_malware;
             group.is_reviewed |= advisory.is_reviewed();
-            group.is_unchecked |= advisory.is_review_unchecked;
+            group.is_unchecked |= advisory.review_gap.is_some();
             group.summary = group.summary.take().or(advisory.summary.clone());
             group.severity = group.severity.take().or(advisory.severity.clone());
         }
@@ -109,6 +114,7 @@ pub fn findings_of(packages: &[Located], snapshot: &Snapshot) -> Outcome<Vec<Fin
             is_malicious: group.is_malicious,
             is_reviewed: group.is_reviewed,
             is_repository_only: !group.is_reviewed && !group.is_unchecked,
+            is_repository_malware: group.is_malicious && !group.is_reviewed_malware && !group.is_unchecked,
             summary: group.summary,
             severity: group.severity,
             locations: located.locations.clone(),
@@ -163,7 +169,7 @@ pub mod tests {
     use super::*;
     use crate::fake::texts;
     use crate::snapshot::tests::{advisory, npm, snapshot_of};
-    use crate::snapshot::{Advisory, Source};
+    use crate::snapshot::{Advisory, ReviewGap, Source};
 
     pub fn located(label: &str, locations: &[&str]) -> Located {
         Located { version: npm(label), locations: locations.iter().map(|location| location.to_string()).collect() }
@@ -173,7 +179,7 @@ pub mod tests {
     fn joins_the_advisories_of_a_group() {
         let osv = Advisory { summary: Some("first".to_string()), ..advisory(&["GHSA-a", "CVE-1"], Source::Osv) };
         let repository = Advisory { severity: Some("HIGH".to_string()), summary: Some("second".to_string()), ..advisory(&["CVE-1", "X"], Source::Repository) };
-        let alone = Advisory { is_review_unchecked: true, ..advisory(&["GHSA-z"], Source::Repository) };
+        let alone = Advisory { review_gap: Some(ReviewGap::Undecided), ..advisory(&["GHSA-z"], Source::Repository) };
         let snapshot = snapshot_of(vec![("a@1", vec![osv, repository, alone])]);
         let findings = findings_of(&[located("a@1", &["x"])], &snapshot).unwrap();
         assert_eq!((findings.len(), findings[0].advisory.as_str()), (2, "GHSA-a"));

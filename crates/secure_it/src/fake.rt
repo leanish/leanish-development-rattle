@@ -582,7 +582,7 @@ pub fn advisory(id: &str) -> Advisory {
         Some(id) => (Source::Repository, id),
         None => (Source::Osv, id),
     };
-    Advisory { id: id.to_string(), ids: vec![id.to_string()], source, is_review_unchecked: false, is_malicious: id.starts_with("MAL-"), summary: None, severity: None }
+    Advisory { id: id.to_string(), ids: vec![id.to_string()], source, review_gap: None, is_repository_malware: false, is_malicious: id.starts_with("MAL-"), summary: None, severity: None }
 }
 
 /// This machine, whose programs do run.

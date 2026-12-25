@@ -173,6 +173,7 @@ fn occurrence_proof(version: &PackageVersion, occurrence: &Occurrence, inputs: &
         own: own.clone(),
         is_malicious: false,
         versions: candidate_versions(inputs.config, &version.package, &occurrence.from, &version.version, &listed)?,
+        exceptions: None,
     };
     let bundles = RegistryBundles { name, reader: inputs.reader, registry: inputs.registry };
     let services = CarrierServices { bundles: &bundles, scanner: inputs.scanner, catalog: inputs.catalog, config: inputs.config, now: inputs.now };

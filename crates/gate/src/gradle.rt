@@ -77,6 +77,8 @@ pub struct Declaration {
 pub struct Unresolved {
     pub requested: String,
     pub failure: String,
+    /// A repository answered that it got too many requests, so it may well resolve later.
+    pub is_rate_limited: bool,
 }
 
 /// Who brought what, as `group:name:version` for modules and Gradle's own name for the rest.
@@ -188,7 +190,7 @@ impl Reader<'_> {
 
     fn unresolved(&self, item: &Object) -> Outcome<Unresolved> {
         let failure = self.text_if_there(item, "failure")?.unwrap_or("unknown failure".to_string());
-        Ok(Unresolved { requested: self.text(item, "requested", "requested")?, failure })
+        Ok(Unresolved { requested: self.text(item, "requested", "requested")?, failure, is_rate_limited: flag(item, "rateLimited")? })
     }
 }
 
@@ -216,7 +218,7 @@ fn flag(item: &Object, name: &str) -> Outcome<bool> {
     match item.get(name) {
         None => Ok(false),
         Some(Json::Bool(true)) => Ok(true),
-        Some(_) => fail(format!("Gradle inventory: a declaration's {} flag must be true when present", name)),
+        Some(_) => fail(format!("Gradle inventory: a {} flag must be true when present", name)),
     }
 }
 
@@ -353,7 +355,7 @@ fn write_declaration(declaration: &Declaration) -> Json {
 }
 
 fn write_configuration(configuration: &Configuration) -> Json {
-    let unresolved = configuration.unresolved.iter().map(|entry| object(vec![("requested", Some(Json::text(&entry.requested))), ("failure", Some(Json::text(&entry.failure)))]));
+    let unresolved = configuration.unresolved.iter().map(|entry| object(vec![("requested", Some(Json::text(&entry.requested))), ("failure", Some(Json::text(&entry.failure))), ("rateLimited", if entry.is_rate_limited { Some(Json::Bool(true)) } else { None })]));
     let edges = configuration.edges.iter().map(|edge| {
         object(vec![("from", Some(Json::text(&edge.from))), ("to", Some(Json::text(&edge.to))), ("constraint", Some(Json::Bool(edge.is_constraint)))])
     });
@@ -683,16 +685,28 @@ pub fn located(inventory: &GradleInventory) -> Vec<Located> {
     by_version.into_values()
 }
 
-/// The configurations that didn't resolve whole, unless they're ignored.
+/// The configurations that didn't resolve whole, unless they're ignored. What a repository's rate limit left out is one
+/// problem.
 pub fn resolution_problems(inventory: &GradleInventory, ignored: &[String]) -> Vec<String> {
     let mut problems = Vec::new();
+    let mut rate_limited = Vec::new();
     for (build, configuration) in configurations(inventory) {
         let place = location(build, &configuration.id);
         if ignored.contains(&place) {
             continue;
         }
         problems.extend(configuration.error.iter().map(|error| format!("Gradle {} didn't resolve: {}", place, error)));
-        problems.extend(configuration.unresolved.iter().map(|missing| format!("Gradle {} couldn't resolve {}: {}", place, missing.requested, missing.failure)));
+        let (limited, failed): (Vec<&Unresolved>, Vec<&Unresolved>) = configuration.unresolved.iter().partition(|missing| missing.is_rate_limited);
+        problems.extend(failed.iter().map(|missing| format!("Gradle {} couldn't resolve {}: {}", place, missing.requested, missing.failure)));
+        rate_limited.extend(limited.iter().map(|missing| missing.requested.clone()));
+    }
+    let rate_limited = distinct(rate_limited);
+    if let Some((first, others)) = rate_limited.split_first() {
+        let others = if others.is_empty() { String::new() } else { format!(" and {} more", others.len()) };
+        problems.push(format!(
+            "Gradle couldn't resolve {}{}, because a repository answered 429 (too many requests). Run it again later. In GitHub Actions, run the whole workflow, because its failed jobs alone would reuse this result",
+            first, others
+        ));
     }
     problems
 }
@@ -729,7 +743,7 @@ mod tests {
         assert_eq!(failing(r#""tree":"t""#, r#""tree":"u""#), "Gradle inventory was made from u, not t");
         assert_eq!(failing(r#""build":".""#, r#""build":"x""#), "Gradle inventory covers builds x, missing . from supply-chain.json");
         assert_eq!(failing(r#""edges":["#, r#""other":["#), "Gradle inventory (.): :run.edges must be a list");
-        assert_eq!(failing(r#""strict":true"#, r#""strict":false"#), "Gradle inventory: a declaration's strict flag must be true when present");
+        assert_eq!(failing(r#""strict":true"#, r#""strict":false"#), "Gradle inventory: a strict flag must be true when present");
         assert_eq!(failing(r#""version":"1"}],"unresolved"#, r#""version":""}],"unresolved"#), "Gradle inventory (.): :run has a malformed version");
         assert_eq!(failing(r#""kind":"project""#, r#""kind":"x""#), "Gradle inventory (.): malformed configuration");
     }
@@ -775,6 +789,21 @@ mod tests {
     fn exported(outputs: &[(&str, &str)]) -> Outcome<GradleInventory> {
         let folder = repository(outputs);
         run(&platform::machine::ThisMachine::new(), folder.path(), &[".".to_string()], "t", &Additions::default())
+    }
+
+    #[test]
+    fn a_rate_limit_is_one_problem() {
+        let limited = |id: &str, requested: &str| format!(r#"{{"id":"{}","kind":"project","resolved":[],"unresolved":[{{"requested":"{}","failure":"no","rateLimited":true}}],"declared":[],"edges":[]}}"#, id, requested);
+        let read = |raw: &Json| GradleInventory::read(raw, "t", &texts(&["."])).unwrap();
+        let problems = |configurations: &[String]| {
+            let raw = format!(r#"{{"schemaVersion":3,"tree":"t","builds":[{{"build":".","configurations":[{}]}}]}}"#, configurations.join(","));
+            let inventory = read(&Json::parse(&raw).unwrap());
+            assert_eq!(read(&inventory.write()), inventory);
+            resolution_problems(&inventory, &[])
+        };
+        let end = ", because a repository answered 429 (too many requests). Run it again later. In GitHub Actions, run the whole workflow, because its failed jobs alone would reuse this result";
+        assert_eq!(problems(&[limited(":a", "g:b:1"), limited(":b", "g:b:1")]), [format!("Gradle couldn't resolve g:b:1{}", end)]);
+        assert_eq!(problems(&[limited(":a", "g:b:1"), limited(":b", "g:c:1")]), [format!("Gradle couldn't resolve g:b:1 and 1 more{}", end)]);
     }
 
     #[test]

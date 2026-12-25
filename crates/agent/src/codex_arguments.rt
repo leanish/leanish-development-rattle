@@ -58,7 +58,10 @@ pattern!(PLAIN_NAME, r"^[A-Za-z_][A-Za-z0-9_]*$", "");
 pub fn environment_arguments(environment: &Environment) -> Vec<String> {
     let names = environment.keys().filter(|name| PLAIN_NAME.test(name) && !OWN_KEYS.contains(&name.as_str()));
     let names = Json::List(names.map(|name| Json::text(name)).collect()).compact();
-    settings(&["shell_environment_policy.ignore_default_excludes=true".to_string(), format!("shell_environment_policy.include_only={}", names)])
+    let mut policy = vec!["shell_environment_policy.ignore_default_excludes=true".to_string(), format!("shell_environment_policy.include_only={}", names)];
+    // By value, since Codex itself runs with an empty one, which its commands would inherit.
+    policy.extend(environment.get("HOME").map(|home| format!("shell_environment_policy.set.HOME={}", Json::text(home).compact())));
+    settings(&policy)
 }
 
 #[cfg(test)]
@@ -89,5 +92,7 @@ mod tests {
     fn names_the_variables_of_its_commands() {
         let environment: Environment = ["PATH", "GH_TOKEN", "CODEX_API_KEY", "A.B", "BASH_FUNC_x%%"].iter().map(|name| (name.to_string(), String::new())).collect();
         assert_eq!(environment_arguments(&environment)[3], "shell_environment_policy.include_only=[\"GH_TOKEN\",\"PATH\"]");
+        let with_home = Environment::from([("HOME".to_string(), "/home/a b".to_string())]);
+        assert_eq!(environment_arguments(&with_home)[5], "shell_environment_policy.set.HOME=\"/home/a b\"");
     }
 }

@@ -2,7 +2,7 @@
 
 The goal is the same tools, in a language that can prove what it does. The rewrite is useful only if it can be checked against the original, so it keeps the original's behavior, not its structure.
 
-**Baseline:** [`leanish/leanish-development`](https://github.com/leanish/leanish-development) at `1677af0` (0.12.0 in development), about 35,800 lines of TypeScript in six packages. Rattle is pinned to `3237c14`, its only public commit.
+**Baseline:** [`leanish/leanish-development`](https://github.com/leanish/leanish-development) at `eb8dd9d` (v0.12.2), about 35,800 lines of TypeScript in six packages. Rattle is pinned to `3237c14`, its only public commit.
 
 ## What Rattle allows
 

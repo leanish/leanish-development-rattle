@@ -63,6 +63,8 @@ impl Tool {
     pub fn branch(self, now: Moment, topic: &str) -> Outcome<String> {
         let slug = NOT_IN_BRANCHES.replace_all(&topic.to_lowercase(), |_| "-".to_string());
         let slug = first_units(slug.trim_matches(['-', '.']), TOPIC_LIMIT);
+        // The cut can leave a period at the end, which git refuses.
+        let slug = slug.strip_suffix('.').unwrap_or(&slug);
         if slug.is_empty() {
             return fail(format!("a {} branch needs a topic with letters or digits; got '{}'", self.name(), topic));
         }

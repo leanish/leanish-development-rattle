@@ -391,7 +391,7 @@ mod tests {
                 }
                 if self.unresolved.contains(&to.as_str()) {
                     configuration.resolved.retain(|module: &Coordinates| module.name != "okio");
-                    configuration.unresolved.push(Unresolved { requested: "sq:okio:1".to_string(), failure: "gone".to_string() });
+                    configuration.unresolved.push(Unresolved { requested: "sq:okio:1".to_string(), failure: "gone".to_string(), is_rate_limited: false });
                 }
             }
             self.probed.lock().push(to);

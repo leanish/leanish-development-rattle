@@ -247,7 +247,7 @@ impl Publication<'_> {
     #[unconfined]
     fn retire(&self, number: u64, head: &str) -> String {
         const LEFT: &str = "it's no longer the tool's open draft at that head with an outdated body, so the tool leaves it: if it's still open, nobody took it over and its description doesn't match its head, close it, and a later run recomputes it";
-        let comment = format!("{} couldn't confirm updating this PR's description after pushing to it, so the description may not match its head. Closing it: a later run recomputes the change from the default branch.", self.tool());
+        let comment = format!("{} couldn't confirm updating this PR's description after pushing to it, so the description may not match its head. Closing it: a later run recomputes the change from the base branch.", self.tool());
         // Marked as ready, someone took it over. With this head in its body, the update worked after all.
         let is_outdated_draft = |own: &Own| own.pull_request.is_draft && own.state.head != head;
         match self.close_if(number, head, None, &comment, is_outdated_draft) {

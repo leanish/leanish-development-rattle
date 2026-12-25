@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use data::failure::{fail, Outcome};
 use data::json::{Json, Object};
-use data::ordered::Ordered;
+use data::ordered::{distinct, Ordered};
+use data::text::units;
 use gate::floors::Floor;
 use gate::node_runtime::{node_runtime, node_type_problem, node_type_versions, Declaration, NodeRuntime};
 use gate::npm_lock::NPM_REGISTRY;
@@ -27,12 +28,14 @@ use crate::npm_retention::Retention;
 use crate::npm_targets::{decide, Choice, Decision, TargetInputs, TargetSources, Targets, Versions, NODE_TYPES};
 use crate::npm_window::{window_for, NpmWindow};
 use crate::override_raises::{check_landed, raise_overrides};
-use crate::plan::{BumpPlan, NpmResult};
+use crate::plan::NpmResult;
 use crate::rehoists::rehoisted;
-use crate::units::Unit;
+use crate::units::{DirectMove, Unit};
 
 /// How many times npm resolves a lockfile again before it's given up.
 const MOST_PASSES: usize = 4;
+/// The most characters of split notes that a pull request lists, which keeps them a small part of its plan block.
+const SPLIT_NOTES_LIMIT: usize = 2_000;
 const LOCKFILES: [&str; 2] = ["package-lock.json", "npm-shrinkwrap.json"];
 
 #[derive(Clone, Copy)]
@@ -90,9 +93,12 @@ pub fn compute(inputs: &NpmInputs) -> Outcome<NpmResult> {
         }
     }
     let mut all = NpmResult::default();
+    let mut splits = Vec::new();
     let mut notes: BTreeSet<String> = shared.window.notes.iter().cloned().collect();
     for (lockfile, graph) in lockfiles {
-        let result = Lockfile::new(lockfile, graph, inputs, &shared)?.compute()?;
+        let own = Lockfile::new(lockfile, graph, inputs, &shared)?;
+        let (result, own_splits) = own.compute()?;
+        splits.extend(own_splits);
         all.files.retain(|(path, _)| !result.files.iter().any(|(other, _)| other == path));
         all.files.extend(result.files.iter().cloned());
         all.changes.extend(result.changes.iter().cloned());
@@ -100,6 +106,7 @@ pub fn compute(inputs: &NpmInputs) -> Outcome<NpmResult> {
         all.undecided.extend(result.undecided.iter().cloned());
         notes.extend(result.notes.iter().cloned());
     }
+    notes.extend(within_limit(splits));
     all.notes = notes.into_iter().collect();
     Ok(all)
 }
@@ -180,8 +187,9 @@ impl<'a> Lockfile<'a> {
         paths::join(&[self.inputs.root, &self.folder])
     }
 
+    /// With the notes of the packages that the moves split.
     #[unconfined]
-    fn compute(&self) -> Outcome<NpmResult> {
+    fn compute(&self) -> Outcome<(NpmResult, Vec<String>)> {
         let is_major = self.inputs.unit.is_major();
         let mut planned = self.planned_manifests()?;
         let (mut notes, mut undecided, mut raises) = (Vec::new(), Vec::new(), Vec::new());
@@ -216,13 +224,23 @@ impl<'a> Lockfile<'a> {
         if graph.copies().iter().any(|copy| copy.name == NODE_TYPES) {
             notes.push(node_type_problem(&self.shared.runtime));
         }
-        Ok(NpmResult {
+        let splits = if is_major { Vec::new() } else { self.split_notes(&graph) };
+        let result = NpmResult {
             files: changed,
             changes: changes_between(self.path, self.base, &graph),
             rehoisted: rehoisted(self.base, &graph).iter().map(|name| package_in(self.path, name)).collect(),
             notes,
             undecided,
-        })
+        };
+        Ok((result, splits))
+    }
+
+    /// One for each moved package that had a single copy, bundled ones aside, and ends with several versions. The move
+    /// stands, and a person decides whether the extra copy is worth it.
+    fn split_notes(&self, graph: &NpmGraph) -> Vec<String> {
+        let is_here = |own: &&DirectMove| own.declarations.iter().any(|declaration| declaration.lockfile == self.path);
+        let moved = distinct(self.inputs.unit.moves.iter().filter(is_here).map(|own| own.name.clone()).collect());
+        moved.iter().filter_map(|name| split_note(self.path, name, self.base, graph)).collect()
     }
 
     /// Runs npm until every copy is where it was decided. Gives that graph, with what was decided.
@@ -415,6 +433,42 @@ impl<'a> Lockfile<'a> {
     }
 }
 
+fn split_note(lockfile: &str, name: &str, base: &NpmGraph, graph: &NpmGraph) -> Option<String> {
+    let copies_of = |graph: &NpmGraph| graph.copies().into_iter().filter(|copy| copy.name == name && !copy.is_bundled).collect::<Vec<Copy>>();
+    let copies = copies_of(graph);
+    let mut places: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for copy in &copies {
+        places.entry(&copy.version).or_default().push(&copy.path);
+    }
+    if copies_of(base).len() != 1 || places.len() < 2 {
+        return None;
+    }
+    let shown = places.iter().map(|(version, paths)| {
+        let others = paths.len().saturating_sub(1);
+        let more = if others > 0 { format!(" and {} more", others) } else { String::new() };
+        format!("{} at {}{}", version, paths.iter().min().copied().unwrap_or(""), more)
+    });
+    Some(format!("{}: {} went from one copy to {}: {}", lockfile, name, copies.len(), shown.collect::<Vec<String>>().join(", ")))
+}
+
+/// Those that fit, in order, and how many don't.
+fn within_limit(splits: Vec<String>) -> Vec<String> {
+    let (mut fitting, mut length, mut omitted) = (Vec::new(), 0_usize, 0_usize);
+    for note in splits {
+        let with_it = length.saturating_add(units(&note));
+        if with_it > SPLIT_NOTES_LIMIT {
+            omitted = omitted.saturating_add(1);
+            continue;
+        }
+        length = with_it;
+        fitting.push(note);
+    }
+    if omitted > 0 {
+        fitting.push(format!("notes of packages that went from one copy to several versions, left out for length: {}", omitted));
+    }
+    fitting
+}
+
 /// Every path whose copy differs.
 pub fn changes_between(lockfile: &str, base: &NpmGraph, head: &NpmGraph) -> Vec<CopyChange> {
     let by_path = |graph: &NpmGraph| graph.copies().into_iter().map(|copy| (copy.path.clone(), copy)).collect::<BTreeMap<String, Copy>>();
@@ -430,26 +484,6 @@ pub fn changes_between(lockfile: &str, base: &NpmGraph, head: &NpmGraph) -> Vec<
     changes.collect()
 }
 
-/// A plan read from a pull request with which packages only moved, worked out again from the lockfiles: what a body says
-/// about it is never believed. It has none if the lockfiles changed in another way than it records, or can't be read.
-pub fn with_rehoists(plan: BumpPlan, base: &dyn Tree, head: &dyn Tree) -> Outcome<BumpPlan> {
-    let mut lockfiles: Vec<String> = plan.npm_files.iter().map(|file| file.path.clone()).filter(|path| is_npm_lock(path)).collect();
-    lockfiles.sort();
-    let (mut changes, mut moved) = (Vec::new(), Vec::new());
-    for lockfile in &lockfiles {
-        let graph = |text: Option<String>| text.and_then(|text| Json::parse(&text).ok()).and_then(|lock| NpmGraph::new(&lock).ok());
-        let (Some(before), Some(after)) = (graph(base.read(lockfile)?), graph(head.read(lockfile)?)) else {
-            return Ok(plan);
-        };
-        changes.extend(changes_between(lockfile, &before, &after));
-        moved.extend(rehoisted(&before, &after).iter().map(|name| package_in(lockfile, name)));
-    }
-    if changes.len() != plan.change_count || !changes.starts_with(&plan.changes) {
-        return Ok(plan);
-    }
-    Ok(BumpPlan { rehoisted: moved, ..plan })
-}
-
 #[cfg(test)]
 mod tests {
     use platform::files::TemporaryFolder;
@@ -459,7 +493,6 @@ mod tests {
     use crate::fake::{done, npm_move, routine, texts, FakeMachine, Files};
     use crate::npm_targets::tests::Registry;
     use crate::override_raises::tests::floor;
-    use crate::units::DirectMove;
 
     /// npm for a root that asks for `lib` and `top`, where `top` asks for `deep`. It installs what the manifest says exactly,
     /// or else keeps what is locked if it fits, but when it updates. Then it takes what `wanted.txt` says: `name version`,
@@ -548,6 +581,21 @@ mod tests {
     }
 
     #[test]
+    fn a_move_that_splits_its_only_copy_is_noted() {
+        let graph = |copies: &[(&str, &str)]| {
+            let copies = copies.iter().map(|(path, version)| format!(r#""node_modules/{}":{{"version":"{}"}}"#, path, version)).collect::<Vec<String>>();
+            done(NpmGraph::new(&Json::parse(&format!(r#"{{"packages":{{"":{{}},{}}}}}"#, copies.join(","))).unwrap()))
+        };
+        let note = |base: &[(&str, &str)], head: &[(&str, &str)]| split_note("package-lock.json", "x", &graph(base), &graph(head));
+        let split = [("x", "2.0.0"), ("b/node_modules/x", "1.0.0"), ("a/node_modules/x", "1.0.0")];
+        assert_eq!(note(&[("x", "1.0.0")], &split).as_deref(), Some("package-lock.json: x went from one copy to 3: 1.0.0 at node_modules/a/node_modules/x and 1 more, 2.0.0 at node_modules/x"));
+        assert_eq!(note(&[("x", "1.0.0"), ("a/node_modules/x", "1.0.0")], &split), None);
+        assert_eq!(note(&[("x", "1.0.0")], &[("x", "2.0.0"), ("a/node_modules/x", "2.0.0")]), None);
+        let long = "n".repeat(1_500);
+        assert_eq!(within_limit(vec![long.clone(), long.clone(), "short".to_string()]), [long, "short".to_string(), "notes of packages that went from one copy to several versions, left out for length: 1".to_string()]);
+    }
+
+    #[test]
     fn a_locked_young_version_stays() {
         let repository = Repository::new("{}", NEWEST);
         let result = done(repository.compute(vec![npm_move("lib", "1.0.0", "1.1.0")], false, "lib 1.0.0 1.1.0\ntop 1.0.0\ndeep 1.0.0! 1.1.0! 1.2.0!"));
@@ -587,18 +635,5 @@ mod tests {
         let mut other = planned();
         other[0].declarations[0].spec = "github:a/b".to_string();
         assert!(Repository::new("{}", NEWEST).compute(other, false, REGISTRY).unwrap_err().message().ends_with("can't be moved to 1.1.0 mechanically"));
-    }
-
-    #[test]
-    fn a_read_plan_learns_what_only_moved() {
-        let packages = |rest: &str| format!(r#"{{"packages":{{"":{{"dependencies":{{"a":"1"}}}},"node_modules/a":{{"version":"1.0.0","dependencies":{{"x":"1"}}}},{}:{{"version":"1.0.0"}}}}}}"#, rest);
-        let (before, after) = (packages(r#""node_modules/x""#), packages(r#""node_modules/a/node_modules/x""#));
-        let (base, head) = (Files::of(&[("package-lock.json", &before)]), Files::of(&[("package-lock.json", &after)]));
-        let graph = |text: &str| done(NpmGraph::new(&Json::parse(text).unwrap()));
-        let npm = NpmResult { files: vec![("package-lock.json".to_string(), after.clone())], changes: changes_between("package-lock.json", &graph(&before), &graph(&after)), ..NpmResult::default() };
-        let plan = done(BumpPlan::new(&routine(Vec::new()), &npm, |_, _| -> Outcome<Option<String>> { Ok(None) }));
-        assert_eq!(done(with_rehoists(plan.clone(), &base, &head)).rehoisted, vec![package_in("package-lock.json", "x")]);
-        assert!(done(with_rehoists(BumpPlan { change_count: 3, ..plan.clone() }, &base, &head)).rehoisted.is_empty());
-        assert!(done(with_rehoists(plan, &base, &Files::of(&[]))).rehoisted.is_empty());
     }
 }
