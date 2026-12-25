@@ -1,1 +1,1 @@
-{ "npm": { "lockfiles": ["package-lock.json"], "registries": ["https://registry.npmjs.org"] }, "releaseAgeDays": 7, "trustedPackages": { "GitHub Actions": { "owners": ["actions"] } } }
+{ "npm": { "lockfiles": ["package-lock.json"], "registries": ["https://registry.npmjs.org"] }, "releaseAgeDays": 30, "trustedPackages": { "GitHub Actions": { "owners": ["actions"] } } }
