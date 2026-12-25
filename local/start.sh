@@ -2,8 +2,7 @@
 # Runs a program of this repository on a Mac: start.sh NAME ARGUMENTS...
 #
 # Rattle only compiles for Linux on x86-64, so the program runs in a container, without a network. What it wants to run
-# (git, gh, npm, the coding agents...) runs on the Mac itself, started by helper.mjs. It works on the same files at the
-# same paths, but only under the home and the temporary folders.
+# (git, gh, npm, the coding agents...) runs on the Mac itself, started by helper.mjs, which reads and writes the files too.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd -P)

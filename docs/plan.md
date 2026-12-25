@@ -12,7 +12,7 @@ The goal is the same tools, in a language that can prove what it does. The rewri
 
 ## Decisions
 
-They describe the finished rewrite. Two parts don't exist yet: the recorded comparison (7), so for now [a probe](../tools/probe.mjs) compares chosen functions, and the Mac helper (8), so for now Docker on a Mac only proves, tests and builds.
+They were made before the port, except where they say that something is done. The comparison (7) ended up being [live runs of both](checked.md) instead of recorded cases, along with [a probe](../tools/probe.mjs) of chosen functions.
 
 1. **Stay compatible with the original:** commands, exit codes, output, configuration files, PR and issue formats. Either implementation can read what the other wrote.
 2. **Port in order of value:** gate, tool-runtime, agent-runtime, bump-it, secure-it, setup. Rattle supports the gate's platform, the rest depend on the gate, and a stop at any point leaves something that works.

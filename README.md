@@ -5,14 +5,22 @@
 This experiment rewrites [leanish-development](https://github.com/leanish/leanish-development) in
 [Rattle](https://github.com/anthropics/rattle), Anthropic's Rust-like verified language, to find out.
 
-> **Use [the TypeScript project](https://github.com/leanish/leanish-development), not this one.** The rewrite is unfinished,
-> and Rattle is a research preview: unmaintained, not security audited, and not for production, according to its authors.
+> **Use [the TypeScript project](https://github.com/leanish/leanish-development), not this one.** Rattle is a
+> research preview: unmaintained, not security audited, and not for production, according to its authors.
 
 ## What "proved" means here
 
 A proof covers one crate, and only the properties stated about it. It trusts the C functions the crate calls, and it doesn't
-cover the final executable. So [a probe](tools/probe.mjs) also compares chosen functions with the original's, and
-[the plan](docs/plan.md) asks for the same answers on recorded cases.
+cover the final executable. So the port was also [run side by side with the original](docs/checked.md), and [a probe](tools/probe.mjs) compares chosen
+functions.
+
+For every crate, the proofs say that safe code has no undefined behavior, overflow or index out of bounds. Only one property of
+the gate itself is proved: [a run that fails or doesn't finish never passes](crates/gate/src/verdict.rt).
+
+## What there is
+
+The gate, `bump-it`, `secure-it` and their installer, all in native Rattle, following the original's v0.12.2.
+[What differs](docs/differences.md) lists what isn't ported, and [what was checked](docs/checked.md) what was never run for real.
 
 ## Check it yourself
 
@@ -26,7 +34,14 @@ tools/rattle.sh test gate             # run its tests
 tools/rattle.sh build supply_chain    # build the program
 ```
 
-Programs run on x86-64 Linux only. Rattle has no official compiler to download, so
+Programs run on x86-64 Linux only. On a Mac, [`local/start.sh`](local/start.sh) runs them in a container that has nothing else,
+and does on the Mac what they ask for. It needs Docker and Node.js 24:
+
+```bash
+local/start.sh supply-chain scan --head worktree --repo ../my-repo
+```
+
+Rattle has no official compiler to download, so
 [`toolchain.yml`](.github/workflows/toolchain.yml) builds it from [a fixed commit](toolchain/RATTLE_COMMIT) of Anthropic's
 source. That takes about four hours.
 
