@@ -14,7 +14,7 @@ function home(tool) {
   writeFileSync(join(folder, "start.sh"), tool);
   // Only a Mac has lockf. This one always gets the lock.
   if (!existsSync("/usr/bin/lockf")) {
-    writeFileSync(join(folder, "lockf"), '#!/bin/bash\nshift 4\nexec "$@"\n');
+    writeFileSync(join(folder, "lockf"), '#!/bin/bash\ntouch "$4"\nshift 4\nexec "$@"\n');
     chmodSync(join(folder, "lockf"), 0o755);
   }
   return folder;

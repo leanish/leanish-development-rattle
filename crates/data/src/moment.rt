@@ -85,7 +85,7 @@ impl Moment {
             return None;
         }
         let month = MONTHS.iter().position(|name| *name == month)? + 1;
-        Moment::read(&format!("{}-{:02}-{}T{}Z", year, month, day, time))
+        Moment::read(&format!("{}-{:02}-{:0>2}T{}Z", year, month, day, time))
     }
 }
 
@@ -235,6 +235,8 @@ mod tests {
     #[test]
     fn reads_a_headers_date() {
         assert_eq!(Moment::read_http("Tue, 22 Dec 2026 10:00:00 GMT").map(|moment| moment.iso()), Some("2026-12-22T10:00:00.000Z".to_string()));
+        // Not as the standard writes it, but some servers do.
+        assert_eq!(Moment::read_http("Tue, 8 Dec 2026 07:01:36 GMT").map(|moment| moment.iso()), Some("2026-12-08T07:01:36.000Z".to_string()));
         assert_eq!(Moment::read_http("yesterday"), None);
     }
 
