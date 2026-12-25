@@ -18,7 +18,7 @@ git fetch --quiet origin main
 # The programs have to be of the sources that the release has.
 programs=$(awk '$1 == "tag" { print $2 }' toolchain/PROGRAMS)
 built=$(gh api "repos/$repository/commits/$programs" --jq .sha)
-git diff --quiet "$built" HEAD -- crates toolchain/RATTLE_COMMIT toolchain/SHA256 ||
+git diff --quiet "$built" HEAD -- crates toolchain MODULE.bazel .bazelrc .bazelversion ':!toolchain/PROGRAMS' ||
   { echo "the sources changed since $programs: publish the programs again and pin them" >&2; exit 1; }
 
 folder=$(mktemp -d)
