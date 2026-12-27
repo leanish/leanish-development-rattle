@@ -1,6 +1,6 @@
 # How it was checked against the original
 
-On 2026-12-25, against `eb8dd9d` (v0.12.2). These are runs of both programs over the same input at the same time, with the real network. They aren't a proof, and nothing repeats them automatically.
+On 2026-12-25, against [`eb8dd9d`](https://github.com/leanish/leanish-development/commit/eb8dd9d), on `main` after v0.12.2. These are runs of both programs over the same input at the same time, with the real network. They aren't a proof, and nothing repeats them automatically.
 
 **The gate**, on an Apple silicon Mac, over two synthetic repositories and local clones of three real ones, with npm, Gradle and GitHub Actions between them: `compare`, `scan`, `candidates` with both rules, `gradle-inventory`, `cooldown` and `npm-signatures`. The output, the reports and the exit codes were the same, except for [what differs on purpose](differences.md).
 
