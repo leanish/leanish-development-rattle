@@ -15,11 +15,11 @@ cover the final executable. So the port was also [run side by side with the orig
 functions.
 
 For every crate, the proofs say that safe code has no undefined behavior, overflow or index out of bounds. Only one property of
-the gate itself is proved: [a run that fails or doesn't finish never passes](crates/gate/src/verdict.rt).
+the gate itself is proved: [a pass requires a result with no recorded failures](crates/gate/src/verdict.rt).
 
 ## What there is
 
-The gate, `bump-it`, `secure-it` and their installer, all in native Rattle, following the original's v0.12.2.
+The gate, `bump-it`, `secure-it` and their installer, all in native Rattle, following the original's `main` a little after v0.12.2.
 [What differs](docs/differences.md) lists what isn't ported, and [what was checked](docs/checked.md) what was never run for real.
 
 ## Try it
